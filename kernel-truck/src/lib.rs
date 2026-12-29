@@ -889,7 +889,18 @@ impl GeometryKernel for TruckKernel {
             m.0[0][0], m.0[1][0], m.0[2][0], m.0[3][0], m.0[0][1], m.0[1][1], m.0[2][1], m.0[3][1],
             m.0[0][2], m.0[1][2], m.0[2][2], m.0[3][2], m.0[0][3], m.0[1][3], m.0[2][3], m.0[3][3],
         );
-        let transformed = builder::transformed(&solid, mat);
+        let mut transformed = builder::transformed(&solid, mat);
+        // A reflection turns every face inside out, and what comes back is a
+        // solid whose volume is negative. Inverting it is the other half of
+        // reflecting it.
+        let (x, y, z) = (
+            m.transform_vector(Vec3::X),
+            m.transform_vector(Vec3::Y),
+            m.transform_vector(Vec3::Z),
+        );
+        if x.cross(y).dot(z) < 0.0 {
+            transformed.not();
+        }
         let moved = self.alloc(transformed);
         // A pole survives being moved, and a body that forgot it had one is a
         // body that panics the next time somebody cuts with it.

@@ -528,3 +528,40 @@ fn a_file_says_whose_geometry_it_holds_before_it_is_opened() {
     );
     assert!(w3d_format::geometry_of(b"not a zip").is_err());
 }
+
+#[test]
+fn a_colour_survives_and_one_that_is_not_a_colour_is_refused() {
+    let mut doc = drilled_plate();
+    let ids: Vec<_> = doc.nodes().map(|(id, _)| id).collect();
+    doc.set_color(ids[0], Some([0xd6, 0x1f, 0x06])).unwrap();
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    let colors: Vec<_> = after.nodes().map(|(_, n)| n.color).collect();
+    assert_eq!(colors[0], Some([0xd6, 0x1f, 0x06]));
+    assert!(colors[1..].iter().all(Option::is_none));
+
+    for wrong in [
+        "#d61f0",
+        "d61f06",
+        "#d61f0g",
+        "#d61f061",
+        "#\u{e9}\u{e9}\u{e9}",
+    ] {
+        let broken = with_manifest(&bytes, |m| m.replace("#d61f06", wrong));
+        assert!(
+            matches!(
+                load(FakeKernel::default(), &broken),
+                Err(FormatError::Malformed(_))
+            ),
+            "{wrong} was taken for a colour"
+        );
+    }
+}
+
+/// `bytes` with its manifest passed through `change`.
+fn with_manifest(bytes: &[u8], change: impl FnOnce(&str) -> String) -> Vec<u8> {
+    let mut entries = w3d_format::zip::read(bytes).unwrap();
+    let manifest = change(core::str::from_utf8(&entries["manifest.json"]).unwrap());
+    entries.insert(String::from("manifest.json"), manifest.into_bytes());
+    w3d_format::zip::write(&entries).unwrap()
+}

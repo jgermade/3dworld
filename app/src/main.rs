@@ -21,6 +21,7 @@ fn main() -> std::process::ExitCode {
             "--save-as" => options.save_as = args.next().map(Into::into),
             "--import-step" => options.import_step = args.next().map(Into::into),
             "--export-step" => options.export_step = args.next().map(Into::into),
+            "--ui-map" => options.ui_map = args.next().map(Into::into),
             "--test-pick-face" => options.test_pick_face = true,
             "--test-pick-edge" => options.test_pick_edge = true,
             // A scene to start with, so that a screenshot has something in it

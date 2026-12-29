@@ -114,6 +114,7 @@ impl Scene {
         selected_face: Option<(NodeId, u32)>,
         hovered_face: Option<(NodeId, u32)>,
     ) -> Vec<Object<'a>> {
+        let under = doc.bodies_under(selected);
         let mut list: Vec<Object<'a>> = doc
             .nodes()
             .filter(|(_, node)| node.visible)
@@ -127,13 +128,14 @@ impl Scene {
                     mesh,
                     id: id.index(),
                     material: Material {
-                        selected: selected.contains(&id),
+                        color: node.color.map_or(Material::default().color, linear),
+                        // A selected group is drawn as what is inside it.
+                        selected: under.contains(&id),
                         hovered: hov_b,
                         selected_face: face,
                         hovered_face: hov,
                         selected_edge: false,
                         hovered_edge: false,
-                        ..Material::default()
                     },
                 })
             })
@@ -177,6 +179,19 @@ impl Scene {
     pub fn triangles(&self) -> u32 {
         self.meshes.values().map(|m| m.triangles).sum()
     }
+}
+
+/// sRGB, as a person picks it, to the linear light the shader works in.
+fn linear(rgb: [u8; 3]) -> [f32; 4] {
+    let [r, g, b] = rgb.map(|c| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    [r, g, b, 1.0]
 }
 
 fn upload<K: GeometryKernel>(

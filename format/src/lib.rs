@@ -179,6 +179,9 @@ struct NodeEntry {
     uid: Option<u64>,
     name: String,
     visible: bool,
+    /// Optional in version 2: `#rrggbb`, sRGB. Absent means the default material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -189,6 +192,16 @@ struct NodeEntry {
     /// in it to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     geometry: Option<String>,
+}
+
+/// `#rrggbb` and nothing else.
+fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 /// Writes a document with default options.
@@ -265,6 +278,9 @@ pub fn save_with_options<K: GeometryKernel>(
             uid: Some(node.uid.raw()),
             name: node.name.clone(),
             visible: node.visible,
+            color: node
+                .color
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
             parent,
             geometry,
         });
@@ -427,6 +443,14 @@ pub fn load_with_metadata<K: GeometryKernel>(
             name: entry.name.clone(),
             body,
             visible: entry.visible,
+            color: match &entry.color {
+                Some(text) => Some(parse_color(text).ok_or_else(|| {
+                    FormatError::Malformed(format!(
+                        "node {i} has a colour that is not #rrggbb: {text}"
+                    ))
+                })?),
+                None => None,
+            },
             parent: if version_two {
                 entry.parent.map(w3d_core::Uid::from_raw)
             } else {

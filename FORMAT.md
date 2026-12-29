@@ -87,6 +87,7 @@ Required. UTF-8 JSON.
 | `nodes[].uid` | This node's identity. Required in version 2. |
 | `nodes[].name` | A label. **Not an identifier**; two nodes may share one. |
 | `nodes[].visible` | Whether it is drawn. |
+| `nodes[].color` | Optional. `"#rrggbb"`, sRGB. Absent means the reader's default material. Added on 2026-12-29 without a new version: a reader that does not know it draws the same solids unpainted. A reader that does must refuse a value of another shape. |
 | `nodes[].parent` | The `uid` of the node this one sits inside. Absent at the document's root. |
 | `nodes[].geometry` | The path of its blob inside the archive. **Absent for a group** — a node that is structure and carries no solid. |
 
@@ -189,7 +190,8 @@ Named so that their absence is a decision and not an oversight:
 - **The selection**, and anything else about a view except the optional
   `camera` above. A document is what was modelled, not how it was being looked
   at.
-- **Materials and colour.** There is one material.
+- **Materials.** A node may have a colour and nothing else: no roughness, no
+  texture, and nothing per face.
 - **Instancing.** Eighteen placements of five parts are eighteen nodes with
   eighteen blobs. The tree says how bodies are arranged, not that two of them
   are the same part; sharing a blob between two nodes is the only thing here

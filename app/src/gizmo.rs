@@ -196,16 +196,16 @@ impl Handle {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Translate { .. } => "Mover",
-            Self::Rotate { .. } => "Girar",
-            Self::PushPull { outward: true, .. } => "Extruir",
-            Self::PushPull { outward: false, .. } => "Vaciar",
+            Self::Translate { .. } => "Move",
+            Self::Rotate { .. } => "Turn",
+            Self::PushPull { outward: true, .. } => "Pull",
+            Self::PushPull { outward: false, .. } => "Push",
             // The parenthesis said "todo el sólido" from 2026-09-16 until the
             // kernel trait grew a per-edge blend, because that was the truth and
             // a handle on one edge that rounded twelve is worse than one that
             // admits it. It names the edge now.
-            Self::Fillet => "Redondear arista",
-            Self::Chamfer => "Chaflán arista",
+            Self::Fillet => "Round edge",
+            Self::Chamfer => "Bevel edge",
         }
     }
 

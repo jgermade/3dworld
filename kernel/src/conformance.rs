@@ -1330,6 +1330,37 @@ fn geometry_checks<K: GeometryKernel>(
         )
     });
 
+    check!(checks, "a reflected solid is still the right way out", {
+        // A reflection turns every face over. A backend that maps the points
+        // and stops there hands back a solid whose inside is outside: it draws
+        // dark, and every boolean it is in is the wrong one. The sphere is here
+        // for its curved face, the wedge because its reflection is not itself.
+        let wedge = Profile::Polygon {
+            vertices: vec![(1.0, 0.0), (5.0, 0.0), (1.0, 3.0)],
+        };
+        for (name, body) in [
+            ("wedge", k.extrude(&wedge, 2.0).map_err(|e| e.to_string())?),
+            ("sphere", k.create_sphere(2.0).map_err(|e| e.to_string())?),
+        ] {
+            let before = volume_of(k, body, quality)?;
+            let there = k.bounds(body).map_err(|e| e.to_string())?;
+            let turned = k
+                .transform(body, &Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)))
+                .map_err(|e| e.to_string())?;
+            let after = volume_of(k, turned, quality)?;
+            let here = k.bounds(turned).map_err(|e| e.to_string())?;
+            require(
+                before > 0.0 && within(after, before, 1.0e-2),
+                format!("a {name} of volume {before} reflected to one of {after}"),
+            )?;
+            require(
+                close(here.min.x, -there.max.x, 1.0e-2) && close(here.max.x, -there.min.x, 1.0e-2),
+                format!("a {name} at {there:?} reflected in X to {here:?}"),
+            )?;
+        }
+        Ok(())
+    });
+
     check!(checks, "a curved body is oriented outwards", {
         // The sign is the assertion. A mesh wound the other way encloses minus
         // its own volume, which is what a sphere and a cylinder did here for

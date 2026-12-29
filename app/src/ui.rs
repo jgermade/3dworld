@@ -1,0 +1,1906 @@
+//! What the modeller looks like: cards that float over the scene, icons, and a
+//! bar that offers what fits what is selected.
+//!
+//! Three rules hold it together, and each replaced something that was there:
+//!
+//! - **The tools are grey; what is selected is orange**, the same orange the
+//!   viewport tints it with. Nothing else in the chrome has a colour, so the
+//!   colours on screen are the model's.
+//! - **A control is where it always is.** The bar at the bottom changes what it
+//!   offers with the selection, and does not follow it about: a button that
+//!   moves under the pointer is pressed by mistake.
+//! - **What cannot be done now is not shown; what this build cannot do is shown
+//!   grey and says why.** The two mean opposite things to a user — see
+//!   [`capable`].
+//!
+//! Nothing from the GPU is in any signature here, so a test can draw all of it.
+
+use egui::{Color32, Modifiers, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use w3d_core::NodeId;
+use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
+
+use crate::editor::{Axis, Command, Editor, SelectionMode, ViewDirection};
+use crate::shell::execute_command;
+
+pub const PANEL: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1f);
+const SURFACE: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x2e);
+const RAISED: Color32 = Color32::from_rgb(0x3e, 0x3e, 0x42);
+const LINE: Color32 = Color32::from_rgb(0x36, 0x36, 0x3a);
+const TEXT: Color32 = Color32::from_rgb(0xee, 0xee, 0xee);
+const MUTED: Color32 = Color32::from_rgb(0xa9, 0xa9, 0xae);
+/// What is selected, here and in the viewport.
+pub const MARK: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3c);
+
+/// Between the cards, and between them and the window.
+const GAP: f32 = 10.0;
+const LEFT: f32 = 236.0;
+const RIGHT: f32 = 264.0;
+
+// ---- icons -----------------------------------------------------------------
+
+/// Drawn with a line, in a square of 16. A stroke is a run of points; a circle
+/// is its centre and radius.
+#[derive(Clone, Copy)]
+pub struct Icon {
+    lines: &'static [&'static [(f32, f32)]],
+    rings: &'static [(f32, f32, f32)],
+}
+
+macro_rules! icon {
+    ($name:ident, [$($line:expr),* $(,)?], [$($ring:expr),* $(,)?]) => {
+        const $name: Icon = Icon { lines: &[$(&$line),*], rings: &[$($ring),*] };
+    };
+}
+
+icon!(
+    BOX,
+    [
+        [
+            (8., 1.8),
+            (13.8, 4.8),
+            (13.8, 11.2),
+            (8., 14.2),
+            (2.2, 11.2),
+            (2.2, 4.8),
+            (8., 1.8)
+        ],
+        [(2.2, 4.8), (8., 7.8), (13.8, 4.8)],
+        [(8., 7.8), (8., 14.2)]
+    ],
+    []
+);
+icon!(
+    SPHERE,
+    [[(2., 8.), (4.5, 9.8), (8., 10.4), (11.5, 9.8), (14., 8.)]],
+    [(8., 8., 6.)]
+);
+icon!(
+    CYLINDER,
+    [[
+        (3., 4.),
+        (3., 12.),
+        (5., 13.6),
+        (8., 14.2),
+        (11., 13.6),
+        (13., 12.),
+        (13., 4.),
+        (11., 2.4),
+        (8., 1.8),
+        (5., 2.4),
+        (3., 4.),
+        (5., 5.6),
+        (8., 6.2),
+        (11., 5.6),
+        (13., 4.)
+    ]],
+    []
+);
+icon!(
+    CONE,
+    [[
+        (5.8, 2.6),
+        (2.4, 11.8),
+        (4.6, 13.5),
+        (8., 14.1),
+        (11.4, 13.5),
+        (13.6, 11.8),
+        (10.2, 2.6),
+        (8., 2.),
+        (5.8, 2.6),
+        (8., 3.4),
+        (10.2, 2.6)
+    ]],
+    []
+);
+icon!(
+    EXTRUDE,
+    [
+        [(2.5, 9.5), (8., 6.8), (13.5, 9.5), (8., 12.2), (2.5, 9.5)],
+        [
+            (2.5, 9.5),
+            (2.5, 11.5),
+            (8., 14.2),
+            (13.5, 11.5),
+            (13.5, 9.5)
+        ],
+        [(8., 7.), (8., 1.6)],
+        [(5.8, 3.8), (8., 1.6), (10.2, 3.8)]
+    ],
+    []
+);
+icon!(
+    REVOLVE,
+    [
+        [(8., 1.5), (8., 14.5)],
+        [
+            (5.5, 4.2),
+            (3., 5.6),
+            (2., 8.),
+            (3., 10.4),
+            (5.5, 11.8),
+            (10.5, 11.8),
+            (13., 10.4),
+            (14., 8.),
+            (13., 5.6),
+            (10.5, 4.2)
+        ],
+        [(12.4, 2.4), (10.5, 4.2), (12.4, 6.)]
+    ],
+    []
+);
+icon!(
+    SWEEP,
+    [[(4., 12.), (4.4, 7.5), (7., 5.), (11.6, 4.6)]],
+    [(4., 12.6, 1.9), (12.6, 4.4, 1.9)]
+);
+icon!(
+    PEN,
+    [
+        [
+            (2.8, 13.2),
+            (3.4, 10.3),
+            (10.8, 2.9),
+            (13.1, 5.2),
+            (5.7, 12.6),
+            (2.8, 13.2)
+        ],
+        [(9.2, 4.5), (11.5, 6.8)]
+    ],
+    []
+);
+icon!(
+    GROUP,
+    [[
+        (1.8, 12.8),
+        (1.8, 3.2),
+        (6.2, 3.2),
+        (7.8, 5.),
+        (14.2, 5.),
+        (14.2, 12.8),
+        (1.8, 12.8)
+    ]],
+    []
+);
+icon!(
+    UNDO,
+    [
+        [(6., 3.), (2.5, 6.5), (6., 10.)],
+        [
+            (3., 6.5),
+            (9.4, 6.5),
+            (12., 7.6),
+            (13., 10.),
+            (12., 12.6),
+            (9.4, 13.7),
+            (7., 13.7)
+        ]
+    ],
+    []
+);
+icon!(
+    REDO,
+    [
+        [(10., 3.), (13.5, 6.5), (10., 10.)],
+        [
+            (13., 6.5),
+            (6.6, 6.5),
+            (4., 7.6),
+            (3., 10.),
+            (4., 12.6),
+            (6.6, 13.7),
+            (9., 13.7)
+        ]
+    ],
+    []
+);
+icon!(
+    FIT,
+    [
+        [(2.5, 5.5), (2.5, 2.5), (5.5, 2.5)],
+        [(10.5, 2.5), (13.5, 2.5), (13.5, 5.5)],
+        [(13.5, 10.5), (13.5, 13.5), (10.5, 13.5)],
+        [(5.5, 13.5), (2.5, 13.5), (2.5, 10.5)]
+    ],
+    [(8., 8., 2.2)]
+);
+icon!(
+    GRID,
+    [
+        [
+            (2.5, 2.5),
+            (13.5, 2.5),
+            (13.5, 13.5),
+            (2.5, 13.5),
+            (2.5, 2.5)
+        ],
+        [(2.5, 6.2), (13.5, 6.2)],
+        [(2.5, 9.8), (13.5, 9.8)],
+        [(6.2, 2.5), (6.2, 13.5)],
+        [(9.8, 2.5), (9.8, 13.5)]
+    ],
+    []
+);
+icon!(
+    COPY,
+    [
+        [
+            (5.5, 5.5),
+            (13.8, 5.5),
+            (13.8, 13.8),
+            (5.5, 13.8),
+            (5.5, 5.5)
+        ],
+        [
+            (3.4, 10.5),
+            (2.2, 10.5),
+            (2.2, 2.2),
+            (10.5, 2.2),
+            (10.5, 3.4)
+        ]
+    ],
+    []
+);
+icon!(
+    MIRROR,
+    [
+        [(8., 1.6), (8., 3.8)],
+        [(8., 6.), (8., 10.)],
+        [(8., 12.2), (8., 14.4)],
+        [(5.8, 4.), (5.8, 12.), (1.6, 12.), (5.8, 4.)],
+        [(10.2, 4.), (10.2, 12.), (14.4, 12.), (10.2, 4.)]
+    ],
+    []
+);
+icon!(
+    TRASH,
+    [
+        [(2.5, 4.5), (13.5, 4.5)],
+        [(6., 4.5), (6., 2.3), (10., 2.3), (10., 4.5)],
+        [(4., 4.5), (4.7, 13.7), (11.3, 13.7), (12., 4.5)]
+    ],
+    []
+);
+icon!(
+    EYE,
+    [[
+        (1.4, 8.),
+        (4., 5.),
+        (8., 3.8),
+        (12., 5.),
+        (14.6, 8.),
+        (12., 11.),
+        (8., 12.2),
+        (4., 11.),
+        (1.4, 8.)
+    ]],
+    [(8., 8., 2.)]
+);
+icon!(
+    HIDDEN,
+    [
+        [(1.4, 8.), (4., 10.6), (8., 11.8), (12., 10.6), (14.6, 8.)],
+        [(4., 10.6), (2.9, 12.6)],
+        [(8., 11.8), (8., 14.)],
+        [(12., 10.6), (13.1, 12.6)]
+    ],
+    []
+);
+icon!(OPEN, [[(4., 6.), (8., 10.), (12., 6.)]], []);
+icon!(CLOSED, [[(6., 4.), (10., 8.), (6., 12.)]], []);
+icon!(
+    ROUND,
+    [[(2.5, 13.5), (2.5, 8.), (4.1, 4.1), (8., 2.5), (13.5, 2.5)]],
+    []
+);
+icon!(
+    BEVEL,
+    [[(2.5, 13.5), (2.5, 7.), (7., 2.5), (13.5, 2.5)]],
+    []
+);
+icon!(
+    SHELL,
+    [
+        [(2.2, 3.), (13.8, 3.), (13.8, 13.5), (2.2, 13.5), (2.2, 3.)],
+        [(5., 3.), (5., 10.7), (11., 10.7), (11., 3.)]
+    ],
+    []
+);
+icon!(
+    PULL,
+    [
+        [
+            (2.5, 10.5),
+            (13.5, 10.5),
+            (13.5, 13.5),
+            (2.5, 13.5),
+            (2.5, 10.5)
+        ],
+        [(8., 8.4), (8., 1.8)],
+        [(5.5, 4.3), (8., 1.8), (10.5, 4.3)]
+    ],
+    []
+);
+icon!(
+    UNITE,
+    [[
+        (2., 2.),
+        (10., 2.),
+        (10., 6.),
+        (14., 6.),
+        (14., 14.),
+        (6., 14.),
+        (6., 10.),
+        (2., 10.),
+        (2., 2.)
+    ]],
+    []
+);
+icon!(
+    SUBTRACT,
+    [
+        [
+            (2., 2.),
+            (10., 2.),
+            (10., 6.),
+            (6., 6.),
+            (6., 10.),
+            (2., 10.),
+            (2., 2.)
+        ],
+        [(12., 6.), (14., 6.), (14., 8.)],
+        [(14., 12.), (14., 14.), (12., 14.)],
+        [(8., 14.), (6., 14.), (6., 12.)]
+    ],
+    []
+);
+icon!(
+    INTERSECT,
+    [
+        [(2., 2.), (10., 2.), (10., 10.), (2., 10.), (2., 2.)],
+        [(6., 6.), (14., 6.), (14., 14.), (6., 14.), (6., 6.)],
+        [(6., 10.), (10., 6.)]
+    ],
+    []
+);
+icon!(
+    RULER,
+    [
+        [(1.8, 5.), (14.2, 5.), (14.2, 11.), (1.8, 11.), (1.8, 5.)],
+        [(5., 5.), (5., 8.)],
+        [(8., 5.), (8., 8.)],
+        [(11., 5.), (11., 8.)]
+    ],
+    []
+);
+icon!(
+    JOINT,
+    [
+        [(8., 1.4), (8., 4.6)],
+        [(8., 11.4), (8., 14.6)],
+        [(1.4, 8.), (4.6, 8.)],
+        [(11.4, 8.), (14.6, 8.)]
+    ],
+    [(8., 8., 3.4)]
+);
+icon!(CHECK, [[(3., 8.5), (6.5, 12.), (13., 4.5)]], []);
+icon!(CLOSE, [[(4., 4.), (12., 12.)], [(12., 4.), (4., 12.)]], []);
+icon!(
+    FACE,
+    [
+        [(8., 1.8), (13.8, 4.8), (8., 7.8), (2.2, 4.8), (8., 1.8)],
+        [(2.2, 8.), (8., 11.), (13.8, 8.)]
+    ],
+    []
+);
+icon!(
+    EDGE,
+    [[(3.4, 12.6), (12.6, 3.4)]],
+    [(2.6, 13.4, 1.2), (13.4, 2.6, 1.2)]
+);
+
+impl Icon {
+    fn paint(self, ui: &Ui, rect: Rect, color: Color32) {
+        let k = rect.width() / 16.0;
+        let at = |(x, y): (f32, f32)| rect.min + vec2(x, y) * k;
+        let stroke = Stroke::new(1.35 * k.max(0.9), color);
+        for line in self.lines {
+            ui.painter()
+                .line(line.iter().map(|&p| at(p)).collect(), stroke);
+        }
+        for &(x, y, r) in self.rings {
+            ui.painter().circle_stroke(at((x, y)), r * k, stroke);
+        }
+    }
+}
+
+// ---- pieces ----------------------------------------------------------------
+
+/// Sets the look of every egui widget, once per context.
+pub fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.spacing.item_spacing = vec2(6.0, 6.0);
+        s.spacing.button_padding = vec2(8.0, 4.0);
+        s.spacing.interact_size.y = 26.0;
+        for font in s.text_styles.values_mut() {
+            font.size = font.size.max(12.5);
+        }
+        let v = &mut s.visuals;
+        v.override_text_color = Some(TEXT);
+        v.panel_fill = PANEL;
+        v.window_fill = PANEL;
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.menu_corner_radius = 10.0.into();
+        v.extreme_bg_color = SURFACE;
+        v.text_edit_bg_color = Some(SURFACE);
+        v.selection.bg_fill = MARK.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0, MARK);
+        for (w, fill) in [
+            (&mut v.widgets.inactive, SURFACE),
+            (&mut v.widgets.hovered, RAISED),
+            (&mut v.widgets.active, RAISED),
+            (&mut v.widgets.open, RAISED),
+        ] {
+            // What a checkbox is drawn with, which has to show on a card.
+            w.bg_fill = RAISED;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::NONE;
+            w.corner_radius = 7.0.into();
+            w.expansion = 0.0;
+        }
+    });
+}
+
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(12.0)
+        .inner_margin(10.0)
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(80),
+        })
+}
+
+/// A card at a fixed place over the scene.
+fn floating<R>(
+    ctx: &egui::Context,
+    id: &'static str,
+    at: egui::Pos2,
+    pivot: egui::Align2,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Area::new(egui::Id::new(id))
+        .fixed_pos(at)
+        .pivot(pivot)
+        .constrain(false)
+        .show(ctx, |ui| card().show(ui, add).inner)
+}
+
+/// Everything a hand-drawn button has in common: what it is called, that it is
+/// a button, and what it looks like under a pointer or with the keyboard on it.
+fn drawn(ui: &mut Ui, size: Vec2, name: &str, on: bool) -> (Response, Color32) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, name));
+    let fill = if on {
+        RAISED
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 7.0, fill);
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 7.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+    }
+    let ink = if on || response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    (response, ink)
+}
+
+/// A button that is only an icon. Its name is on hover and for assistive
+/// technology.
+fn icon_button(ui: &mut Ui, icon: Icon, name: &str, keys: &str, on: bool) -> Response {
+    let (response, ink) = drawn(ui, vec2(28.0, 26.0), name, on);
+    icon.paint(
+        ui,
+        Rect::from_center_size(response.rect.center(), Vec2::splat(16.0)),
+        ink,
+    );
+    response.on_hover_text(with_keys(name, keys))
+}
+
+/// An icon over its name: what can be added.
+fn tile(ui: &mut Ui, icon: Icon, name: &str, keys: &str) -> Response {
+    let size = vec2(66.0, 50.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    let fill = if response.hovered() { RAISED } else { SURFACE };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 8.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+    }
+    let top = rect.center_top() + vec2(0.0, 17.0);
+    icon.paint(ui, Rect::from_center_size(top, Vec2::splat(18.0)), TEXT);
+    ui.painter().text(
+        rect.center_bottom() - vec2(0.0, 6.0),
+        egui::Align2::CENTER_BOTTOM,
+        name,
+        egui::FontId::proportional(12.0),
+        MUTED,
+    );
+    if keys.is_empty() {
+        response
+    } else {
+        response.on_hover_text(with_keys(name, keys))
+    }
+}
+
+/// An icon beside its name: what can be done to what is selected.
+fn action(ui: &mut Ui, icon: Icon, name: &str, keys: &str) -> Response {
+    let font = egui::FontId::proportional(13.0);
+    let text = ui.painter().layout_no_wrap(name.to_owned(), font, TEXT);
+    let (response, _) = drawn(ui, vec2(text.size().x + 38.0, 30.0), name, false);
+    let left = response.rect.left_center();
+    icon.paint(
+        ui,
+        Rect::from_center_size(left + vec2(16.0, 0.0), Vec2::splat(15.0)),
+        TEXT,
+    );
+    ui.painter()
+        .galley(left + vec2(29.0, -text.size().y / 2.0), text, TEXT);
+    if keys.is_empty() {
+        response
+    } else {
+        response.on_hover_text(with_keys(name, keys))
+    }
+}
+
+fn with_keys(name: &str, keys: &str) -> String {
+    if keys.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}   {keys}")
+    }
+}
+
+/// A control that the build behind it can actually serve.
+///
+/// Two reasons a control can be unavailable, and they are kept apart because
+/// they mean opposite things to a user. One is about the *document*: nothing is
+/// selected, no face is picked — select something and it is offered, so until
+/// then it is simply not there. A missing [`Capability`] is about the *build*:
+/// it will not come back today, and the only useful next step is a different
+/// build. So that one is drawn, grey, and says so.
+///
+/// The sentence itself is [`Capability::absence`], which lives beside the enum
+/// rather than here: the same words belong in a status bar, a log and a
+/// tooltip, and a UI that writes its own wording is a UI where the three drift
+/// apart.
+fn capable<K: GeometryKernel + Default>(
+    ui: &mut Ui,
+    editor: &Editor<K>,
+    cap: Capability,
+    draw: impl FnOnce(&mut Ui) -> Response,
+) -> bool {
+    if editor.supports(cap) {
+        return draw(ui).clicked();
+    }
+    let _ = ui
+        .add_enabled(false, draw)
+        .on_disabled_hover_text(cap.absence());
+    false
+}
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).strong().size(13.5));
+}
+
+fn muted(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).color(MUTED).size(12.0)
+}
+
+fn upright(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(5.0, 18.0), Sense::hover());
+    ui.painter()
+        .vline(rect.center().x, rect.y_range(), Stroke::new(1.0, LINE));
+}
+
+// ---- keys for a screen without them ----------------------------------------
+
+/// Shift, Ctrl and Alt as buttons that stay down, for a screen nobody can hold
+/// a key on.
+///
+/// The lock is put into egui's input before anything reads it, so a control
+/// that asks what is held does not know there are two ways to hold it. Key
+/// presses are left alone.
+#[derive(Default)]
+struct Locks {
+    keyboard: Modifiers,
+    locked: Modifiers,
+    /// What egui was last told, because telling it again is a repaint.
+    told: Modifiers,
+}
+
+impl egui::Plugin for Locks {
+    fn debug_name(&self) -> &'static str {
+        "w3d_locks"
+    }
+
+    fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        let now = self.keyboard | self.locked;
+        if now != self.told {
+            input
+                .events
+                .insert(0, egui::Event::ModifiersChanged(self.keyboard));
+        }
+        for event in &mut input.events {
+            match event {
+                egui::Event::ModifiersChanged(held) => {
+                    self.keyboard = *held;
+                    *held |= self.locked;
+                }
+                egui::Event::PointerButton { modifiers, .. } => *modifiers |= self.locked,
+                _ => {}
+            }
+        }
+        self.told = self.keyboard | self.locked;
+    }
+}
+
+/// The keys locked on the screen.
+pub fn locked(ctx: &egui::Context) -> Modifiers {
+    ctx.plugin_or_default::<Locks>().lock().locked
+}
+
+fn keys_card(ctx: &egui::Context, screen: Rect, above: f32) {
+    let at = pos2(screen.right() - GAP, above - GAP);
+    floating(ctx, "w3d_keys", at, egui::Align2::RIGHT_BOTTOM, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let held = ui.input(|i| i.modifiers);
+            let mut locks = locked(ctx);
+            for (name, key) in [
+                ("Shift", Modifiers::SHIFT),
+                ("Ctrl", Modifiers::CTRL | Modifiers::COMMAND),
+                ("Alt", Modifiers::ALT),
+            ] {
+                let on = locks.contains(key);
+                let (rect, response) = ui.allocate_exact_size(vec2(54.0, 40.0), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        on,
+                        format!("Lock {name}"),
+                    )
+                });
+                let (fill, ink) = if on {
+                    (MARK, PANEL)
+                } else if response.hovered() || held.contains(key) {
+                    (RAISED, TEXT)
+                } else {
+                    (SURFACE, TEXT)
+                };
+                ui.painter().rect_filled(rect, 8.0, fill);
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        8.0,
+                        Stroke::new(1.5, TEXT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(13.0),
+                    ink,
+                );
+                if response.clicked() {
+                    locks = Modifiers {
+                        shift: locks.shift ^ key.shift,
+                        ctrl: locks.ctrl ^ key.ctrl,
+                        command: locks.command ^ key.command,
+                        alt: locks.alt ^ key.alt,
+                        ..locks
+                    };
+                    ctx.plugin_or_default::<Locks>().lock().locked = locks;
+                    ctx.request_repaint();
+                }
+                response.on_hover_text(if on {
+                    format!("{name} is locked: press to let it go")
+                } else {
+                    format!("Keep {name} held")
+                });
+            }
+        });
+    });
+}
+
+// ---- the whole of it -------------------------------------------------------
+
+/// What the bottom card says about the scene, which only the shell knows.
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
+    pub triangles: u32,
+}
+
+/// Draws every card and returns the part of the window they leave free, which
+/// is where a manipulator may be drawn and grabbed.
+pub fn cards<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    editor: &mut Editor<K>,
+    show_grid: &mut bool,
+    counts: Counts,
+) -> Rect {
+    let screen = ctx.viewport_rect();
+    let bar = top_bar(ctx, screen, editor, show_grid);
+    let add = add_card(ctx, screen, editor);
+    parts_card(ctx, screen, add.bottom() + GAP, editor);
+    inspector(ctx, screen, editor);
+    let bottom = bottom_bar(ctx, screen, editor, counts);
+    Rect::from_min_max(
+        pos2(screen.left() + GAP + LEFT, bar.bottom()),
+        pos2(screen.right() - GAP - RIGHT, bottom.top()),
+    )
+}
+
+fn top_bar<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    show_grid: &mut bool,
+) -> Rect {
+    let middle = (screen.left() + LEFT + screen.right() - RIGHT) / 2.0;
+    let at = pos2(middle, screen.top() + GAP);
+    floating(ctx, "w3d_top", at, egui::Align2::CENTER_TOP, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            file_menu(ui, editor);
+            upright(ui);
+            if icon_button(ui, UNDO, "Undo", "Ctrl Z", false).clicked() {
+                execute_command(editor, Command::Undo);
+            }
+            if icon_button(ui, REDO, "Redo", "Ctrl Shift Z", false).clicked() {
+                execute_command(editor, Command::Redo);
+            }
+            upright(ui);
+            for (mode, icon, name, key) in [
+                (SelectionMode::Body, BOX, "Select solids", "1"),
+                (SelectionMode::Face, FACE, "Select faces", "2"),
+                (SelectionMode::Edge, EDGE, "Select edges", "3"),
+            ] {
+                if icon_button(ui, icon, name, key, editor.selection_mode() == mode).clicked() {
+                    execute_command(editor, Command::SetSelectionMode(mode));
+                }
+            }
+            upright(ui);
+            for (view, name) in [
+                (ViewDirection::Front, "Front"),
+                (ViewDirection::Right, "Right"),
+                (ViewDirection::Top, "Top"),
+                (ViewDirection::Iso, "3D"),
+            ] {
+                let galley = ui.painter().layout_no_wrap(
+                    name.to_owned(),
+                    egui::FontId::proportional(12.5),
+                    MUTED,
+                );
+                let size = vec2(galley.size().x + 14.0, 26.0);
+                let (response, ink) = drawn(ui, size, name, false);
+                ui.painter().galley_with_override_text_color(
+                    response.rect.center() - galley.size() / 2.0,
+                    galley,
+                    ink,
+                );
+                if response
+                    .on_hover_text(format!("Look from: {name}"))
+                    .clicked()
+                {
+                    execute_command(editor, Command::SetView(view));
+                }
+            }
+            if icon_button(ui, FIT, "See everything", "F", false).clicked() {
+                execute_command(editor, Command::ZoomToFit);
+            }
+            if icon_button(ui, GRID, "Ground grid", "", *show_grid).clicked() {
+                *show_grid = !*show_grid;
+            }
+        });
+    })
+    .response
+    .rect
+}
+
+fn file_menu<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    ui.menu_button("File", |ui| {
+        let mut run = |ui: &mut Ui, name: &str, keys: &str, command: Command| {
+            if ui
+                .add(egui::Button::new(name).shortcut_text(keys).frame(false))
+                .clicked()
+            {
+                execute_command(editor, command);
+                ui.close();
+            }
+        };
+        run(ui, "Open…", "Ctrl O", Command::Open);
+        run(ui, "Save", "Ctrl S", Command::Save);
+        run(ui, "Save as…", "Ctrl Shift S", Command::SaveAs);
+        ui.separator();
+        for (name, cap, command) in [
+            ("Import STEP…", Capability::StepImport, Command::ImportStep),
+            ("Export STEP…", Capability::StepExport, Command::ExportStep),
+        ] {
+            if capable(ui, editor, cap, |ui| {
+                ui.add(egui::Button::new(name).frame(false))
+            }) {
+                execute_command(editor, command);
+                ui.close();
+            }
+        }
+    });
+}
+
+fn add_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+) -> Rect {
+    let at = screen.left_top() + vec2(GAP, GAP);
+    floating(ctx, "w3d_add", at, egui::Align2::LEFT_TOP, |ui| {
+        ui.set_width(LEFT - 22.0);
+        heading(ui, "Add");
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.horizontal(|ui| {
+            if tile(ui, BOX, "Box", "B").clicked() {
+                add(ui, editor, Command::AddBox);
+            }
+            if tile(ui, SPHERE, "Sphere", "S").clicked() {
+                add(ui, editor, Command::AddSphere);
+            }
+            if tile(ui, CYLINDER, "Cylinder", "C").clicked() {
+                add(ui, editor, Command::AddCylinder);
+            }
+        });
+        ui.horizontal(|ui| {
+            // A loft between *two* circles, which every backend does:
+            // `MultiSectionLoft` is about a third section, so guarding this
+            // with it would grey out a control that works — the failure a
+            // capability query is supposed to remove, arriving by way of it.
+            if tile(ui, CONE, "Cone", "").clicked() {
+                add(ui, editor, Command::AddLoft);
+            }
+            if tile(ui, PEN, "Sketch", "").clicked() {
+                execute_command(editor, Command::EnterSketchMode);
+            }
+            if tile(ui, GROUP, "Group", "").clicked() {
+                execute_command(editor, Command::AddGroup);
+            }
+        });
+        ui.horizontal(|ui| {
+            if tile(ui, EXTRUDE, "Extrusion", "").clicked() {
+                add(ui, editor, Command::AddExtrude);
+            }
+            if tile(ui, REVOLVE, "Revolved", "").clicked() {
+                add(ui, editor, Command::AddRevolve);
+            }
+            // Gated because this path has three points and so bends. A backend
+            // that sweeps only in a straight line declines it, which is why
+            // the capability is named for the bend and not for the sweep.
+            if capable(ui, editor, Capability::BentSweep, |ui| {
+                tile(ui, SWEEP, "Sweep", "")
+            }) {
+                add(ui, editor, Command::AddSweep);
+            }
+        });
+    })
+    .response
+    .rect
+}
+
+/// Adds a shape, and with Shift held puts it where the selection is.
+fn add<K: GeometryKernel + Default>(ui: &Ui, editor: &mut Editor<K>, shape: Command) {
+    let at = ui
+        .input(|i| i.modifiers.shift)
+        .then(|| editor.selection_bounds().ok())
+        .flatten();
+    editor.document_mut().begin_transaction("Add");
+    execute_command(editor, shape);
+    if let Some(bounds) = at {
+        execute_command(editor, Command::MoveTo(bounds.center()));
+    }
+    editor.document_mut().commit_transaction();
+}
+
+/// The document as a tree: click to select, Shift or Ctrl to add, the arrow to
+/// fold a group and the eye to hide.
+fn parts_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    top: f32,
+    editor: &mut Editor<K>,
+) {
+    let room = (screen.bottom() - GAP - top - 112.0).max(60.0);
+    let at = pos2(screen.left() + GAP, top);
+    floating(ctx, "w3d_parts", at, egui::Align2::LEFT_TOP, |ui| {
+        ui.set_width(LEFT - 22.0);
+        // An area is otherwise as tall as it first was.
+        ui.set_max_height(room + 30.0);
+        heading(ui, "Parts");
+        let rows = editor.outline_rows();
+        if rows.is_empty() {
+            ui.label(muted("Nothing yet. Add a shape above."));
+            return;
+        }
+        let selected = editor.selection();
+        let folded_id = egui::Id::new("w3d_folded");
+        let mut folded: std::collections::HashSet<NodeId> =
+            ui.data(|d| d.get_temp(folded_id)).unwrap_or_default();
+        egui::ScrollArea::vertical()
+            .max_height(room)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                // Rows deeper than this are inside something folded.
+                let mut shut: Option<usize> = None;
+                for row in rows {
+                    if shut.is_some_and(|depth| row.depth > depth) {
+                        continue;
+                    }
+                    shut = None;
+                    if folded.contains(&row.id) && row.children > 0 {
+                        shut = Some(row.depth);
+                    }
+                    part_row(ui, editor, &row, &selected, &mut folded);
+                }
+            });
+        ui.data_mut(|d| d.insert_temp(folded_id, folded));
+    });
+}
+
+fn part_row<K: GeometryKernel + Default>(
+    ui: &mut Ui,
+    editor: &mut Editor<K>,
+    row: &crate::editor::OutlineRow,
+    selected: &[NodeId],
+    folded: &mut std::collections::HashSet<NodeId>,
+) {
+    let (visible, color) = editor
+        .document()
+        .node(row.id)
+        .map_or((true, None), |n| (n.visible, n.color));
+    let is = selected.contains(&row.id);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    let left = rect.left() + 6.0 + row.depth as f32 * 14.0;
+    let eye_rect = Rect::from_center_size(
+        pos2(rect.right() - 13.0, rect.center().y),
+        Vec2::splat(22.0),
+    );
+    let arrow_rect = Rect::from_center_size(pos2(left + 5.0, rect.center().y), vec2(16.0, 22.0));
+
+    let id = ui.id().with(row.id);
+    let name_rect = Rect::from_min_max(pos2(left + 13.0, rect.top()), eye_rect.left_bottom());
+    let response = ui.interact(name_rect, id, Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is, &row.name));
+    if is {
+        ui.painter()
+            .rect_filled(rect, 7.0, MARK.gamma_multiply(0.28));
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 7.0, SURFACE);
+    }
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 7.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+    }
+    for depth in 0..row.depth {
+        let x = rect.left() + 11.0 + depth as f32 * 14.0;
+        ui.painter()
+            .vline(x, rect.y_range(), Stroke::new(1.0, LINE));
+    }
+
+    let ink = if visible { TEXT } else { MUTED };
+    if row.children > 0 {
+        let arrow = ui.interact(arrow_rect, id.with("fold"), Sense::click());
+        let shut = folded.contains(&row.id);
+        arrow.widget_info(|| {
+            let verb = if shut { "Unfold" } else { "Fold" };
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("{verb} {}", row.name),
+            )
+        });
+        let icon = if shut { CLOSED } else { OPEN };
+        icon.paint(
+            ui,
+            Rect::from_center_size(arrow_rect.center(), Vec2::splat(12.0)),
+            MUTED,
+        );
+        if arrow.clicked() && !folded.remove(&row.id) {
+            folded.insert(row.id);
+        }
+    }
+    let icon_rect = Rect::from_center_size(
+        pos2(name_rect.left() + 9.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    if row.group {
+        GROUP.paint(ui, icon_rect, MUTED);
+    } else {
+        // The part's own colour is how an eye finds it in a long list.
+        let fill = color.map_or(Color32::from_rgb(184, 189, 199), |[r, g, b]| {
+            Color32::from_rgb(r, g, b)
+        });
+        ui.painter().rect(
+            icon_rect.shrink(1.5),
+            3.0,
+            fill,
+            Stroke::new(1.0, MUTED.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        row.name.clone(),
+        egui::FontId::proportional(13.0),
+        ink,
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width(name_rect.right() - icon_rect.right() - 8.0);
+    let text = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + 6.0,
+            rect.center().y - text.size().y / 2.0,
+        ),
+        text,
+        ink,
+    );
+
+    let eye = ui.interact(eye_rect, id.with("eye"), Sense::click());
+    eye.widget_info(|| {
+        let verb = if visible { "Hide" } else { "Show" };
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{verb} {}", row.name),
+        )
+    });
+    let over = ui.rect_contains_pointer(rect);
+    if over || !visible || eye.has_focus() {
+        let icon = if visible { EYE } else { HIDDEN };
+        icon.paint(
+            ui,
+            Rect::from_center_size(eye_rect.center(), Vec2::splat(14.0)),
+            if eye.hovered() { TEXT } else { MUTED },
+        );
+    }
+    if eye.clicked() {
+        // Alt is "this one and nothing else", as with the layers of a drawing.
+        execute_command(
+            editor,
+            if ui.input(|i| i.modifiers.alt) {
+                Command::ShowOnly(row.id)
+            } else {
+                Command::SetVisible(row.id, !visible)
+            },
+        );
+    }
+
+    if response.clicked() {
+        // Shift or Ctrl adds, as in every list: naming two parts is what a
+        // boolean and a group both start from.
+        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        editor.select_row(row.id, add);
+    }
+}
+
+// ---- the inspector ---------------------------------------------------------
+
+const AXES: [(&str, Color32); 3] = [
+    ("X", Color32::from_rgb(0xf0, 0x6a, 0x6a)),
+    ("Y", Color32::from_rgb(0x6f, 0xcf, 0x7a)),
+    ("Z", Color32::from_rgb(0x6f, 0xa8, 0xf5)),
+];
+
+/// A number that takes effect when it is finished, not while it is typed or
+/// dragged: each of these is a kernel call and an undo step.
+fn number(
+    ui: &mut Ui,
+    name: &str,
+    axis: Option<(&str, Color32)>,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+    width: f32,
+) -> Option<f64> {
+    let id = ui.id().with(name);
+    let mut draft = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(value);
+    let response = ui
+        .add_sized(
+            [width, 26.0],
+            egui::DragValue::new(&mut draft)
+                .speed(0.25)
+                .max_decimals(2)
+                .range(range)
+                .update_while_editing(false),
+        )
+        .on_hover_text("Drag sideways, or click and type");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, name.to_owned())
+    });
+    if let Some((letter, color)) = axis {
+        ui.painter().text(
+            response.rect.left_center() + vec2(7.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            letter,
+            egui::FontId::proportional(11.0),
+            color,
+        );
+    }
+    if response.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+        return None;
+    }
+    ui.data_mut(|d| d.remove_temp::<f64>(id));
+    if !(response.changed() || response.drag_stopped()) || draft == value {
+        return None;
+    }
+    // egui reports a typed number on the frame that ends the typing and once
+    // more on the next. For a size that is the same size twice; for a turn it
+    // was twice the turn.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let taken = id.with("taken");
+    let before = ui.data(|d| d.get_temp::<u64>(taken));
+    ui.data_mut(|d| d.insert_temp(taken, frame));
+    before.is_none_or(|n| frame > n + 1).then_some(draft)
+}
+
+/// Three of them, one for each axis. Returns the whole vector when one changed.
+fn numbers(ui: &mut Ui, name: &str, v: Vec3, range: std::ops::RangeInclusive<f64>) -> Option<Vec3> {
+    ui.label(muted(name));
+    let width = (ui.available_width() - 12.0) / 3.0;
+    ui.horizontal(|ui| {
+        let mut field = |i: usize, value| {
+            let label = format!("{name} {}", AXES[i].0);
+            number(ui, &label, Some(AXES[i]), value, range.clone(), width)
+        };
+        let (x, y, z) = (field(0, v.x), field(1, v.y), field(2, v.z));
+        (x.is_some() || y.is_some() || z.is_some())
+            .then(|| Vec3::new(x.unwrap_or(v.x), y.unwrap_or(v.y), z.unwrap_or(v.z)))
+    })
+    .inner
+}
+
+const PALETTE: [(&str, [u8; 3]); 11] = [
+    ("Red", [0xd6, 0x1f, 0x26]),
+    ("Orange", [0xe8, 0x6a, 0x17]),
+    ("Yellow", [0xe6, 0xb8, 0x22]),
+    ("Green", [0x1f, 0xb5, 0x3a]),
+    ("Blue", [0x1f, 0x4f, 0xc4]),
+    ("Violet", [0x7a, 0x3f, 0xc0]),
+    ("Skin", [0xf0, 0xc3, 0xa0]),
+    ("White", [0xf2, 0xf2, 0xf0]),
+    ("Grey", [0x8a, 0x8d, 0x93]),
+    ("Steel", [0x5b, 0x6b, 0x80]),
+    ("Black", [0x1c, 0x1c, 0x20]),
+];
+
+/// The right-hand card: name, colour, size, place and turn of whatever is
+/// selected, group or solid.
+fn inspector<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+) {
+    let selected = editor.selection();
+    if selected.is_empty() {
+        return;
+    }
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    floating(ctx, "w3d_inspector", at, egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(RIGHT - 22.0);
+        if let [id] = selected[..] {
+            name_field(ui, editor, id);
+        } else {
+            heading(ui, &format!("{} parts", selected.len()));
+        }
+        let Ok(bounds) = editor.selection_bounds() else {
+            ui.label(muted(
+                "An empty group. Select parts and press Group to fill one.",
+            ));
+            return;
+        };
+        ui.add_space(2.0);
+        swatches(ui, editor);
+        ui.separator();
+
+        let now = bounds.size();
+        let whole_id = egui::Id::new("w3d_keep_proportions");
+        let mut whole = ui.data(|d| d.get_temp::<bool>(whole_id)).unwrap_or(false);
+        if let Some(mut size) = numbers(ui, "Size", now, 0.01..=1.0e6) {
+            if whole {
+                // Only the field that changed says how much.
+                let factor = [(size.x, now.x), (size.y, now.y), (size.z, now.z)]
+                    .into_iter()
+                    .find(|(new, old)| new != old)
+                    .map_or(1.0, |(new, old)| new / old);
+                size = now * factor;
+            }
+            execute_command(editor, Command::Resize(size));
+        }
+        if ui.checkbox(&mut whole, "Keep proportions").changed() {
+            ui.data_mut(|d| d.insert_temp(whole_id, whole));
+        }
+        ui.add_space(4.0);
+        if let Some(to) = numbers(ui, "Position", bounds.center(), -1.0e6..=1.0e6) {
+            execute_command(editor, Command::MoveTo(to));
+        }
+        ui.separator();
+        turning(ui, editor);
+    });
+}
+
+fn name_field<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>, id: NodeId) {
+    let name = editor.name_of(id);
+    let draft_id = egui::Id::new(("w3d_name", id));
+    let mut draft = ui
+        .data(|d| d.get_temp::<String>(draft_id))
+        .unwrap_or_else(|| name.clone());
+    let field = ui
+        .add(
+            egui::TextEdit::singleline(&mut draft)
+                .desired_width(f32::INFINITY)
+                .margin(vec2(8.0, 5.0))
+                .font(egui::FontId::proportional(14.0)),
+        )
+        .on_hover_text("The name of this part");
+    if field.lost_focus() {
+        ui.data_mut(|d| d.remove_temp::<String>(draft_id));
+        if draft != name {
+            execute_command(editor, Command::Rename(draft));
+        }
+    } else if field.has_focus() {
+        ui.data_mut(|d| d.insert_temp(draft_id, draft));
+    }
+}
+
+fn swatches<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    let current = editor.selection_color();
+    let across = 6;
+    let side = vec2((ui.available_width() - 5.0 * 6.0) / across as f32, 24.0);
+    for (line, chunk) in PALETTE.chunks(across).enumerate() {
+        ui.horizontal(|ui| {
+            for &(name, rgb) in chunk {
+                let (rect, response) = ui.allocate_exact_size(side, Sense::click());
+                let on = current == Some(rgb);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
+                });
+                let [r, g, b] = rgb;
+                ui.painter()
+                    .rect_filled(rect.shrink(1.0), 6.0, Color32::from_rgb(r, g, b));
+                let ring = if on || response.has_focus() {
+                    Stroke::new(2.0, TEXT)
+                } else if response.hovered() {
+                    Stroke::new(1.5, MUTED)
+                } else {
+                    Stroke::new(1.0, LINE)
+                };
+                ui.painter()
+                    .rect_stroke(rect, 7.0, ring, egui::StrokeKind::Inside);
+                if response.on_hover_text(name).clicked() {
+                    execute_command(editor, Command::SetColor(Some(rgb)));
+                }
+            }
+            if line == 1 {
+                ui.spacing_mut().interact_size = side;
+                let mut other = current.unwrap_or([184, 189, 199]);
+                if ui
+                    .color_edit_button_srgb(&mut other)
+                    .on_hover_text("Another colour")
+                    .changed()
+                {
+                    execute_command(editor, Command::SetColor(Some(other)));
+                }
+            }
+        });
+    }
+}
+
+/// Turning, and what about: a type-and-Enter box for each axis, and the joint.
+fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    if let Some(turn) = numbers(ui, "Turn by", Vec3::ZERO, -360.0..=360.0) {
+        execute_command(editor, Command::RotateBy(turn));
+    }
+    let about = editor.pivot_name();
+    ui.horizontal(|ui| {
+        ui.label(muted("About"));
+        let shown = about.clone().unwrap_or_else(|| "its own centre".to_owned());
+        let menu = egui::containers::menu::MenuButton::new(format!("{shown} ⏷"));
+        let (response, _) = menu.ui(ui, |ui| {
+            ui.set_min_width(170.0);
+            if ui
+                .add(egui::Button::new("its own centre").frame(false))
+                .clicked()
+            {
+                execute_command(editor, Command::ClearPivot);
+                ui.close();
+            }
+            ui.separator();
+            ui.label(muted("A part, as a joint"));
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for (id, name) in editor.joints() {
+                        if ui.add(egui::Button::new(name).frame(false)).clicked() {
+                            execute_command(editor, Command::PivotOn(id));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Turn about")
+        });
+    });
+}
+
+// ---- the bar at the bottom -------------------------------------------------
+
+/// What can be done now with what is selected, over one line that says what
+/// happened and what the mouse does.
+fn bottom_bar<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    counts: Counts,
+) -> Rect {
+    let middle = (screen.left() + LEFT + screen.right() - RIGHT) / 2.0;
+    let hint = floating(
+        ctx,
+        "w3d_status",
+        screen.left_bottom() + vec2(GAP, -GAP),
+        egui::Align2::LEFT_BOTTOM,
+        |ui| {
+            ui.set_width(screen.width() - 2.0 * GAP - 22.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(editor.status()).size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let held = ui.input(|i| i.modifiers);
+                    let doing = if editor.sketch_state().active {
+                        "Click: add a point"
+                    } else if held.alt {
+                        "Alt · Move arrow: leave a copy · Eye: only this · Drag a face: pull"
+                    } else if held.command {
+                        "Ctrl · Drag: zoom · Handle: fine · Click a row: add to the selection"
+                    } else if held.shift {
+                        "Shift · Drag: pan · Click: add to the selection · Handle: snap · \
+                         Add: place it there"
+                    } else {
+                        "Click: select · Drag: orbit · Wheel: zoom · Shift, Ctrl, Alt: more"
+                    };
+                    ui.label(muted(doing));
+                    upright(ui);
+                    ui.label(muted(format!("{} triangles", counts.triangles)));
+                });
+            });
+        },
+    )
+    .response
+    .rect;
+    keys_card(ctx, screen, hint.top());
+    let at = pos2(middle, hint.top() - GAP);
+    floating(ctx, "w3d_actions", at, egui::Align2::CENTER_BOTTOM, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            actions(ui, editor);
+        });
+    })
+    .response
+    .rect
+}
+
+fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    if editor.sketch_state().active {
+        let points = editor.sketch_state().points.len();
+        ui.label(muted(match points {
+            0 => "Click in the view to place the corners".to_owned(),
+            1 | 2 => format!("{points} of at least 3 corners"),
+            _ => format!("{points} corners"),
+        }));
+        if points >= 3 && action(ui, CHECK, "Make solid", "").clicked() {
+            execute_command(editor, Command::FinishSketch);
+        }
+        if action(ui, CLOSE, "Cancel sketch", "Esc").clicked() {
+            execute_command(editor, Command::CancelSketch);
+        }
+        return;
+    }
+    let solids = editor.selected_solids();
+    let selected = editor.selection().len();
+    if selected == 0 {
+        ui.label(muted("Click a part to work on it, or add a shape"));
+        return;
+    }
+
+    // Held, Alt puts the rarer half of the bar in the place of the usual one.
+    if ui.input(|i| i.modifiers.alt) && solids > 0 {
+        for (name, axis) in [
+            ("Mirror X", Axis::X),
+            ("Mirror Y", Axis::Y),
+            ("Mirror Z", Axis::Z),
+        ] {
+            if action(ui, MIRROR, name, "").clicked() {
+                execute_command(editor, Command::MirrorCopy(axis));
+            }
+        }
+        upright(ui);
+        if action(ui, TRASH, "Delete the others", "").clicked() {
+            execute_command(editor, Command::DeleteOthers);
+        }
+        return;
+    }
+
+    if editor.selected_edge().is_some() {
+        blend(ui, editor, true);
+    } else if editor.selected_face().is_some() {
+        // No capability guards this one. Push/pull is built out of an extrude
+        // and a boolean, which every backend has.
+        if action(ui, PULL, "Pull 5", "P").clicked() {
+            execute_command(editor, Command::PushPullFace(5.0));
+        }
+        if action(ui, PEN, "Sketch here", "").clicked() {
+            execute_command(editor, Command::EnterSketchMode);
+        }
+    } else if selected == 2 && solids == 2 {
+        for (icon, name, key, op) in [
+            (UNITE, "Unite", "U", BooleanOp::Union),
+            (SUBTRACT, "Subtract", "D", BooleanOp::Difference),
+            (INTERSECT, "Intersect", "I", BooleanOp::Intersection),
+        ] {
+            if action(ui, icon, name, key).clicked() {
+                execute_command(editor, Command::Boolean(op));
+            }
+        }
+        if icon_button(ui, RULER, "Measure distance", "", false).clicked() {
+            execute_command(editor, Command::MeasureDistance);
+        }
+    } else if selected == 1 && solids == 1 {
+        blend(ui, editor, false);
+        if capable(ui, editor, Capability::Shell, |ui| {
+            action(ui, SHELL, "Hollow", "H")
+        }) {
+            execute_command(editor, Command::Shell(1.5));
+        }
+    }
+    if solids > 0 {
+        if selected == 1 && solids == 1 || solids == 2 && selected == 2 {
+            upright(ui);
+        }
+        if selected > 1 && action(ui, GROUP, "Group parts", "Ctrl G").clicked() {
+            execute_command(editor, Command::GroupSelection);
+        }
+        if editor.only_groups_selected() && action(ui, GROUP, "Ungroup", "Ctrl Shift G").clicked() {
+            execute_command(editor, Command::Ungroup);
+        }
+        if action(ui, COPY, "Duplicate", "Ctrl D").clicked() {
+            execute_command(editor, Command::Duplicate);
+        }
+        if action(ui, MIRROR, "Mirror", "").clicked() {
+            execute_command(editor, Command::MirrorCopy(Axis::X));
+        }
+        if icon_button(ui, JOINT, "Turn other parts about this", "", false).clicked() {
+            execute_command(editor, Command::SetPivotHere);
+        }
+    }
+    if icon_button(ui, TRASH, "Delete", "Del", false).clicked() {
+        execute_command(editor, Command::DeleteSelected);
+    }
+}
+
+/// Rounding and bevelling, with the radius beside them.
+fn blend<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>, edge: bool) {
+    let id = egui::Id::new("w3d_blend");
+    let mut radius = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(1.0);
+    if editor.supports(Capability::Blend)
+        && let Some(r) = number(ui, "Edge radius", None, radius, 0.01..=1.0e4, 46.0)
+    {
+        ui.data_mut(|d| d.insert_temp(id, r));
+        radius = r;
+    }
+    let (round, bevel) = if edge {
+        ("Round edge", "Bevel edge")
+    } else {
+        ("Round", "Bevel")
+    };
+    if capable(ui, editor, Capability::Blend, |ui| {
+        action(ui, ROUND, round, if edge { "" } else { "R" })
+    }) {
+        execute_command(
+            editor,
+            if edge {
+                Command::FilletSelectedEdge(radius)
+            } else {
+                Command::FilletRadius(radius)
+            },
+        );
+    }
+    if capable(ui, editor, Capability::Blend, |ui| {
+        action(ui, BEVEL, bevel, "")
+    }) {
+        execute_command(
+            editor,
+            if edge {
+                Command::ChamferSelectedEdge(radius)
+            } else {
+                Command::ChamferDistance(radius)
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use w3d_kernel_fake::FakeKernel;
+
+    struct Bench<K: GeometryKernel + Default> {
+        editor: Editor<K>,
+        grid: bool,
+    }
+
+    fn editor() -> Editor<FakeKernel> {
+        let mut editor = Editor::new(FakeKernel::default());
+        editor.run(Command::AddBox);
+        editor
+    }
+
+    /// Every card, drawn with no window over `editor`.
+    fn bench<K: GeometryKernel + Default>(editor: Editor<K>) -> Harness<'static, Bench<K>> {
+        let mut harness = Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .build_ui_state(
+                |ui, bench: &mut Bench<K>| {
+                    style(ui.ctx());
+                    cards(
+                        ui.ctx(),
+                        &mut bench.editor,
+                        &mut bench.grid,
+                        Counts::default(),
+                    );
+                },
+                Bench { editor, grid: true },
+            );
+        harness.run();
+        harness
+    }
+
+    /// Read from the AccessKit tree, which is what egui builds from the widget
+    /// itself, and not from anything the test computed.
+    fn enabled<K: GeometryKernel + Default>(harness: &Harness<'_, Bench<K>>, label: &str) -> bool {
+        !harness.get_by_label(label).accesskit_node().is_disabled()
+    }
+
+    fn hover_shows<K: GeometryKernel + Default>(
+        harness: &mut Harness<'_, Bench<K>>,
+        label: &str,
+        text: &str,
+    ) -> bool {
+        harness.get_by_label(label).hover();
+        harness.run();
+        let shown = harness.query_by_label(text).is_some();
+        harness.remove_cursor();
+        harness.run();
+        shown
+    }
+
+    fn click<K: GeometryKernel + Default>(harness: &mut Harness<'_, Bench<K>>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+
+    fn click_held<K: GeometryKernel + Default>(
+        harness: &mut Harness<'_, Bench<K>>,
+        label: &str,
+        held: Modifiers,
+    ) {
+        harness.event(egui::Event::ModifiersChanged(held));
+        harness.run();
+        harness.get_by_label(label).click_modifiers(held);
+        harness.run();
+        harness.event(egui::Event::ModifiersChanged(held));
+        harness.run();
+    }
+
+    /// Every control a capability guards, and whether it is in the File menu.
+    /// Written out, because "the construction was applied to the right call
+    /// sites" is what a record once said was read and not checked; a new gated
+    /// control that is not in this list is one no test has pressed.
+    const GATED: [(bool, &str, Capability); 6] = [
+        (false, "Sweep", Capability::BentSweep),
+        (false, "Round", Capability::Blend),
+        (false, "Bevel", Capability::Blend),
+        (false, "Hollow", Capability::Shell),
+        (true, "Import STEP…", Capability::StepImport),
+        (true, "Export STEP…", Capability::StepExport),
+    ];
+
+    #[test]
+    fn a_control_the_build_cannot_serve_is_grey_and_says_why_on_hover() {
+        // FakeKernel is the one backend that denies *some* of these and not
+        // others, so one build shows both halves.
+        for (in_menu, label, cap) in GATED {
+            let mut harness = bench(editor());
+            if in_menu {
+                click(&mut harness, "File");
+            }
+            let supported = harness.state().editor.supports(cap);
+            assert_eq!(
+                enabled(&harness, label),
+                supported,
+                "{label}: the widget and `supports({cap})` disagree"
+            );
+            assert_eq!(
+                hover_shows(&mut harness, label, cap.absence()),
+                !supported,
+                "{label}: the absence is said on hover exactly when the build lacks {cap}"
+            );
+        }
+        let e = editor();
+        assert!(GATED.iter().any(|&(_, _, c)| e.supports(c)));
+        assert!(GATED.iter().any(|&(_, _, c)| !e.supports(c)));
+    }
+
+    #[test]
+    fn the_bar_offers_what_fits_the_selection_and_nothing_else() {
+        let mut editor = editor();
+        editor.document_mut().clear_selection();
+        let mut harness = bench(editor);
+        for label in ["Round", "Unite", "Duplicate", "Delete"] {
+            assert!(
+                harness.query_by_label(label).is_none(),
+                "{label}: nothing is selected"
+            );
+        }
+
+        click(&mut harness, "Box 1");
+        assert!(harness.query_by_label("Round").is_some());
+        assert!(
+            harness.query_by_label("Unite").is_none(),
+            "one solid is not two"
+        );
+
+        click(&mut harness, "Duplicate");
+        let both: Vec<_> = harness
+            .state()
+            .editor
+            .document()
+            .nodes()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(both.len(), 2);
+        harness.state_mut().editor.select_row(both[0], true);
+        harness.run();
+        assert!(harness.query_by_label("Unite").is_some());
+        assert!(harness.query_by_label("Round").is_none());
+    }
+
+    #[test]
+    fn a_colour_a_name_and_the_eye_reach_the_document() {
+        let mut harness = bench(editor());
+        click(&mut harness, "Red");
+        let id = harness.state().editor.selection()[0];
+        let node = |h: &Harness<'_, Bench<FakeKernel>>| {
+            h.state().editor.document().node(id).unwrap().clone()
+        };
+        assert_eq!(node(&harness).color, Some([0xd6, 0x1f, 0x26]));
+        click(&mut harness, "Hide Box 1");
+        assert!(!node(&harness).visible);
+        click(&mut harness, "Show Box 1");
+        assert!(node(&harness).visible);
+    }
+
+    #[test]
+    fn holding_alt_changes_what_the_bar_and_the_eye_do() {
+        let mut editor = editor();
+        editor.run(Command::AddSphere);
+        let mut harness = bench(editor);
+        assert!(harness.query_by_label("Mirror Y").is_none());
+
+        harness.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        harness.run();
+        assert!(harness.query_by_label("Duplicate").is_none());
+        click_held(&mut harness, "Mirror Y", Modifiers::ALT);
+        assert_eq!(harness.state().editor.document().len(), 3);
+
+        click_held(&mut harness, "Hide Box 1", Modifiers::ALT);
+        let seen: Vec<_> = harness
+            .state()
+            .editor
+            .document()
+            .nodes()
+            .filter(|(_, n)| n.visible)
+            .map(|(_, n)| n.name.clone())
+            .collect();
+        assert_eq!(seen, ["Box 1"]);
+
+        harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        harness.run();
+        assert!(harness.query_by_label("Mirror Y").is_none());
+    }
+
+    #[test]
+    fn a_key_locked_on_the_screen_is_held_until_it_is_pressed_again() {
+        let mut harness = bench(editor());
+        click(&mut harness, "Lock Alt");
+        harness.run();
+        assert!(locked(&harness.ctx).alt);
+        click(&mut harness, "Mirror Y");
+        click(&mut harness, "Mirror Z");
+        assert_eq!(harness.state().editor.document().len(), 3);
+
+        // The real key going down and up does not take the lock with it.
+        harness.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        harness.run();
+        harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        harness.run();
+        assert!(harness.query_by_label("Mirror Y").is_some());
+
+        click(&mut harness, "Lock Alt");
+        harness.run();
+        assert!(harness.query_by_label("Mirror Y").is_none());
+        assert_eq!(locked(&harness.ctx), Modifiers::NONE);
+
+        // Two at once, and typing is not a shortcut because of it.
+        click(&mut harness, "Lock Shift");
+        click(&mut harness, "Lock Ctrl");
+        let both = locked(&harness.ctx);
+        assert!(both.shift && both.command && !both.alt);
+    }
+
+    #[test]
+    fn holding_shift_puts_a_new_shape_where_the_selection_is() {
+        let mut editor = editor();
+        editor.run(Command::MoveTo(Vec3::new(7.0, 8.0, 9.0)));
+        editor.document_mut().clear_history();
+        let mut harness = bench(editor);
+        click_held(&mut harness, "Sphere", Modifiers::SHIFT);
+        let editor = &mut harness.state_mut().editor;
+        let at = editor.selection_bounds().unwrap().center();
+        assert!((at - Vec3::new(7.0, 8.0, 9.0)).length() < 1.0e-6, "{at:?}");
+        assert!(editor.document_mut().undo().is_some());
+        assert_eq!(editor.document().len(), 1, "one press is one step");
+    }
+
+    #[test]
+    fn a_turn_typed_once_turns_once() {
+        let mut harness = bench(editor());
+        harness.state_mut().editor.document_mut().clear_history();
+        for _ in 0..2 {
+            click(&mut harness, "Turn by X");
+            harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+            harness.event(egui::Event::Text("90".to_owned()));
+            harness.run();
+            harness.key_press(egui::Key::Enter);
+            harness.run();
+        }
+        let doc = harness.state_mut().editor.document_mut();
+        assert_eq!(doc.undo(), Some("Rotate"));
+        assert_eq!(
+            doc.undo(),
+            Some("Rotate"),
+            "the same number again is another turn"
+        );
+        assert_eq!(doc.undo(), None, "one Enter was taken for two");
+    }
+
+    #[test]
+    fn folding_a_group_puts_its_parts_away_and_keeps_them() {
+        let mut editor = editor();
+        editor.run(Command::GroupSelection);
+        let mut harness = bench(editor);
+        assert!(harness.query_by_label("Box 1").is_some());
+        click(&mut harness, "Fold Group");
+        assert!(harness.query_by_label("Box 1").is_none());
+        assert_eq!(harness.state().editor.document().len(), 2);
+        click(&mut harness, "Unfold Group");
+        assert!(harness.query_by_label("Box 1").is_some());
+    }
+
+    #[test]
+    fn a_joint_is_chosen_from_the_parts_of_what_is_selected() {
+        let mut editor = editor();
+        editor.run(Command::GroupSelection);
+        let mut harness = bench(editor);
+        click(&mut harness, "Turn about");
+        // Its row in the tree has the same name, and comes first.
+        let rows: Vec<_> = harness.get_all_by_label("Box 1").collect();
+        assert_eq!(rows.len(), 2);
+        rows[1].click();
+        drop(rows);
+        harness.run();
+        assert_eq!(
+            harness.state().editor.pivot_name().as_deref(),
+            Some("Box 1")
+        );
+    }
+
+    /// The browser's and the default desktop build's backend, through the
+    /// widgets rather than through `supports`.
+    #[cfg(feature = "truck")]
+    #[test]
+    fn on_truck_the_cone_is_offered_and_none_of_the_six() {
+        use w3d_kernel_truck::TruckKernel;
+        let with_a_box = || {
+            let mut editor = Editor::new(TruckKernel::default());
+            editor
+                .try_run(Command::AddBox)
+                .expect("a box every backend can make");
+            editor
+        };
+        for (in_menu, label, cap) in GATED {
+            let mut harness = bench(with_a_box());
+            if in_menu {
+                click(&mut harness, "File");
+            }
+            assert!(!enabled(&harness, label), "{label} is offered on truck");
+            assert!(
+                hover_shows(&mut harness, label, cap.absence()),
+                "{label} is grey on truck and does not say why"
+            );
+        }
+
+        // A press on a grey button is not a press: had it gone through, truck
+        // would have refused it in the status line.
+        let mut harness = bench(with_a_box());
+        let before = harness.state().editor.status().to_owned();
+        click(&mut harness, "Round");
+        assert_eq!(harness.state().editor.status(), before);
+
+        // The negative control for the naming: `MultiSectionLoft` is false
+        // here, and the two-circle cone must still be offered.
+        assert!(
+            !harness
+                .state()
+                .editor
+                .supports(Capability::MultiSectionLoft)
+        );
+        assert!(enabled(&harness, "Cone"));
+    }
+}

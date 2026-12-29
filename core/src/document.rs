@@ -145,6 +145,10 @@ pub struct Node {
     pub name: String,
     pub body: Body,
     pub visible: bool,
+    /// sRGB, or `None` for the modeller's default material. On a node and not on
+    /// a body, because a body is geometry: two nodes may share one and be
+    /// painted differently.
+    pub color: Option<[u8; 3]>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -177,6 +181,7 @@ impl Node {
             name: name.into(),
             body,
             visible: true,
+            color: None,
             parent: None,
             children: Vec::new(),
         }
@@ -338,6 +343,7 @@ impl<K: GeometryKernel> Document<K> {
             let mut node = Node::new(entry.name, entry.body.unwrap_or(GROUP_BODY));
             node.uid = entry.uid;
             node.visible = entry.visible;
+            node.color = entry.color;
             node.parent = parent;
             if !node.is_group() {
                 doc.created.push(node.body);
@@ -968,6 +974,90 @@ impl<K: GeometryKernel> Document<K> {
         Ok(())
     }
 
+    pub fn set_color(&mut self, id: NodeId, color: Option<[u8; 3]>) -> Result<()> {
+        let before = self.node(id)?.clone();
+        let after = Node {
+            color,
+            ..before.clone()
+        };
+        self.replace(id, "Colour", before, after);
+        Ok(())
+    }
+
+    /// The solids at or under `ids`, each once and in document order.
+    ///
+    /// What an operation on a selection acts on: selecting a group is a way of
+    /// naming what is inside it, and selecting a group *and* something in it
+    /// must not move that thing twice.
+    pub fn bodies_under(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        let under = |mut id: NodeId| loop {
+            if ids.contains(&id) {
+                return true;
+            }
+            match self.parent_of(id) {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        };
+        self.depth_first()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|&id| self.nodes.get(id).is_some_and(|n| !n.is_group()) && under(id))
+            .collect()
+    }
+
+    /// Copies `ids` with everything inside them, beside the originals, each
+    /// solid moved by `m` and each name passed through `rename`.
+    ///
+    /// Returns the copies of the topmost nodes. One undo step. Every kernel
+    /// call happens before the arena is touched, so a body that refuses to be
+    /// transformed leaves the document as it was.
+    pub fn duplicate(
+        &mut self,
+        ids: &[NodeId],
+        m: &Mat4,
+        rename: impl Fn(&str) -> String,
+    ) -> Result<Vec<NodeId>> {
+        for &id in ids {
+            self.node(id)?;
+        }
+        // (original, copy to insert), parents before children.
+        let mut plan: Vec<(NodeId, Node)> = Vec::new();
+        for (id, _) in self.depth_first() {
+            let parent = self.parent_of(id);
+            let inside = parent.is_some_and(|p| plan.iter().any(|(from, _)| *from == p));
+            if !inside && !ids.contains(&id) {
+                continue;
+            }
+            let from = self.node(id)?.clone();
+            let body = if from.is_group() {
+                GROUP_BODY
+            } else {
+                let body = self.kernel.transform(from.body, m)?;
+                self.track(body)
+            };
+            let mut copy = Node::new(rename(&from.name), body);
+            copy.visible = from.visible;
+            copy.color = from.color;
+            plan.push((id, copy));
+        }
+
+        self.history.begin("Duplicate");
+        let mut made: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut roots = Vec::new();
+        for (from, copy) in plan {
+            let parent = self.parent_of(from);
+            let inside = parent.and_then(|p| made.get(&p).copied());
+            let id = self.insert_child(copy, inside.or(parent));
+            if inside.is_none() {
+                roots.push(id);
+            }
+            made.insert(from, id);
+        }
+        self.history.commit();
+        Ok(roots)
+    }
+
     fn replace(&mut self, id: NodeId, label: &'static str, before: Node, after: Node) {
         if before == after {
             return;
@@ -1381,6 +1471,8 @@ pub struct LoadedNode {
     /// nothing to any other kernel.
     pub body: Option<Body>,
     pub visible: bool,
+    /// See [`Node::color`].
+    pub color: Option<[u8; 3]>,
     /// The node this one sits inside, by identity, and always one that appears
     /// **earlier in the list** — see [`Loaded::validate`].
     pub parent: Option<Uid>,
