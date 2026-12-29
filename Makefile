@@ -219,9 +219,19 @@ web: web-scene
 ## Not part of `make web`, and not in `make test`: it needs a nightly
 ## toolchain and rebuilds `std`, which is a minute of work and a setup
 ## requirement. `make web-both` is the pair.
+##
+## The nightly is pinned, because both unstable features and the crates that
+## probe for them move under it: from the nightly of 2026-10-11 at the latest,
+## `branches` 0.3.0 no longer compiles, and an unpinned job failed every night
+## for it. Moving the pin is a change to make on purpose and watch build.
+NIGHTLY ?= nightly-2026-10-01
+.PHONY: nightly-toolchain
+nightly-toolchain:
+	rustup toolchain install $(NIGHTLY) --profile minimal --component rust-src
+
 web-threaded:
-	rustup target add --toolchain nightly $(WASM_TARGET)
-	RUSTFLAGS="$(THREAD_RUSTFLAGS)" $(CARGO) +nightly build -p w3d-web --release \
+	rustup target add --toolchain $(NIGHTLY) $(WASM_TARGET)
+	RUSTFLAGS="$(THREAD_RUSTFLAGS)" $(CARGO) +$(NIGHTLY) build -p w3d-web --release \
 	    --features threads --target $(WASM_TARGET) -Z build-std=std,panic_abort
 	wasm-bindgen --target web --no-typescript --split-linked-modules \
 	    --out-dir $(WASM_OUT)/threaded target/$(WASM_TARGET)/release/w3d_web.wasm

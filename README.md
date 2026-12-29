@@ -47,7 +47,7 @@ make test       # check, clippy -D warnings, licences, and the tests
 make wasm       # the same code, built for wasm32-unknown-unknown
 make test-occt  # real geometry, and a click that names a face (needs OCCT)
 make web        # the browser bundle, into web/dist/ (needs wasm-bindgen-cli)
-make web-threaded # the same, with threads: shared memory and a rayon pool (nightly)
+make web-threaded # the same, with threads: shared memory and a rayon pool (make nightly-toolchain)
 make web-serve  # serve it with COOP/COEP; --no-isolation to watch it degrade
 make web-test   # drive it in headless Chromium (needs npm install in web/test/)
 make app-test   # open the modeller in a real window under Xvfb, and check it drew

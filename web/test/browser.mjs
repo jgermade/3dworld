@@ -89,9 +89,9 @@ const EXECUTABLE = process.env.W3D_CHROME ?? (fs.existsSync(OPT_CHROME) ? OPT_CH
  * `THREADED_BUILT`: both answers assert. With them, `?doc=occt` must open the
  * document with OpenCASCADE; without them, the page must say what is missing.
  */
+const OCCT_SCENE_BUILT = fs.existsSync(path.join(root, 'web', 'scene-occt.w3d'));
 const OCCT_BUILT =
-  fs.existsSync(path.join(root, 'web', 'dist', 'occt', 'w3d_occt.mjs')) &&
-  fs.existsSync(path.join(root, 'web', 'scene-occt.w3d'));
+  fs.existsSync(path.join(root, 'web', 'dist', 'occt', 'w3d_occt.mjs')) && OCCT_SCENE_BUILT;
 
 const THREADED_BUILT = fs.existsSync(
   path.join(root, 'web', 'dist', 'threaded', 'w3d_web.js'),
@@ -163,6 +163,7 @@ async function run({
   breakWorker = false,
   noDocument = false,
   occtDocument = false,
+  refuseWebgl = 0,
 } = {}) {
   const { proc, url } = await serve({ isolated });
   // `?coi=off` is the page's own hook for skipping service-worker registration.
@@ -197,6 +198,22 @@ async function run({
   const browser = await chromium.launch(launchOptions);
   try {
     const page = await browser.newPage({ viewport: { width: 960, height: 660 } });
+    // The first `refuseWebgl` requests for a WebGL2 context are refused, as
+    // Chromium does on its own right after WebGPU has failed — but every time,
+    // so that the check does not depend on the browser misbehaving today.
+    if (refuseWebgl) {
+      await page.addInitScript((times) => {
+        const original = HTMLCanvasElement.prototype.getContext;
+        globalThis.__refused = 0;
+        HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+          if (type === 'webgl2' && globalThis.__refused < times) {
+            globalThis.__refused += 1;
+            return null;
+          }
+          return original.call(this, type, ...rest);
+        };
+      }, refuseWebgl);
+    }
     const consoleErrors = [];
     page.on('pageerror', (e) => consoleErrors.push(String(e)));
     // Every response this origin served, with the bytes the page actually
@@ -231,6 +248,8 @@ async function run({
       const s = globalThis.__w3d ?? {};
       return {
         ready: !!s.ready,
+        refused: globalThis.__refused ?? 0,
+        canvases: document.querySelectorAll('#viewport canvas').length,
         error: s.error ?? null,
         caps: s.caps ?? null,
         report: s.report ?? null,
@@ -483,6 +502,22 @@ console.log('\n— WebGL2, the fallback —');
     checkCanvasFit(r);
     check('nothing threw', r.consoleErrors.length === 0, r.consoleErrors.join(' | '));
   }
+}
+
+console.log('\n— WebGL2 refused once, then granted —');
+{
+  const r = await run({ isolated: true, webgpu: false, refuseWebgl: 1 });
+  check('a context really was refused', r.refused === 1, `${r.refused} refused`);
+  check('and the page started anyway', r.ready, r.error ?? '');
+  check('on a canvas that shows a solid', r.colours > DRAWN, `${r.colours} distinct colours`);
+  check('and the spent canvas is gone', r.canvases === 1, `${r.canvases} in the page`);
+}
+
+console.log('\n— no WebGL2 at all: the page must say so —');
+{
+  const r = await run({ isolated: true, webgpu: false, refuseWebgl: 99 });
+  check('it gives up rather than asking for ever', !r.ready && !!r.error, r.error ?? '(no error)');
+  check('having asked a bounded number of times', r.refused > 1 && r.refused < 10, `${r.refused} refused`);
 }
 
 console.log('\n— the worker boundary: the boot path —');
@@ -806,6 +841,13 @@ console.log('\n— a document only OpenCASCADE can open —');
     const modules = r.responses.filter((x) => x.path.endsWith('/w3d_occt.wasm'));
     check('the module was fetched once', modules.length === 1, `${modules.length} request(s)`);
     check('nothing threw', r.consoleErrors.length === 0, r.consoleErrors.join(' | '));
+  } else if (r.ready && !OCCT_SCENE_BUILT) {
+    // Neither half is built, which is what the nightly job and the deployed
+    // page have: the document is a 404, so nobody ever learns that it wanted
+    // OpenCASCADE. What the page owes is the same as with `?doc=off`.
+    check('it falls back to the built-in scene and does not claim a document',
+      r.report.source === 'built-in scene', r.report.source);
+    check('the canvas is not blank', r.colours >= DRAWN, `${r.colours} distinct colours`);
   } else if (r.ready) {
     // Without the module the page must still come up — on the built-in scene
     // — and must say it could not open the document, and why.
