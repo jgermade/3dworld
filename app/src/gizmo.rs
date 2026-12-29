@@ -149,8 +149,9 @@ pub fn swept_angle(centre: Pos2, start: Pos2, now: Pos2, facing: f64, mods: Mods
 pub enum Handle {
     /// Move the selection along a world axis.
     Translate { axis: Vec3 },
-    /// Turn the selection about a world axis through its centre.
-    Rotate { axis: Vec3 },
+    /// Turn the selection about a direction: one of the room's axes, or for a
+    /// limb with a joint one of its own. `of` is which of the three it is.
+    Rotate { axis: Vec3, of: Vec3 },
     /// Pull the selected face along its normal — outward adds material,
     /// inward cuts.
     PushPull {

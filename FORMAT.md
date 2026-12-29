@@ -88,6 +88,7 @@ Required. UTF-8 JSON.
 | `nodes[].name` | A label. **Not an identifier**; two nodes may share one. |
 | `nodes[].visible` | Whether it is drawn. |
 | `nodes[].color` | Optional. `"#rrggbb"`, sRGB. Absent means the reader's default material. Added on 2026-12-29 without a new version: a reader that does not know it draws the same solids unpainted. A reader that does must refuse a value of another shape. |
+| `nodes[].joint` | Optional, **on a group only**: where the group turns. `{ "at": [x,y,z], "x": [x,y,z], "z": [x,y,z], "pose": [a,b,c] }`. `x` and `z` are two of the joint's axes with the group at rest, of length one and square to each other; the third is `z` × `x`. `pose` is how far the group is turned from there, in degrees: about `x`, then `y`, then `z` of the axes at rest. The solids are stored **as posed**, so a reader that ignores this draws the right thing. Added on 2026-12-29 without a new version, for that reason. A reader that knows it must refuse one on a solid, or one whose two directions are parallel. |
 | `nodes[].parent` | The `uid` of the node this one sits inside. Absent at the document's root. |
 | `nodes[].geometry` | The path of its blob inside the archive. **Absent for a group** — a node that is structure and carries no solid. |
 

@@ -7,6 +7,7 @@
 
 use crate::arena::{Arena, Id};
 use crate::history::{Edit, History};
+use crate::joint::Joint;
 use std::collections::{HashMap, HashSet};
 use w3d_kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, KernelError, Mat4, Mesh, Quality, Tolerance,
@@ -137,7 +138,7 @@ impl PushPull {
 }
 
 /// One solid in the document, with the things a user gave it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     /// The identity that survives a save. [`Uid::UNASSIGNED`] until the node
     /// is in a document, which is the only thing that hands them out.
@@ -149,6 +150,8 @@ pub struct Node {
     /// a body, because a body is geometry: two nodes may share one and be
     /// painted differently.
     pub color: Option<[u8; 3]>,
+    /// Where a group turns. On a group only.
+    pub joint: Option<Joint>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -182,6 +185,7 @@ impl Node {
             body,
             visible: true,
             color: None,
+            joint: None,
             parent: None,
             children: Vec::new(),
         }
@@ -344,6 +348,7 @@ impl<K: GeometryKernel> Document<K> {
             node.uid = entry.uid;
             node.visible = entry.visible;
             node.color = entry.color;
+            node.joint = entry.joint;
             node.parent = parent;
             if !node.is_group() {
                 doc.created.push(node.body);
@@ -984,12 +989,48 @@ impl<K: GeometryKernel> Document<K> {
         Ok(())
     }
 
+    /// Gives a group the point and axes it turns about, or takes them away.
+    pub fn set_joint(&mut self, id: NodeId, joint: Option<Joint>) -> Result<()> {
+        let before = self.node(id)?.clone();
+        if !before.is_group() {
+            return Err(KernelError::Degenerate("only a group has a joint").into());
+        }
+        if joint.is_some_and(|j| !j.is_sound()) {
+            return Err(KernelError::Degenerate("a joint needs a place and two directions").into());
+        }
+        let after = Node {
+            joint,
+            ..before.clone()
+        };
+        self.replace(id, "Joint", before, after);
+        Ok(())
+    }
+
+    /// Carries the joints at and under `ids` along with solids `m` has moved.
+    ///
+    /// Not part of [`Document::transform`], which is about one solid: a hand
+    /// that is moved on its own does not take the elbow with it.
+    pub fn carry_joints(&mut self, ids: &[NodeId], m: &Mat4) -> Result<()> {
+        for id in self.nodes_under(ids) {
+            if let Some(joint) = self.node(id)?.joint {
+                self.set_joint(id, Some(joint.carried(m)))?;
+            }
+        }
+        Ok(())
+    }
+
     /// The solids at or under `ids`, each once and in document order.
     ///
     /// What an operation on a selection acts on: selecting a group is a way of
     /// naming what is inside it, and selecting a group *and* something in it
     /// must not move that thing twice.
     pub fn bodies_under(&self, ids: &[NodeId]) -> Vec<NodeId> {
+        let mut inside = self.nodes_under(ids);
+        inside.retain(|&id| self.nodes.get(id).is_some_and(|n| !n.is_group()));
+        inside
+    }
+
+    fn nodes_under(&self, ids: &[NodeId]) -> Vec<NodeId> {
         let under = |mut id: NodeId| loop {
             if ids.contains(&id) {
                 return true;
@@ -1002,7 +1043,7 @@ impl<K: GeometryKernel> Document<K> {
         self.depth_first()
             .into_iter()
             .map(|(id, _)| id)
-            .filter(|&id| self.nodes.get(id).is_some_and(|n| !n.is_group()) && under(id))
+            .filter(|&id| under(id))
             .collect()
     }
 
@@ -1039,6 +1080,7 @@ impl<K: GeometryKernel> Document<K> {
             let mut copy = Node::new(rename(&from.name), body);
             copy.visible = from.visible;
             copy.color = from.color;
+            copy.joint = from.joint.map(|j| j.carried(m));
             plan.push((id, copy));
         }
 
@@ -1462,7 +1504,7 @@ pub struct Loaded {
 
 /// One node as a file holds it: an identity, a place in the tree, and the
 /// geometry it stands for — or none, where it is a group.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoadedNode {
     pub uid: Uid,
     pub name: String,
@@ -1473,6 +1515,8 @@ pub struct LoadedNode {
     pub visible: bool,
     /// See [`Node::color`].
     pub color: Option<[u8; 3]>,
+    /// See [`Node::joint`].
+    pub joint: Option<Joint>,
     /// The node this one sits inside, by identity, and always one that appears
     /// **earlier in the list** — see [`Loaded::validate`].
     pub parent: Option<Uid>,

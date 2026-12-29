@@ -31,6 +31,17 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepLib.hxx>
+#include <GeomAPI_Interpolate.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <TColStd_Array1OfInteger.hxx>
+#include <TColStd_Array1OfReal.hxx>
+#include <TColgp_Array2OfPnt.hxx>
+#include <TColStd_HArray1OfReal.hxx>
+#include <TColgp_HArray1OfPnt.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
@@ -77,6 +88,7 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Solid.hxx>
 #include <TopoDS_Shape.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_GTrsf.hxx>
@@ -486,6 +498,32 @@ gp_Pnt profile_point(const W3dOcctProfile &p, double u, double v) {
                 p.origin[2] + p.x_axis[2] * u + p.y_axis[2] * v);
 }
 
+/// The closed curve through a smooth profile's points.
+Handle(Geom_BSplineCurve) smooth_curve(const W3dOcctProfile &p) {
+  Handle(TColgp_HArray1OfPnt) points =
+      new TColgp_HArray1OfPnt(1, static_cast<Standard_Integer>(p.vertex_count));
+  for (uint32_t i = 0; i < p.vertex_count; ++i) {
+    points->SetValue(static_cast<Standard_Integer>(i + 1),
+                     profile_point(p, p.vertices[i * 2], p.vertices[i * 2 + 1]));
+  }
+  // The same parameters whatever the shape. Left to itself this spaces them
+  // by the distances between the points, so every section of a loft had knots
+  // of its own, the surface had the knots of all of them, and thirteen
+  // sections took longer to join than anybody waits.
+  Handle(TColStd_HArray1OfReal) parameters =
+      new TColStd_HArray1OfReal(1, static_cast<Standard_Integer>(p.vertex_count) + 1);
+  for (Standard_Integer i = parameters->Lower(); i <= parameters->Upper(); ++i) {
+    parameters->SetValue(i, static_cast<Standard_Real>(i - 1));
+  }
+  GeomAPI_Interpolate through(points, parameters, Standard_True /* periodic */,
+                              Precision::Confusion());
+  through.Perform();
+  if (!through.IsDone()) {
+    throw Standard_Failure("no smooth curve goes through those points");
+  }
+  return through.Curve();
+}
+
 /// The closed outline a profile describes, in three dimensions.
 ///
 /// A rectangle and a circle are centred on the plane's origin, as the contract
@@ -497,6 +535,9 @@ TopoDS_Wire profile_wire(const W3dOcctProfile &p) {
   if (p.kind == 1) { // a disc
     const gp_Circ circle(profile_plane(p), p.p1);
     return BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circle).Edge()).Wire();
+  }
+  if (p.kind == 3 && p.vertices && p.vertex_count >= 3) { // one closed curve
+    return BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(smooth_curve(p)).Edge()).Wire();
   }
   BRepBuilderAPI_MakePolygon poly;
   if (p.kind == 2 && p.vertices && p.vertex_count >= 3) {
@@ -520,6 +561,175 @@ TopoDS_Wire profile_wire(const W3dOcctProfile &p) {
 TopoDS_Face profile_face(const W3dOcctProfile &p) {
   const TopoDS_Wire wire = profile_wire(p);
   return BRepBuilderAPI_MakeFace(gp_Pln(profile_plane(p)), wire, Standard_True).Face();
+}
+
+/// Whether every section is drawn with the same number of points, so that each
+/// point has its own partner in the next one up. Two are a straight matter, and
+/// `ThruSections` has no trouble with it.
+bool can_be_skinned(const W3dOcctProfile *profiles, uint32_t count) {
+  if (count < 3) {
+    return false;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const W3dOcctProfile &p = profiles[i];
+    if ((p.kind != 2 && p.kind != 3) || !p.vertices || p.vertex_count < 3 ||
+        p.kind != profiles[0].kind || p.vertex_count != profiles[0].vertex_count) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The slope a curve takes at each of `at`, so that between two of `values` it
+/// never leaves the range they set (Fritsch and Carlson, 1980).
+std::vector<double> gentle_slopes(const std::vector<double> &at, const std::vector<double> &values) {
+  const size_t n = at.size();
+  const auto step = [&](size_t i) { return at[i + 1] - at[i]; };
+  const auto rise = [&](size_t i) { return (values[i + 1] - values[i]) / step(i); };
+  std::vector<double> slopes(n, 0.0);
+  for (size_t i = 1; i + 1 < n; ++i) {
+    const double before = rise(i - 1), after = rise(i);
+    if (before * after > 0.0) {
+      const double a = 2.0 * step(i) + step(i - 1), b = step(i) + 2.0 * step(i - 1);
+      slopes[i] = (a + b) / (a / before + b / after);
+    }
+  }
+  const auto end = [](double near, double far, double h, double further) {
+    const double slope = ((2.0 * h + further) * near - h * far) / (h + further);
+    if (slope * near <= 0.0) {
+      return 0.0;
+    }
+    return near * far <= 0.0 && std::abs(slope) > 3.0 * std::abs(near) ? 3.0 * near : slope;
+  };
+  slopes[0] = end(rise(0), rise(1), step(0), step(1));
+  slopes[n - 1] = end(rise(n - 2), rise(n - 3), step(n - 2), step(n - 3));
+  return slopes;
+}
+
+/// A solid whose sides pass through every section and swing outside none.
+///
+/// `ThruSections` approximates its sides. Sections are not evenly far apart — a
+/// rounded end is four of them in the space of one — and there it swung out to
+/// twenty times the size of a limb, or never came back at all. These are the
+/// same cubics worked out directly: each point goes to its partner in the next
+/// section, and a limb typed as nine wide is nine wide and not nine and a bit.
+TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
+  const bool smooth = profiles[0].kind == 3;
+  const auto corners = static_cast<Standard_Integer>(profiles[0].vertex_count);
+  std::vector<Handle(Geom_BSplineCurve)> curves;
+  std::vector<std::vector<gp_Pnt>> rows;
+  for (uint32_t i = 0; i < count; ++i) {
+    std::vector<gp_Pnt> row;
+    if (smooth) {
+      curves.push_back(smooth_curve(profiles[i]));
+      for (Standard_Integer k = 1; k <= curves.back()->NbPoles(); ++k) {
+        row.push_back(curves.back()->Pole(k));
+      }
+    } else {
+      for (Standard_Integer k = 0; k < corners; ++k) {
+        row.push_back(profile_point(profiles[i], profiles[i].vertices[k * 2],
+                                    profiles[i].vertices[k * 2 + 1]));
+      }
+    }
+    rows.push_back(std::move(row));
+  }
+  const size_t across = rows[0].size();
+
+  // As far along as the points have gone, on average.
+  std::vector<double> at(count, 0.0);
+  for (uint32_t i = 1; i < count; ++i) {
+    double gone = 0.0;
+    for (size_t k = 0; k < across; ++k) {
+      gone += rows[i][k].Distance(rows[i - 1][k]);
+    }
+    at[i] = at[i - 1] + gone / static_cast<double>(across);
+    if (at[i] - at[i - 1] <= Precision::Confusion()) {
+      throw Standard_Failure("two of the sections are in the same place");
+    }
+  }
+
+  // The cubics as poles: each section, and a third of the way along its slope
+  // to either side.
+  const auto up = static_cast<Standard_Integer>(2 * count);
+  std::vector<std::vector<gp_Pnt>> poles(across, std::vector<gp_Pnt>(up));
+  for (size_t k = 0; k < across; ++k) {
+    for (int axis = 1; axis <= 3; ++axis) {
+      std::vector<double> values;
+      for (const auto &row : rows) {
+        values.push_back(row[k].Coord(axis));
+      }
+      const std::vector<double> slopes = gentle_slopes(at, values);
+      const size_t last = count - 1;
+      poles[k][0].SetCoord(axis, values[0]);
+      poles[k][up - 1].SetCoord(axis, values[last]);
+      for (size_t i = 0; i < last; ++i) {
+        const double third = (at[i + 1] - at[i]) / 3.0;
+        poles[k][2 * i + 1].SetCoord(axis, values[i] + third * slopes[i]);
+        poles[k][2 * i + 2].SetCoord(axis, values[i + 1] - third * slopes[i + 1]);
+      }
+    }
+  }
+  const auto knots = static_cast<Standard_Integer>(count);
+  TColStd_Array1OfReal up_knots(1, knots);
+  TColStd_Array1OfInteger up_mults(1, knots);
+  for (Standard_Integer i = 1; i <= knots; ++i) {
+    up_knots.SetValue(i, at[i - 1]);
+    up_mults.SetValue(i, i == 1 || i == knots ? 4 : 2);
+  }
+
+  BRepBuilderAPI_Sewing sewing(1.0e-5);
+  const auto side = [&](const std::vector<size_t> &columns, const TColStd_Array1OfReal &round_knots,
+                        const TColStd_Array1OfInteger &round_mults, int degree, bool periodic) {
+    TColgp_Array2OfPnt grid(1, static_cast<Standard_Integer>(columns.size()), 1, up);
+    for (size_t c = 0; c < columns.size(); ++c) {
+      for (Standard_Integer v = 0; v < up; ++v) {
+        grid.SetValue(static_cast<Standard_Integer>(c + 1), v + 1, poles[columns[c]][v]);
+      }
+    }
+    Handle(Geom_BSplineSurface) surface =
+        new Geom_BSplineSurface(grid, round_knots, up_knots, round_mults, up_mults, degree, 3,
+                                periodic ? Standard_True : Standard_False, Standard_False);
+    BRepBuilderAPI_MakeFace face(surface, Precision::Confusion());
+    if (!face.IsDone()) {
+      throw Standard_Failure("a side of the sections could not be made");
+    }
+    sewing.Add(face.Face());
+  };
+  if (smooth) {
+    std::vector<size_t> columns(across);
+    for (size_t k = 0; k < across; ++k) {
+      columns[k] = k;
+    }
+    TColStd_Array1OfReal round_knots(1, curves[0]->NbKnots());
+    TColStd_Array1OfInteger round_mults(1, curves[0]->NbKnots());
+    for (Standard_Integer i = 1; i <= curves[0]->NbKnots(); ++i) {
+      round_knots.SetValue(i, curves[0]->Knot(i));
+      round_mults.SetValue(i, curves[0]->Multiplicity(i));
+    }
+    side(columns, round_knots, round_mults, curves[0]->Degree(), true);
+  } else {
+    TColStd_Array1OfReal round_knots(1, 2);
+    round_knots.SetValue(1, 0.0);
+    round_knots.SetValue(2, 1.0);
+    TColStd_Array1OfInteger round_mults(1, 2);
+    round_mults.Init(2);
+    for (size_t k = 0; k < across; ++k) {
+      side({k, (k + 1) % across}, round_knots, round_mults, 1, false);
+    }
+  }
+  sewing.Add(profile_face(profiles[0]));
+  sewing.Add(profile_face(profiles[count - 1]));
+  sewing.Perform();
+
+  TopExp_Explorer shells(sewing.SewedShape(), TopAbs_SHELL);
+  if (!shells.More() || sewing.NbFreeEdges() != 0) {
+    throw Standard_Failure("the sections do not close into a solid");
+  }
+  TopoDS_Solid solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shells.Current())).Solid();
+  if (!BRepLib::OrientClosedSolid(solid)) {
+    throw Standard_Failure("the sections do not close into a solid");
+  }
+  return solid;
 }
 
 gp_Vec profile_normal(const W3dOcctProfile &p) { return gp_Vec(profile_plane(p).Direction()); }
@@ -619,6 +829,10 @@ int32_t w3d_occt_loft(W3dOcctContext *ctx, const W3dOcctProfile *profiles, uint3
     // Through the sections, in order, each on its own plane. Both the profiles
     // and the planes were thrown away before 2026-09-14: a loft of anything was
     // a box 20 tall, so a cone came out a cylinder and nothing said so.
+    if (can_be_skinned(profiles, profile_count)) {
+      *out = ctx->store(skinned(profiles, profile_count));
+      return W3D_OCCT_OK;
+    }
     BRepOffsetAPI_ThruSections maker(Standard_True /* build a solid */);
     for (uint32_t i = 0; i < profile_count; ++i) {
       maker.AddWire(profile_wire(profiles[i]));

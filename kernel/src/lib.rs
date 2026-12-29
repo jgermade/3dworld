@@ -107,9 +107,22 @@ pub enum BooleanOp {
 /// say where it is, in the same plane.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Profile {
-    Rectangle { width: f64, height: f64 },
-    Circle { radius: f64 },
-    Polygon { vertices: Vec<(f64, f64)> },
+    Rectangle {
+        width: f64,
+        height: f64,
+    },
+    Circle {
+        radius: f64,
+    },
+    Polygon {
+        vertices: Vec<(f64, f64)>,
+    },
+    /// One closed curve with no corners, through these points in order. Its
+    /// side is a single face, where a polygon's is one for each edge. Needs
+    /// [`Capability::SmoothProfile`].
+    Smooth {
+        vertices: Vec<(f64, f64)>,
+    },
 }
 
 impl Profile {
@@ -142,7 +155,10 @@ impl Profile {
                     ));
                 }
             }
-            Self::Polygon { vertices } => {
+            // The points of a smooth one are held to what a polygon's are.
+            // The curve between them bulges a little further, and two sides
+            // nearly touching could cross; that is the backend's to refuse.
+            Self::Polygon { vertices } | Self::Smooth { vertices } => {
                 if vertices.len() < 3 {
                     return Err(KernelError::Degenerate(
                         "a polygon profile needs at least three vertices",
@@ -169,7 +185,7 @@ impl Profile {
     /// whichever direction the user's mouse went.
     pub fn signed_area(&self) -> f64 {
         match self {
-            Self::Polygon { vertices } => polygon_area(vertices) / 2.0,
+            Self::Polygon { vertices } | Self::Smooth { vertices } => polygon_area(vertices) / 2.0,
             _ => 0.0,
         }
     }
@@ -504,6 +520,9 @@ pub enum Capability {
     /// between two wires, three is that plus a stitch, and a backend can have
     /// the first without the second.
     MultiSectionLoft,
+    /// A profile that is one curve: [`Profile::Smooth`], in every operation
+    /// that takes a profile.
+    SmoothProfile,
     /// Reading a STEP file: [`GeometryKernel::import_step`].
     StepImport,
     /// Writing one: [`GeometryKernel::export_step`].
@@ -530,11 +549,12 @@ impl Capability {
     ///
     /// An array rather than an iterator so that adding a variant without
     /// adding it here is a length mismatch at compile time.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 8] = [
         Capability::Blend,
         Capability::Shell,
         Capability::BentSweep,
         Capability::MultiSectionLoft,
+        Capability::SmoothProfile,
         Capability::StepImport,
         Capability::StepExport,
         Capability::EdgeIdentity,
@@ -552,6 +572,7 @@ impl Capability {
             Capability::Shell => "this build cannot hollow a solid",
             Capability::BentSweep => "this build sweeps along a straight path only",
             Capability::MultiSectionLoft => "this build lofts between two profiles only",
+            Capability::SmoothProfile => "this build cannot draw a smooth outline",
             Capability::StepImport => "this build cannot read a STEP file",
             Capability::StepExport => "this build cannot write a STEP file",
             Capability::EdgeIdentity => "this build cannot say which edge a line belongs to",
@@ -566,6 +587,7 @@ impl fmt::Display for Capability {
             Capability::Shell => "shell",
             Capability::BentSweep => "bent sweep",
             Capability::MultiSectionLoft => "multi-section loft",
+            Capability::SmoothProfile => "smooth profile",
             Capability::StepImport => "STEP import",
             Capability::StepExport => "STEP export",
             Capability::EdgeIdentity => "edge identity",

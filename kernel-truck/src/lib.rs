@@ -604,6 +604,11 @@ fn profile_wire(profile: &Profile, plane: &SketchPlane) -> Result<Wire> {
             }
             corners(&points)
         }
+        Profile::Smooth { .. } => {
+            return Err(KernelError::Unsupported(
+                "this backend draws a profile out of lines and circles only",
+            ));
+        }
     };
     Ok(wire)
 }
@@ -717,6 +722,7 @@ impl GeometryKernel for TruckKernel {
             | Capability::Shell
             | Capability::BentSweep
             | Capability::MultiSectionLoft
+            | Capability::SmoothProfile
             | Capability::StepImport
             | Capability::StepExport => false,
             Capability::EdgeIdentity => true,

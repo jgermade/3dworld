@@ -14,14 +14,23 @@ use std::path::{Path, PathBuf};
 use w3d_core::kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, Mat4, Profile, SketchPlane, Vec3,
 };
-use w3d_core::{Document, NodeId};
+use w3d_core::{Document, Joint, NodeId};
 use w3d_render::{Camera, Pick};
+
+use crate::sections::Sections;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
     X,
     Y,
     Z,
+}
+
+/// `turn` about this point and not about the origin.
+fn about(at: Vec3, turn: &Mat4) -> Mat4 {
+    Mat4::from_translation(at)
+        .mul(turn)
+        .mul(&Mat4::from_translation(-at))
 }
 
 /// A semantic action. The shell decides which key or button produces one; this
@@ -40,6 +49,11 @@ pub enum Command {
         node: NodeId,
         new_parent: Option<NodeId>,
     },
+    /// Start a solid made of sections, change it, make it, or give it up.
+    StartSections,
+    SetSections(Sections),
+    FinishSections,
+    CancelSections,
     EnterSketchMode,
     FinishSketch,
     CancelSketch,
@@ -73,6 +87,11 @@ pub enum Command {
     /// Turn the selection as one thing: about X, then Y, then Z, in degrees,
     /// about [`Editor::pivot`] or, without one, its own centre.
     RotateBy(Vec3),
+    /// Put the selected group's joint at these angles, in degrees.
+    Pose(Vec3),
+    /// Select the limb the selection is part of: the nearest group round it
+    /// that has a joint.
+    SelectLimb,
     /// Put the centre of the selection's bounds here.
     MoveTo(Vec3),
     /// Scale the selection about its centre until its bounds have this size.
@@ -276,6 +295,9 @@ pub struct Editor<K: GeometryKernel> {
     selected_edge: Option<(NodeId, u32, [f32; 3], [f32; 3])>,
     hovered_edge: EdgeHover,
     sketch_state: SketchState,
+    sections: Option<Sections>,
+    /// The last ones made, for how their corners and ends were.
+    finish: Sections,
     /// The point rotations turn about: a joint. It outlives the selection it was
     /// taken from, because the use of it is to select something else and turn
     /// that.
@@ -307,10 +329,17 @@ impl<K: GeometryKernel> Editor<K> {
             selected_edge: None,
             hovered_edge: EdgeHover::None,
             sketch_state: SketchState::default(),
+            sections: None,
+            finish: Sections::default(),
             pivot: None,
             measured: RefCell::default(),
             pending_pull: None,
         }
+    }
+
+    /// The solid being made out of sections, while one is.
+    pub fn sections(&self) -> Option<&Sections> {
+        self.sections.as_ref()
     }
 
     pub fn sketch_state(&self) -> &SketchState {
@@ -936,6 +965,47 @@ impl<K: GeometryKernel> Editor<K> {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            Command::StartSections => {
+                for cap in [Capability::MultiSectionLoft, Capability::SmoothProfile] {
+                    if !self.supports(cap) {
+                        return Err(cap.absence().to_owned());
+                    }
+                }
+                // Finished as the last one was: plates come in families.
+                self.sections = Some(Sections {
+                    list: Sections::default().list,
+                    ..self.finish.clone()
+                });
+                Ok(String::from("give each section its height and its size"))
+            }
+            Command::SetSections(sections) => {
+                let said = sections.trouble().unwrap_or("sections changed").to_owned();
+                self.sections = Some(sections);
+                Ok(said)
+            }
+            Command::FinishSections => match self.sections.take() {
+                None => Err(String::from("no sections to make a solid of")),
+                Some(sections) => {
+                    let made = match sections.trouble() {
+                        Some(why) => Err(why.to_owned()),
+                        None => {
+                            let (profiles, planes) = sections.profiles();
+                            self.add("Shape", |doc, name| doc.add_loft(name, &profiles, &planes))
+                        }
+                    };
+                    if made.is_err() {
+                        // Still there to be put right.
+                        self.sections = Some(sections);
+                    } else {
+                        self.finish = sections;
+                    }
+                    made
+                }
+            },
+            Command::CancelSections => {
+                self.sections = None;
+                Ok(String::from("sections given up"))
+            }
             Command::EnterSketchMode => {
                 let plane = if let Some((id, face_id)) = self.selected_face {
                     if let Ok(mesh) = self.doc.mesh(id) {
@@ -1022,7 +1092,9 @@ impl<K: GeometryKernel> Editor<K> {
                 Ok(String::from("selection cleared"))
             }
             Command::Escape => {
-                if self.sketch_state.active {
+                if self.sections.take().is_some() {
+                    Ok(String::from("sections given up"))
+                } else if self.sketch_state.active {
                     self.sketch_state.active = false;
                     self.sketch_state.points.clear();
                     Ok(String::from("sketch cancelled"))
@@ -1073,7 +1145,14 @@ impl<K: GeometryKernel> Editor<K> {
             Command::ImportStepPath(path) => self.import_step(path),
             Command::ExportStepPath(path) => self.export_step(Some(path)),
             Command::ZoomToFit => {
-                let bounds = self.doc.visible_bounds();
+                let mut bounds = self.doc.visible_bounds();
+                if let Some(sections) = &self.sections {
+                    // What is being made, and not everything round it.
+                    bounds = Aabb::EMPTY;
+                    for p in sections.wires().into_iter().flatten() {
+                        bounds.expand(p);
+                    }
+                }
                 if bounds.is_empty() {
                     Ok(String::from("nothing to frame"))
                 } else {
@@ -1099,6 +1178,7 @@ impl<K: GeometryKernel> Editor<K> {
                     for id in self.doc.bodies_under(&selected) {
                         let _ = self.doc.transform(id, &m);
                     }
+                    let _ = self.doc.carry_joints(&selected, &m);
                     self.doc.commit_transaction();
                     Ok(format!("translated {} object(s)", selected.len()))
                 }
@@ -1129,7 +1209,9 @@ impl<K: GeometryKernel> Editor<K> {
                         1.0e-12,
                     ));
                 self.turn_selection(&turn).map(|n| {
-                    let about = if self.pivot.is_some() {
+                    let about = if self.selected_joint().is_some() {
+                        "its joint"
+                    } else if self.pivot.is_some() {
                         "the pivot"
                     } else {
                         "its centre"
@@ -1137,6 +1219,28 @@ impl<K: GeometryKernel> Editor<K> {
                     format!("turned {n} object(s) about {about}")
                 })
             }
+            Command::Pose(degrees) => match self.selected_joint() {
+                Some((id, joint)) => {
+                    let (joint, turn) = joint.posed(degrees);
+                    self.turn_limb(id, joint, &turn).map(|_| {
+                        format!(
+                            "{} at {:.1}, {:.1}, {:.1}°",
+                            self.name_of(id),
+                            degrees.x,
+                            degrees.y,
+                            degrees.z
+                        )
+                    })
+                }
+                None => Err(String::from("posing needs one group that has a joint")),
+            },
+            Command::SelectLimb => match self.limb_above() {
+                Some(id) => {
+                    self.select_row(id, false);
+                    Ok(self.status.clone())
+                }
+                None => Err(String::from("this is not part of a limb with a joint")),
+            },
             Command::MoveTo(to) => self.selection_bounds().and_then(|b| {
                 self.transform_selection("Move", &Mat4::from_translation(to - b.center()))
                     .map(|n| format!("moved {n} object(s)"))
@@ -1221,6 +1325,21 @@ impl<K: GeometryKernel> Editor<K> {
                 self.doc.commit_transaction();
                 Ok(format!("deleted {} other part(s)", gone.len()))
             }
+            Command::SetPivotHere if self.selected_group().is_some() => self
+                .selection_bounds()
+                .and_then(|b| self.joint_at(b.center(), "its centre")),
+            Command::PivotOn(part) if self.selected_group().is_some() => {
+                let name = self.name_of(part);
+                self.bounds_under(&[part])
+                    .and_then(|b| self.joint_at(b.center(), &name))
+            }
+            Command::ClearPivot if self.selected_joint().is_some() => {
+                let id = self.selection()[0];
+                self.doc
+                    .set_joint(id, None)
+                    .map(|()| format!("{} has no joint now", self.name_of(id)))
+                    .map_err(|e| e.to_string())
+            }
             Command::SetPivotHere => self.selection_bounds().map(|b| {
                 let name = match self.selection()[..] {
                     [id] => self.name_of(id),
@@ -1255,12 +1374,72 @@ impl<K: GeometryKernel> Editor<K> {
 
     /// The point rotations turn about, when one has been chosen.
     pub fn pivot(&self) -> Option<Vec3> {
+        if let Some((_, joint)) = self.selected_joint() {
+            return Some(joint.at);
+        }
         self.pivot.as_ref().map(|(at, _)| *at)
     }
 
     /// What that point was the centre of when it was chosen.
     pub fn pivot_name(&self) -> Option<String> {
         self.pivot.as_ref().map(|(_, name)| name.clone())
+    }
+
+    /// The one group selected, if that is what is selected.
+    fn selected_group(&self) -> Option<NodeId> {
+        match self.selection()[..] {
+            [id] => self.doc.node(id).ok()?.is_group().then_some(id),
+            _ => None,
+        }
+    }
+
+    /// The one group selected and its joint, if it has one.
+    pub fn selected_joint(&self) -> Option<(NodeId, Joint)> {
+        let id = self.selected_group()?;
+        Some((id, self.doc.node(id).ok()?.joint?))
+    }
+
+    /// The nearest group above the one thing selected that has a joint.
+    pub fn limb_above(&self) -> Option<NodeId> {
+        let [id] = self.selection()[..] else {
+            return None;
+        };
+        core::iter::successors(self.doc.parent_of(id), |&up| self.doc.parent_of(up))
+            .find(|&up| self.doc.node(up).is_ok_and(|n| n.joint.is_some()))
+    }
+
+    /// Gives the selected group a joint here. A new one takes its axes from the
+    /// limb it hangs from, as that is now; one that only moves keeps its own.
+    fn joint_at(&mut self, at: Vec3, name: &str) -> Result<String, String> {
+        let Some(id) = self.selected_group() else {
+            return Err(String::from("only a group has a joint"));
+        };
+        let joint = match self.selected_joint() {
+            Some((_, joint)) => Joint { at, ..joint },
+            None => {
+                let above = self
+                    .limb_above()
+                    .and_then(|up| self.doc.node(up).ok()?.joint);
+                match above.map(|j| j.axes()) {
+                    Some([x, _, z]) => Joint {
+                        x,
+                        z,
+                        ..Joint::new(at)
+                    },
+                    None => Joint::new(at),
+                }
+            }
+        };
+        self.doc
+            .set_joint(id, Some(joint))
+            .map(|()| format!("turning about {name}"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Turns a limb about its joint, which ends up as `joint`.
+    fn turn_limb(&mut self, id: NodeId, joint: Joint, turn: &Mat4) -> Result<usize, String> {
+        let m = about(joint.at, turn);
+        self.transform_as("Pose", &m, Some((id, joint)))
     }
 
     fn status_of_pivot(&mut self, at: Vec3, name: String) -> String {
@@ -1365,7 +1544,19 @@ impl<K: GeometryKernel> Editor<K> {
     /// One undo step for however many solids. A refusal part way takes back
     /// what had already moved: half an arm is not a pose.
     fn transform_selection(&mut self, label: &'static str, m: &Mat4) -> Result<usize, String> {
-        let ids = self.doc.bodies_under(&self.selection());
+        self.transform_as(label, m, None)
+    }
+
+    /// `own` is a limb turned about its own joint, and what that joint is
+    /// afterwards. Every other joint in the selection is carried along.
+    fn transform_as(
+        &mut self,
+        label: &'static str,
+        m: &Mat4,
+        own: Option<(NodeId, Joint)>,
+    ) -> Result<usize, String> {
+        let selected = self.selection();
+        let ids = self.doc.bodies_under(&selected);
         if ids.is_empty() {
             return Err(String::from("nothing solid is selected"));
         }
@@ -1379,6 +1570,12 @@ impl<K: GeometryKernel> Editor<K> {
                     refused = Some(e.to_string());
                     break;
                 }
+            }
+        }
+        if refused.is_none() {
+            let _ = self.doc.carry_joints(&selected, m);
+            if let Some((id, joint)) = own {
+                let _ = self.doc.set_joint(id, Some(joint));
             }
         }
         self.doc.commit_transaction();
@@ -1396,14 +1593,14 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     fn turn_selection(&mut self, turn: &Mat4) -> Result<usize, String> {
-        let about = match self.pivot() {
+        if let Some((id, joint)) = self.selected_joint() {
+            return self.turn_limb(id, joint.turned(turn), turn);
+        }
+        let at = match self.pivot() {
             Some(p) => p,
             None => self.selection_bounds()?.center(),
         };
-        let m = Mat4::from_translation(about)
-            .mul(turn)
-            .mul(&Mat4::from_translation(-about));
-        self.transform_selection("Rotate", &m)
+        self.transform_selection("Rotate", &about(at, turn))
     }
 
     fn resize(&mut self, size: Vec3) -> Result<String, String> {
@@ -2824,8 +3021,114 @@ mod tests {
             "{at:?}"
         );
         assert_eq!(e.document().bounds(joint).unwrap().center(), Vec3::ZERO);
-        assert_eq!(e.document_mut().undo(), Some("Rotate"));
+        assert_eq!(e.document_mut().undo(), Some("Pose"));
         assert_eq!(e.document_mut().undo(), None);
+    }
+
+    /// An upper arm hanging from a shoulder, with a forearm hanging from an
+    /// elbow inside it: `(editor, arm, forearm, hand)`.
+    fn arm() -> (Editor<FakeKernel>, NodeId, NodeId, NodeId) {
+        let mut e = editor();
+        let mut part = |z: f64| {
+            e.run(Command::AddBox);
+            e.run(Command::MoveTo(Vec3::new(0.0, 0.0, z)));
+            e.selection()[0]
+        };
+        let (shoulder, elbow, hand) = (part(0.0), part(-40.0), part(-80.0));
+        e.select_row(elbow, false);
+        e.select_row(hand, true);
+        e.run(Command::GroupSelection);
+        let forearm = e.selection()[0];
+        e.run(Command::PivotOn(elbow));
+        e.select_row(shoulder, false);
+        e.select_row(forearm, true);
+        e.run(Command::GroupSelection);
+        let arm = e.selection()[0];
+        e.run(Command::PivotOn(shoulder));
+        (e, arm, forearm, hand)
+    }
+
+    fn at(e: &Editor<FakeKernel>, id: NodeId) -> Vec3 {
+        e.document().bounds(id).unwrap().center()
+    }
+
+    #[test]
+    fn a_bent_elbow_goes_on_bending_about_itself_wherever_the_arm_is() {
+        let (mut e, arm, forearm, hand) = arm();
+        // The arm out to the side, then the elbow bent, then bent further.
+        e.run(Command::Pose(Vec3::new(0.0, -90.0, 0.0)));
+        assert!((at(&e, hand) - Vec3::new(80.0, 0.0, 0.0)).length() < 1.0e-6);
+        e.select_row(forearm, false);
+        assert_eq!(e.pivot().map(|p| (p.x - 40.0).abs() < 1.0e-6), Some(true));
+        e.run(Command::Pose(Vec3::new(-90.0, 0.0, 0.0)));
+        assert!((at(&e, hand) - Vec3::new(40.0, -40.0, 0.0)).length() < 1.0e-6);
+        // The arm goes back down, and the elbow is as bent as it was.
+        e.select_row(arm, false);
+        e.run(Command::Pose(Vec3::ZERO));
+        assert!((at(&e, hand) - Vec3::new(0.0, -40.0, -40.0)).length() < 1.0e-6);
+        let elbow = e.document().node(forearm).unwrap().joint.unwrap();
+        assert_eq!(elbow.pose, Vec3::new(-90.0, 0.0, 0.0));
+
+        // And one step back is one step: the solids and the joint together.
+        e.run(Command::Undo);
+        assert!((at(&e, hand) - Vec3::new(40.0, -40.0, 0.0)).length() < 1.0e-6);
+        let shoulder = e.document().node(arm).unwrap().joint.unwrap();
+        assert_eq!(shoulder.pose, Vec3::new(0.0, -90.0, 0.0));
+    }
+
+    #[test]
+    fn a_joint_goes_where_its_limb_is_moved_and_is_mirrored_with_it() {
+        let (mut e, _, forearm, _) = arm();
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, -40.0)));
+        let joint = |e: &Editor<FakeKernel>, id| e.document().node(id).unwrap().joint.unwrap();
+        assert!((joint(&e, forearm).at - Vec3::new(30.0, 0.0, -40.0)).length() < 1.0e-6);
+        e.run(Command::MirrorCopy(Axis::X));
+        let twin = e.selected_joint().unwrap().1;
+        assert!((twin.at - Vec3::new(-30.0, 0.0, 0.0)).length() < 1.0e-6);
+        // Both arms raised by the same number go up on their own side of one
+        // plane: X is the same way on both.
+        assert_eq!(twin.x, Vec3::X);
+    }
+
+    #[test]
+    fn a_part_leads_to_its_limb_and_that_to_the_one_above() {
+        let (mut e, arm, forearm, hand) = arm();
+        e.select_row(hand, false);
+        assert!(e.selected_joint().is_none());
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [forearm]);
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [arm]);
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [arm]);
+        e.run(Command::ClearPivot);
+        assert!(e.selected_joint().is_none());
+    }
+
+    #[test]
+    fn sections_that_are_not_a_solid_yet_are_kept_to_be_put_right() {
+        let mut e = editor();
+        e.run(Command::StartSections);
+        let mut sections = e.sections().unwrap().clone();
+        sections.list[1].height = -5.0;
+        e.run(Command::SetSections(sections.clone()));
+        assert!(e.try_run(Command::FinishSections).is_err());
+        assert_eq!(e.sections(), Some(&sections));
+        assert!(e.document().is_empty());
+
+        sections.list[1].height = 30.0;
+        sections.list[1].width = 14.0;
+        e.run(Command::SetSections(sections));
+        e.run(Command::FinishSections);
+        assert!(e.sections().is_none());
+        let size = e.selection_bounds().unwrap().size();
+        assert!(
+            (size - Vec3::new(14.0, 10.0, 30.0)).length() < 1.0e-6,
+            "{size:?}"
+        );
+        e.run(Command::StartSections);
+        e.run(Command::Escape);
+        assert!(e.sections().is_none());
     }
 
     #[test]

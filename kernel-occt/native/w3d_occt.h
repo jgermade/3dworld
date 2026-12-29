@@ -119,10 +119,10 @@ int32_t w3d_occt_shell(W3dOcctContext *ctx, uint32_t body, uint32_t face_id, dou
  * plane is here rather than in each function's arguments because a loft needs
  * one per profile. */
 typedef struct {
-  int32_t kind;           /* 0 rectangle, 1 circle, 2 polygon */
+  int32_t kind;           /* 0 rectangle, 1 circle, 2 polygon, 3 smooth */
   double p1;              /* rectangle width, or circle radius */
   double p2;              /* rectangle height; ignored otherwise */
-  const double *vertices; /* polygon only: 2 * vertex_count doubles, u then v */
+  const double *vertices; /* 2 and 3 only: 2 * vertex_count doubles, u then v */
   uint32_t vertex_count;
   double origin[3];
   double x_axis[3];

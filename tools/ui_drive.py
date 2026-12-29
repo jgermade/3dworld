@@ -8,15 +8,35 @@ control that is covered, disabled or dead fails here as it would for a person.
 Needs Xvfb, openbox, xdotool and ImageMagick's `import`.
 """
 
+import functools
 import os
 import subprocess
 import time
+
+from ui_hand import Hand
 
 WIDTH, HEIGHT = 1600, 1000
 
 
 class Refused(Exception):
     """The application did not do what was pressed."""
+
+
+def step(name):
+    """Files what a method presses under one kind of work, for the reckoning."""
+
+    def named(method):
+        @functools.wraps(method)
+        def inner(self, *args, **kwargs):
+            before, self.hand.step = self.hand.step, name
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.hand.step = before
+
+        return inner
+
+    return named
 
 
 class Ui:
@@ -26,6 +46,9 @@ class Ui:
         self.map = os.path.join(self.dir, "ui.tsv")
         self.env = dict(os.environ, DISPLAY=display)
         self.actions = 0
+        self.hand = Hand()
+        self.window = None
+        self.faceted = False
         self.children = []
         if os.path.exists(self.map):
             os.remove(self.map)
@@ -55,6 +78,8 @@ class Ui:
             child.wait()
 
     def _x(self, *args):
+        if getattr(self, "window", None):
+            self.hand.watch(args, self.widgets)
         return subprocess.run(
             ["xdotool", *args], env=self.env, check=True, capture_output=True, text=True
         ).stdout
@@ -136,17 +161,26 @@ class Ui:
         self._x("click", "--repeat", str(abs(clicks)), "--delay", "30", "5" if clicks > 0 else "4")
         self.frames(12)
 
-    def _type(self, text):
+    def _type(self, text, end="Return", over=False):
         self.actions += 1
-        self._x("key", "ctrl+a")
+        if over:
+            self._x("key", "ctrl+a")
         self._x("type", "--delay", "8", "--", text)
         self.frames(2)
-        self._x("key", "Return")
+        self._x("key", end)
         self.frames(3)
 
     def number(self, field, value):
+        # A press on a number selects it, so what is typed takes its place.
         self.click(field, "SpinButton")
         self._type(f"{value:g}")
+
+    def row(self, first, values):
+        """One press, then the numbers with Tab between them and Return at the
+        end, so that the next key pressed is not for a number."""
+        self.click(first, "SpinButton")
+        for i, value in enumerate(values, 1):
+            self._type(f"{value:g}", end="Return" if i == len(values) else "Tab")
 
     def expect(self, text):
         for _ in range(12):
@@ -172,23 +206,24 @@ class Ui:
 
     def rename(self, name):
         self.click(self.find_name_field(), "TextInput")
-        self._type(name)
+        self._type(name, over=True)
         self.find("Button", name)
 
     def find_name_field(self):
         return next(n for r, n, _, _ in self.widgets() if r == "TextInput")
 
     def vector(self, what, xyz):
-        for axis, value in zip("XYZ", xyz):
-            if value is None:
-                continue
-            field = f"{what} {axis}"
-            # The kernel measures a squashed sphere to about half a percent.
-            tolerance = max(0.02, abs(value) * 0.01)
-            if abs(self.shown(field) - value) > tolerance:
-                self.number(field, value)
-                if abs(self.shown(field) - value) > tolerance:
-                    raise Refused(f"{field} should be {value}, shows {self.shown(field)}; {self.status()}")
+        # The kernel measures a squashed sphere to about half a percent.
+        def off(axis, value):
+            return abs(self.shown(f"{what} {axis}") - value) > max(0.02, abs(value) * 0.01)
+
+        for tries in range(2):
+            wrong = [i for i, v in enumerate(xyz) if v is not None and off("XYZ"[i], v)]
+            if not wrong:
+                return
+            first, last = wrong[0], wrong[-1]
+            self.row(f"{what} {'XYZ'[first]}", xyz[first : last + 1])
+        raise Refused(f"{what} should be {xyz}; {self.status()}")
 
     def shown(self, field):
         return float(self.find("SpinButton", field)[0].split()[-1])
@@ -211,10 +246,9 @@ class Ui:
         if tilt:
             self.turn(tilt)
         self.vector("Position", at)
-        self.click(colour)
-        self.expect("painted")
-        self.rename(name)
+        self.dress(name, colour)
 
+    @step("primitive")
     def primitive(self, button, name, size, at, colour, turn=None, **soft):
         self.click(button)
         self.expect("added")
@@ -237,6 +271,7 @@ class Ui:
                 self.number(f"Turn by {axis}", degrees)
                 self.expect("turned")
 
+    @step("sketch")
     def plate(self, name, outline, size, at, colour, turn=(90, 0, 0), **soft):
         """A polygon clicked out in the Top view, extruded, then stood up."""
         self.click("Top")
@@ -267,28 +302,93 @@ class Ui:
             self.turn(step)
         self.finish(name, size, at, colour, **soft)
 
+    @step("group")
     def group(self, name, *members):
         self.select(*members)
         self.key("ctrl+g")
         self.expect("grouped")
         self.rename(name)
 
+    @step("mirror")
     def mirror(self, *names):
         self.select(*names)
         self.click("Mirror")
         self.expect("copied")
 
-    def pose(self, group, joint, xyz):
-        """Turns a group about the centre of one of its joints."""
+    @step("shape")
+    def shape(self, name, rows, colour, corners=0, top=0, bottom=0, faceted=False):
+        """A solid typed in as a table: (height, width, depth, right, back),
+        from the bottom up. The colour and the name come after."""
+        self.key("n")
+        self.expect("give each section")
+        for _ in rows[2:]:
+            self.click("Add section")
+        # The rows stand on screen as the sections do, the highest first, and
+        # Tab goes along one and on to the next.
+        order = list(reversed(rows))
+        if len(rows) == 2:  # the last one added has the keyboard already
+            self.click("Section 2 Height", "SpinButton")
+        for i, row in enumerate(order):
+            for value in (tuple(row) + (0, 0))[:5]:
+                self._type(f"{value:g}", end="Tab")
+            if i < len(order) - 1 and len(rows) > 2:
+                self._x("key", "Tab")  # over the button that removes the row
+                self.frames(1)
+        for i, row in enumerate(rows):
+            for column, value in zip(("Height", "Width", "Depth", "Right", "Back"), row):
+                shown = self.shown(f"Section {i + 1} {column}")
+                if abs(shown - value) > 0.02:
+                    raise Refused(f"section {i + 1} of {name}: {column} is {shown}, not {value}")
+        for field, value in (("Corners", corners), ("Round top", top), ("Round bottom", bottom)):
+            # The last shape's are kept.
+            if abs(self.shown(field) - value) > 0.005:
+                self.number(field, value)
+        if faceted != self.faceted:
+            self.click("Faceted", "CheckBox")
+            self.faceted = faceted
+        self.key("ctrl+Return")
+        self.expect("added Shape")
+        self.dress(name, colour)
+
+    def dress(self, name, colour):
+        self.hand.parts += 1
+        self.click(colour)
+        self.expect("painted")
+        self.rename(name)
+
+    @step("copy")
+    def again(self, name, by):
+        """Another of what is selected, moved by typing where it goes."""
+        self.key("ctrl+d")
+        self.expect("copied")
+        self.vector("Position", by)
+        self.rename(name)
+        self.hand.parts += 1
+
+    @step("joint")
+    def joint(self, group, part):
+        """Gives a group the joint it turns about. Once: it is saved with it."""
         self.select(group)
         self.click("Turn about")
-        # The joint has a row in the tree too; the menu is on the right.
+        # The part has a row in the tree too; the menu is on the right.
         for role, name, _, (x0, y0, x1, y1) in self.widgets():
-            if (role, name) == ("Button", joint) and x0 > WIDTH / 2:
+            if (role, name) == ("Button", part) and x0 > WIDTH / 2:
                 self.click_at((x0 + x1) / 2, (y0 + y1) / 2)
-        self.expect(f"turning about {joint}")
-        self.turn(xyz)
+        self.expect(f"turning about {part}")
 
+    @step("pose")
+    def pose(self, group, xyz):
+        self.select(group)
+        self.vector("Bend", xyz)
+
+    @step("pose")
+    def stand(self):
+        """Everything selected, and moved up or down until it is on the ground."""
+        self.key("ctrl+a")
+        self.expect("selected ")
+        self.vector("Position", (None, None, self.shown("Size Z") / 2))
+
+    @step("picture")
     def shot(self, name, view="3D"):
         self.key("Escape")
         self.key("Escape")
@@ -300,6 +400,7 @@ class Ui:
         subprocess.run(["import", "-window", "root", path], env=self.env, check=True)
         return path
 
+    @step("picture")
     def save(self):
         self.key("ctrl+s")
         self.expect("saved")

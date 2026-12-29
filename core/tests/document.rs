@@ -800,6 +800,7 @@ fn a_loaded_tree_is_built_with_its_children_lists() {
         body,
         visible: true,
         color: None,
+        joint: None,
         parent: parent.map(Uid::from_raw),
     };
 
@@ -854,6 +855,7 @@ fn a_file_that_is_not_a_tree_is_refused_entry() {
         body: None,
         visible: true,
         color: None,
+        joint: None,
         parent: parent.map(Uid::from_raw),
     };
     let loaded = |next_uid: u64, nodes: Vec<LoadedNode>| Loaded {

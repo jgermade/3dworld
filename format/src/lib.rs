@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use w3d_core::Document;
-use w3d_core::kernel::{GeometryKernel, Quality, Tolerance};
+use w3d_core::kernel::{GeometryKernel, Quality, Tolerance, Vec3};
 
 /// Bumped when a reader that understands version *n* could not read a file.
 /// Adding an optional field does not bump it; changing what an existing field
@@ -182,6 +182,9 @@ struct NodeEntry {
     /// Optional in version 2: `#rrggbb`, sRGB. Absent means the default material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<String>,
+    /// Optional in version 2, and on a group only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joint: Option<JointEntry>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -192,6 +195,15 @@ struct NodeEntry {
     /// in it to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     geometry: Option<String>,
+}
+
+/// Where a group turns: a point, two of its axes at rest, and its angles.
+#[derive(Serialize, Deserialize)]
+struct JointEntry {
+    at: [f64; 3],
+    x: [f64; 3],
+    z: [f64; 3],
+    pose: [f64; 3],
 }
 
 /// `#rrggbb` and nothing else.
@@ -281,6 +293,10 @@ pub fn save_with_options<K: GeometryKernel>(
             color: node
                 .color
                 .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+            joint: node.joint.map(|j| {
+                let [at, x, z, pose] = [j.at, j.x, j.z, j.pose].map(|v| [v.x, v.y, v.z]);
+                JointEntry { at, x, z, pose }
+            }),
             parent,
             geometry,
         });
@@ -449,6 +465,21 @@ pub fn load_with_metadata<K: GeometryKernel>(
                         "node {i} has a colour that is not #rrggbb: {text}"
                     ))
                 })?),
+                None => None,
+            },
+            joint: match &entry.joint {
+                Some(j) => {
+                    let [at, x, z, pose] =
+                        [j.at, j.x, j.z, j.pose].map(|[x, y, z]| Vec3::new(x, y, z));
+                    let joint = w3d_core::Joint { at, x, z, pose };
+                    if entry.geometry.is_some() || !joint.is_sound() {
+                        return Err(FormatError::Malformed(format!(
+                            "node {i} has a joint that is not one: a group has it, and it needs a \
+                             place and two directions"
+                        )));
+                    }
+                    Some(joint)
+                }
                 None => None,
             },
             parent: if version_two {

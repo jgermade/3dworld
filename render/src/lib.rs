@@ -176,6 +176,9 @@ pub struct Renderer {
     lines: wgpu::RenderPipeline,
     grid: Grid,
     pub show_grid: bool,
+    /// The wireframe over the solids. What is hovered or selected keeps its
+    /// lines either way.
+    pub show_lines: bool,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     object_layout: wgpu::BindGroupLayout,
@@ -249,6 +252,7 @@ impl Renderer {
             lines,
             grid,
             show_grid: true,
+            show_lines: true,
             globals,
             globals_group,
             object_layout,
@@ -481,7 +485,10 @@ impl Renderer {
         for (i, object) in objects.iter().enumerate() {
             let offset = (i as u64 * self.object_stride) as u32;
             pass.set_bind_group(1, &self.objects_group, &[offset]);
-            object.mesh.draw_lines(pass);
+            let marked = object.material.hovered_edge || object.material.selected_edge;
+            if self.show_lines || marked {
+                object.mesh.draw_lines(pass);
+            }
         }
     }
 

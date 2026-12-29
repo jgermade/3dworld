@@ -565,3 +565,32 @@ fn with_manifest(bytes: &[u8], change: impl FnOnce(&str) -> String) -> Vec<u8> {
     entries.insert(String::from("manifest.json"), manifest.into_bytes());
     w3d_format::zip::write(&entries).unwrap()
 }
+
+#[test]
+fn a_joint_survives_and_one_that_is_not_a_joint_is_refused() {
+    let mut doc = drilled_plate();
+    let arm = doc.add_group("arm");
+    let joint = w3d_core::Joint {
+        pose: Vec3::new(-30.5, 0.0, 12.25),
+        ..w3d_core::Joint::new(Vec3::new(1.0, 2.0, 3.0))
+    };
+    doc.set_joint(arm, Some(joint)).unwrap();
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    let joints: Vec<_> = after.nodes().filter_map(|(_, n)| n.joint).collect();
+    assert_eq!(joints, [joint]);
+
+    // Two directions that are one are not axes to turn about.
+    let mut flat: serde_json::Value = {
+        let entries = w3d_format::zip::read(&bytes).unwrap();
+        serde_json::from_slice(&entries["manifest.json"]).unwrap()
+    };
+    let nodes = flat["nodes"].as_array_mut().unwrap();
+    let node = nodes.iter_mut().find(|n| n.get("joint").is_some()).unwrap();
+    node["joint"]["x"] = node["joint"]["z"].clone();
+    let broken = with_manifest(&bytes, |_| flat.to_string());
+    assert!(matches!(
+        load(FakeKernel::default(), &broken),
+        Err(FormatError::Malformed(_))
+    ));
+}

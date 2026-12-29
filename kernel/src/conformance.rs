@@ -1198,6 +1198,15 @@ fn probe_declines<K: GeometryKernel>(
                 Err(KernelError::Unsupported(_))
             ))
         }
+        Capability::SmoothProfile => Ok(matches!(
+            k.extrude(
+                &Profile::Smooth {
+                    vertices: ellipse(4.0, 3.0),
+                },
+                5.0
+            ),
+            Err(KernelError::Unsupported(_))
+        )),
         Capability::StepExport => Ok(matches!(
             k.export_step(&[b]),
             Err(KernelError::Unsupported(_))
@@ -1270,6 +1279,14 @@ fn corners<K: GeometryKernel>(k: &mut K) -> core::result::Result<Corners, String
 }
 
 /// What a body's mesh says its volume is, with the mesh checked first.
+/// Sixteen points of an ellipse, counter-clockwise.
+fn ellipse(a: f64, b: f64) -> Vec<(f64, f64)> {
+    (0..16)
+        .map(|i| (f64::from(i) / 16.0 * core::f64::consts::TAU).sin_cos())
+        .map(|(sin, cos)| (a * cos, b * sin))
+        .collect()
+}
+
 fn volume_of<K: GeometryKernel>(
     k: &K,
     body: Body,
@@ -1329,6 +1346,50 @@ fn geometry_checks<K: GeometryKernel>(
             format!("a 2x4x6 box tessellated to a volume of {got}, not 48"),
         )
     });
+
+    check!(
+        checks,
+        "a smooth profile is the curve and not the polygon",
+        {
+            if k.supports(Capability::SmoothProfile) {
+                // The polygon through these points holds 2.6% less.
+                let smooth = Profile::Smooth {
+                    vertices: ellipse(6.0, 4.0),
+                };
+                let area = core::f64::consts::PI * 24.0;
+                let body = k.extrude(&smooth, 5.0).map_err(|e| e.to_string())?;
+                let volume = volume_of(k, body, quality)?;
+                require(
+                    within(volume, area * 5.0, 1.0e-2),
+                    format!("an ellipse of {area} by 5 weighs {volume}"),
+                )?;
+
+                // And three of them, thicker in the middle: through all three, and
+                // not a barrel between the first and the last.
+                if k.supports(Capability::MultiSectionLoft) {
+                    let sections = [(6.0, 4.0), (9.0, 6.0), (6.0, 4.0)];
+                    let profiles = sections.map(|(a, b)| Profile::Smooth {
+                        vertices: ellipse(a, b),
+                    });
+                    let planes = [0.0, 10.0, 20.0].map(|z| SketchPlane {
+                        origin: Vec3::new(0.0, 0.0, z),
+                        ..SketchPlane::default()
+                    });
+                    let body = k.loft(&profiles, &planes).map_err(|e| e.to_string())?;
+                    let size = k.bounds(body).map_err(|e| e.to_string())?.size();
+                    require(
+                        within(size.x, 18.0, 1.0e-2)
+                            && within(size.y, 12.0, 1.0e-2)
+                            && within(size.z, 20.0, 1.0e-2),
+                        format!("three ellipses, 18 by 12 at the widest, measure {size:?}"),
+                    )?;
+                    let volume = volume_of(k, body, quality)?;
+                    require(volume > area * 20.0, format!("it weighs {volume}"))?;
+                }
+            }
+            Ok(())
+        }
+    );
 
     check!(checks, "a reflected solid is still the right way out", {
         // A reflection turns every face over. A backend that maps the points

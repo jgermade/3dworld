@@ -20,6 +20,7 @@ use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
 use crate::editor::{Axis, Command, Editor, SelectionMode, ViewDirection};
+use crate::sections::Sections;
 use crate::shell::execute_command;
 
 pub const PANEL: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1f);
@@ -222,6 +223,38 @@ icon!(
         [(5.5, 13.5), (2.5, 13.5), (2.5, 10.5)]
     ],
     [(8., 8., 2.2)]
+);
+icon!(
+    UP,
+    [
+        [(3.5, 13.0), (3.5, 6.0), (12.5, 6.0)],
+        [(9.5, 3.0), (12.5, 6.0), (9.5, 9.0)]
+    ],
+    []
+);
+icon!(
+    SECTIONS,
+    [
+        [(5.5, 2.5), (10.5, 2.5)],
+        [(3.0, 6.5), (13.0, 6.5)],
+        [(4.5, 10.0), (11.5, 10.0)],
+        [(6.0, 13.5), (10.0, 13.5)],
+    ],
+    []
+);
+icon!(
+    LINES,
+    [
+        [
+            (3.0, 3.0),
+            (13.0, 3.0),
+            (13.0, 13.0),
+            (3.0, 13.0),
+            (3.0, 3.0)
+        ],
+        [(3.0, 3.0), (13.0, 13.0)],
+    ],
+    []
 );
 icon!(
     GRID,
@@ -764,10 +797,11 @@ pub fn cards<K: GeometryKernel + Default>(
     ctx: &egui::Context,
     editor: &mut Editor<K>,
     show_grid: &mut bool,
+    show_lines: &mut bool,
     counts: Counts,
 ) -> Rect {
     let screen = ctx.viewport_rect();
-    let bar = top_bar(ctx, screen, editor, show_grid);
+    let bar = top_bar(ctx, screen, editor, show_grid, show_lines);
     let add = add_card(ctx, screen, editor);
     parts_card(ctx, screen, add.bottom() + GAP, editor);
     inspector(ctx, screen, editor);
@@ -783,6 +817,7 @@ fn top_bar<K: GeometryKernel + Default>(
     screen: Rect,
     editor: &mut Editor<K>,
     show_grid: &mut bool,
+    show_lines: &mut bool,
 ) -> Rect {
     let middle = (screen.left() + LEFT + screen.right() - RIGHT) / 2.0;
     let at = pos2(middle, screen.top() + GAP);
@@ -838,6 +873,9 @@ fn top_bar<K: GeometryKernel + Default>(
             }
             if icon_button(ui, GRID, "Ground grid", "", *show_grid).clicked() {
                 *show_grid = !*show_grid;
+            }
+            if icon_button(ui, LINES, "Lines on the solids", "", *show_lines).clicked() {
+                *show_lines = !*show_lines;
             }
         });
     })
@@ -911,12 +949,27 @@ fn add_card<K: GeometryKernel + Default>(
             }
         });
         ui.horizontal(|ui| {
+            // Its outline is one curve through many sections, and a build has to
+            // have both.
+            let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
+                .into_iter()
+                .find(|&cap| !editor.supports(cap));
+            if capable(
+                ui,
+                editor,
+                lacking.unwrap_or(Capability::SmoothProfile),
+                |ui| tile(ui, SECTIONS, "Sections", "N"),
+            ) {
+                execute_command(editor, Command::StartSections);
+            }
             if tile(ui, EXTRUDE, "Extrusion", "").clicked() {
                 add(ui, editor, Command::AddExtrude);
             }
             if tile(ui, REVOLVE, "Revolved", "").clicked() {
                 add(ui, editor, Command::AddRevolve);
             }
+        });
+        ui.horizontal(|ui| {
             // Gated because this path has three points and so bends. A backend
             // that sweeps only in a straight line declines it, which is why
             // the capability is named for the bend and not for the sweep.
@@ -1004,13 +1057,11 @@ fn part_row<K: GeometryKernel + Default>(
         .map_or((true, None), |n| (n.visible, n.color));
     let is = selected.contains(&row.id);
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
     let left = rect.left() + 6.0 + row.depth as f32 * 14.0;
-    let eye_rect = Rect::from_center_size(
-        pos2(rect.right() - 13.0, rect.center().y),
-        Vec2::splat(22.0),
-    );
-    let arrow_rect = Rect::from_center_size(pos2(left + 5.0, rect.center().y), vec2(16.0, 22.0));
+    let eye_rect =
+        Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(24.0, 26.0));
+    let arrow_rect = Rect::from_center_size(pos2(left + 5.0, rect.center().y), vec2(16.0, 26.0));
 
     let id = ui.id().with(row.id);
     let name_rect = Rect::from_min_max(pos2(left + 13.0, rect.top()), eye_rect.left_bottom());
@@ -1139,6 +1190,21 @@ const AXES: [(&str, Color32); 3] = [
 
 /// A number that takes effect when it is finished, not while it is typed or
 /// dragged: each of these is a kernel call and an undo step.
+/// Where the name of a number is left for the keyboard to be put in it.
+const FOCUS: &str = "w3d_focus";
+
+fn focus_on(ctx: &egui::Context, name: String) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(FOCUS), name));
+    ctx.request_repaint();
+}
+
+/// A number as it is read: two decimals at most, and none that say nothing.
+fn shown(v: f64) -> String {
+    let text = format!("{v:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0" } else { text }.to_owned()
+}
+
 fn number(
     ui: &mut Ui,
     name: &str,
@@ -1154,7 +1220,7 @@ fn number(
             [width, 26.0],
             egui::DragValue::new(&mut draft)
                 .speed(0.25)
-                .max_decimals(2)
+                .custom_formatter(|v, _| shown(v))
                 .range(range)
                 .update_while_editing(false),
         )
@@ -1171,12 +1237,40 @@ fn number(
             color,
         );
     }
+    let wanted = egui::Id::new(FOCUS);
+    if ui.data(|d| d.get_temp::<String>(wanted)).as_deref() == Some(name) {
+        ui.data_mut(|d| d.remove_temp::<String>(wanted));
+        response.request_focus();
+        // As egui does for a press or a Tab: what is typed takes its place.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+        let all = egui::text::CCursor::new(shown(value).chars().count());
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::default(),
+                all,
+            )));
+        state.store(ui.ctx(), response.id);
+    }
+    // Tab reaches a field before what was typed in the last one has changed it,
+    // and egui goes on holding the number as it was: leaving the field then
+    // would put that back.
+    let last = id.with("last");
+    let stale = ui
+        .data(|d| d.get_temp::<f64>(last))
+        .is_some_and(|v| v != value);
+    ui.data_mut(|d| d.insert_temp(last, value));
+    if stale && response.has_focus() {
+        ui.data_mut(|d| d.remove_temp::<String>(response.id));
+    }
     if response.dragged() {
         ui.data_mut(|d| d.insert_temp(id, draft));
         return None;
     }
     ui.data_mut(|d| d.remove_temp::<f64>(id));
-    if !(response.changed() || response.drag_stopped()) || draft == value {
+    // The same as it says already is not a change, though the value behind it
+    // has more decimals than it says.
+    if !(response.changed() || response.drag_stopped()) || shown(draft) == shown(value) {
         return None;
     }
     // egui reports a typed number on the frame that ends the typing and once
@@ -1226,6 +1320,10 @@ fn inspector<K: GeometryKernel + Default>(
     screen: Rect,
     editor: &mut Editor<K>,
 ) {
+    if let Some(sections) = editor.sections().cloned() {
+        sections_card(ctx, screen, editor, sections);
+        return;
+    }
     let selected = editor.selection();
     if selected.is_empty() {
         return;
@@ -1272,6 +1370,129 @@ fn inspector<K: GeometryKernel + Default>(
         ui.separator();
         turning(ui, editor);
     });
+}
+
+/// The table a solid made of sections is typed into, a row for each, from the
+/// top down as they stand. Tab goes from one number to the next.
+fn sections_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    mut made: Sections,
+) {
+    const COLUMNS: [&str; 5] = ["Height", "Width", "Depth", "Right", "Back"];
+    let before = made.clone();
+    let (mut finish, mut cancel) = (false, false);
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    floating(ctx, "w3d_sections", at, egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(356.0);
+        ui.horizontal(|ui| {
+            heading(ui, "Sections");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Add section").clicked() {
+                    made.grow();
+                    // Straight on to what the new one needs.
+                    focus_on(ctx, format!("Section {} Height", made.list.len()));
+                }
+            });
+        });
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let cell = 60.0;
+        ui.horizontal(|ui| {
+            for name in COLUMNS {
+                let (rect, _) = ui.allocate_exact_size(vec2(cell, 14.0), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(11.5),
+                    MUTED,
+                );
+            }
+        });
+        let mut gone = None;
+        let removable = made.list.len() > 2;
+        for (i, section) in made.list.iter_mut().enumerate().rev() {
+            ui.horizontal(|ui| {
+                let fields = [
+                    &mut section.height,
+                    &mut section.width,
+                    &mut section.depth,
+                    &mut section.right,
+                    &mut section.back,
+                ];
+                for (name, value) in COLUMNS.into_iter().zip(fields) {
+                    let least = if matches!(name, "Width" | "Depth") {
+                        0.01
+                    } else {
+                        -1.0e6
+                    };
+                    let label = format!("Section {} {name}", i + 1);
+                    if let Some(new) = number(ui, &label, None, *value, least..=1.0e6, cell) {
+                        *value = new;
+                    }
+                }
+                let name = format!("Remove section {}", i + 1);
+                if removable && icon_button(ui, CLOSE, &name, "", false).clicked() {
+                    gone = Some(i);
+                }
+            });
+        }
+        if let Some(i) = gone {
+            made.list.remove(i);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (name, value, most) in [
+                ("Corners", &mut made.square, 100.0),
+                ("Round top", &mut made.top, 1.0e6),
+                ("Round bottom", &mut made.bottom, 1.0e6),
+            ] {
+                ui.vertical(|ui| {
+                    ui.label(muted(name));
+                    if let Some(new) = number(ui, name, None, *value, 0.0..=most, 82.0) {
+                        *value = new;
+                    }
+                });
+            }
+            ui.vertical(|ui| {
+                ui.label(muted(""));
+                ui.checkbox(&mut made.faceted, "Faceted");
+            });
+        });
+        ui.add_space(4.0);
+        // Under the numbers and not in the bar below, which is half a window
+        // away from the last thing typed.
+        ui.horizontal(|ui| {
+            let trouble = made.trouble();
+            if trouble.is_none() && action(ui, CHECK, "Make shape", "Ctrl Enter").clicked() {
+                finish = true;
+            }
+            if action(ui, CLOSE, "Cancel sections", "Esc").clicked() {
+                cancel = true;
+            }
+            if let Some(why) = trouble {
+                ui.label(muted(why));
+            }
+        });
+    });
+    if made != before {
+        execute_command(editor, Command::SetSections(made));
+    }
+    // A number still being typed is taken when the keyboard leaves it, which is
+    // the frame after it is told to.
+    let soon = egui::Id::new("w3d_finish_soon");
+    finish |= ctx.data_mut(|d| d.remove_temp::<bool>(soon)).is_some();
+    if !finish && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, egui::Key::Enter)) {
+        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.data_mut(|d| d.insert_temp(soon, true));
+        ctx.request_repaint();
+    }
+    if finish {
+        execute_command(editor, Command::FinishSections);
+    } else if cancel {
+        execute_command(editor, Command::CancelSections);
+    }
 }
 
 fn name_field<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>, id: NodeId) {
@@ -1343,13 +1564,23 @@ fn swatches<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
 
 /// Turning, and what about: a type-and-Enter box for each axis, and the joint.
 fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
-    if let Some(turn) = numbers(ui, "Turn by", Vec3::ZERO, -360.0..=360.0) {
+    let joint = editor.selected_joint().map(|(_, joint)| joint);
+    if let Some(joint) = joint {
+        // How far it is bent, and not how much further to bend it: a number
+        // that can be read, changed, and put back.
+        if let Some(pose) = numbers(ui, "Bend", joint.pose, -360.0..=360.0) {
+            execute_command(editor, Command::Pose(pose));
+        }
+    } else if let Some(turn) = numbers(ui, "Turn by", Vec3::ZERO, -360.0..=360.0) {
         execute_command(editor, Command::RotateBy(turn));
     }
     let about = editor.pivot_name();
     ui.horizontal(|ui| {
         ui.label(muted("About"));
-        let shown = about.clone().unwrap_or_else(|| "its own centre".to_owned());
+        let shown = match joint {
+            Some(_) => "its joint".to_owned(),
+            None => about.clone().unwrap_or_else(|| "its own centre".to_owned()),
+        };
         let menu = egui::containers::menu::MenuButton::new(format!("{shown} ⏷"));
         let (response, _) = menu.ui(ui, |ui| {
             ui.set_min_width(170.0);
@@ -1376,6 +1607,9 @@ fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Turn about")
         });
+        if joint.is_some_and(|j| j.pose != Vec3::ZERO) && ui.button("Straighten").clicked() {
+            execute_command(editor, Command::Pose(Vec3::ZERO));
+        }
     });
 }
 
@@ -1435,6 +1669,10 @@ fn bottom_bar<K: GeometryKernel + Default>(
 }
 
 fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    if editor.sections().is_some() {
+        ui.label(muted("Tab goes to the next number, F frames what is drawn"));
+        return;
+    }
     if editor.sketch_state().active {
         let points = editor.sketch_state().points.len();
         ui.label(muted(match points {
@@ -1517,6 +1755,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         if editor.only_groups_selected() && action(ui, GROUP, "Ungroup", "Ctrl Shift G").clicked() {
             execute_command(editor, Command::Ungroup);
         }
+        if editor.limb_above().is_some() && action(ui, UP, "Select limb", "L").clicked() {
+            execute_command(editor, Command::SelectLimb);
+        }
         if action(ui, COPY, "Duplicate", "Ctrl D").clicked() {
             execute_command(editor, Command::Duplicate);
         }
@@ -1583,6 +1824,7 @@ mod tests {
     struct Bench<K: GeometryKernel + Default> {
         editor: Editor<K>,
         grid: bool,
+        lines: bool,
     }
 
     fn editor() -> Editor<FakeKernel> {
@@ -1602,10 +1844,15 @@ mod tests {
                         ui.ctx(),
                         &mut bench.editor,
                         &mut bench.grid,
+                        &mut bench.lines,
                         Counts::default(),
                     );
                 },
-                Bench { editor, grid: true },
+                Bench {
+                    editor,
+                    grid: true,
+                    lines: true,
+                },
             );
         harness.run();
         harness
@@ -1652,8 +1899,9 @@ mod tests {
     /// Written out, because "the construction was applied to the right call
     /// sites" is what a record once said was read and not checked; a new gated
     /// control that is not in this list is one no test has pressed.
-    const GATED: [(bool, &str, Capability); 6] = [
+    const GATED: [(bool, &str, Capability); 7] = [
         (false, "Sweep", Capability::BentSweep),
+        (false, "Sections", Capability::SmoothProfile),
         (false, "Round", Capability::Blend),
         (false, "Bevel", Capability::Blend),
         (false, "Hollow", Capability::Shell),
@@ -1809,6 +2057,51 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_is_typed_in_as_a_table_of_sections() {
+        let mut editor = editor();
+        editor.run(Command::DeleteSelected);
+        let mut harness = bench(editor);
+        click(&mut harness, "Sections");
+        click(&mut harness, "Add section");
+        // No press between the two: adding one leaves the keyboard in it.
+        for (value, then) in [
+            ("50", egui::Key::Tab),
+            ("30", egui::Key::Tab),
+            ("12", egui::Key::Enter),
+        ] {
+            harness.run();
+            harness.event(egui::Event::Text(value.to_owned()));
+            harness.run();
+            let held = if then == egui::Key::Enter {
+                Modifiers::COMMAND
+            } else {
+                Modifiers::NONE
+            };
+            harness.key_press_modifiers(held, then);
+            harness.run();
+        }
+        let size = harness.state().editor.selection_bounds().unwrap().size();
+        assert!(
+            (size - Vec3::new(30.0, 12.0, 50.0)).length() < 1.0e-6,
+            "{size:?}"
+        );
+    }
+
+    #[test]
+    fn tab_into_a_number_that_is_about_to_change_does_not_put_the_old_one_back() {
+        let mut harness = bench(editor());
+        click(&mut harness, "Keep proportions");
+        click(&mut harness, "Size X");
+        harness.event(egui::Event::Text("8".to_owned()));
+        for _ in 0..4 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        let size = harness.state().editor.selection_bounds().unwrap().size();
+        assert!((size - Vec3::splat(8.0)).length() < 1.0e-6, "{size:?}");
+    }
+
+    #[test]
     fn a_turn_typed_once_turns_once() {
         let mut harness = bench(editor());
         harness.state_mut().editor.document_mut().clear_history();
@@ -1855,10 +2148,20 @@ mod tests {
         rows[1].click();
         drop(rows);
         harness.run();
-        assert_eq!(
-            harness.state().editor.pivot_name().as_deref(),
-            Some("Box 1")
-        );
+        assert!(harness.state().editor.selected_joint().is_some());
+
+        // Typed, and Tab to the next: two angles, and neither asks for a click.
+        click(&mut harness, "Bend X");
+        for degrees in ["90", "45"] {
+            harness.event(egui::Event::Text(degrees.to_owned()));
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        let pose =
+            |h: &Harness<'_, Bench<FakeKernel>>| h.state().editor.selected_joint().unwrap().1.pose;
+        assert_eq!(pose(&harness), Vec3::new(90.0, 45.0, 0.0));
+        click(&mut harness, "Straighten");
+        assert_eq!(pose(&harness), Vec3::ZERO);
     }
 
     /// The browser's and the default desktop build's backend, through the

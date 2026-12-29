@@ -545,6 +545,8 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("d", false, _) => Some(Command::Boolean(BooleanOp::Difference)),
             ("i", false, _) => Some(Command::Boolean(BooleanOp::Intersection)),
             ("r", false, _) => Some(Command::Fillet),
+            ("n", false, _) => Some(Command::StartSections),
+            ("l", false, _) => Some(Command::SelectLimb),
             ("p", false, _) => Some(Command::PushPullFace(5.0)),
             ("h", false, _) => Some(Command::Shell(1.5)),
             ("1", false, _) => Some(Command::SetSelectionMode(
@@ -969,6 +971,7 @@ fn chrome<K: GeometryKernel + Default>(
         root.ctx(),
         editor,
         &mut renderer.show_grid,
+        &mut renderer.show_lines,
         ui::Counts {
             triangles: scene.triangles(),
         },
@@ -1096,6 +1099,15 @@ fn chrome<K: GeometryKernel + Default>(
         }
     }
 
+    // 4.6. The sections of a solid that is being made.
+    if let Some(sections) = editor.sections() {
+        let stroke = egui::Stroke::new(1.5, ui::MARK);
+        for wire in sections.wires() {
+            let on_screen: Vec<_> = wire.iter().filter_map(|&p| project_3d(p)).collect();
+            root.painter().line(on_screen, stroke);
+        }
+    }
+
     // ---- 5. The manipulators --------------------------------------------
     //
     // The arithmetic is in [`crate::gizmo`], where a test can reach it. What is
@@ -1204,7 +1216,7 @@ fn chrome<K: GeometryKernel + Default>(
                     colour,
                 );
             }
-            gizmo::Handle::Rotate { axis } => {
+            gizmo::Handle::Rotate { axis, .. } => {
                 let centre = state.anchor;
                 let m = w3d_core::kernel::Mat4::from_translation(centre)
                     .mul(&w3d_core::kernel::Mat4::from_axis_angle(
@@ -1299,6 +1311,8 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
         }
+    } else if editor.sections().is_some() {
+        // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {
         let centre = bounds.center();
         // A manipulator is the same size on screen whatever the part is: sized
@@ -1311,11 +1325,14 @@ fn chrome<K: GeometryKernel + Default>(
         // rings are.
         let hinge = editor.pivot().unwrap_or(centre);
         let ring_span = screen_span(editor, hinge, &project_3d, 78.0);
-        for axis in [
+        let room = [
             w3d_core::kernel::Vec3::X,
             w3d_core::kernel::Vec3::Y,
             w3d_core::kernel::Vec3::Z,
-        ] {
+        ];
+        // A limb turns about its own axes, which lean as it does.
+        let limb = editor.selected_joint().map_or(room, |(_, j)| j.axes());
+        for (axis, turn) in room.into_iter().zip(limb) {
             handles.push(Candidate::arrow(
                 gizmo::Handle::Translate { axis },
                 centre,
@@ -1324,9 +1341,12 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
             handles.push(Candidate::ring(
-                gizmo::Handle::Rotate { axis },
+                gizmo::Handle::Rotate {
+                    axis: turn,
+                    of: axis,
+                },
                 hinge,
-                axis,
+                turn,
                 ring_span,
                 eye,
                 &project_3d,
@@ -1513,7 +1533,7 @@ enum Outcome {
 /// Y green, Z blue, a pull in cyan, a blend in gold.
 fn gizmo_colour(handle: gizmo::Handle) -> egui::Color32 {
     match handle {
-        gizmo::Handle::Translate { axis } | gizmo::Handle::Rotate { axis } => {
+        gizmo::Handle::Translate { axis } | gizmo::Handle::Rotate { of: axis, .. } => {
             if axis.x != 0.0 {
                 egui::Color32::from_rgb(235, 80, 80)
             } else if axis.y != 0.0 {
@@ -1807,7 +1827,7 @@ fn run_handle<K: GeometryKernel + Default>(
         gizmo::Handle::Translate { axis } => {
             execute_command(editor, Command::TranslateSelection(axis * amount));
         }
-        gizmo::Handle::Rotate { axis } => {
+        gizmo::Handle::Rotate { axis, .. } => {
             execute_command(
                 editor,
                 Command::RotateSelection {
@@ -1963,7 +1983,10 @@ mod tests {
     #[test]
     fn a_turn_handle_becomes_one_rotation() {
         let mut editor = editor();
-        let mut state = session(Handle::Rotate { axis: Vec3::Z });
+        let mut state = session(Handle::Rotate {
+            axis: Vec3::Z,
+            of: Vec3::Z,
+        });
         state.value = 90.0;
         apply_pending(&mut editor, &mut state);
 

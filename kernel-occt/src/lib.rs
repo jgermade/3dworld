@@ -89,8 +89,12 @@ impl RawProfile {
         let (kind, p1, p2, flat) = match profile {
             Profile::Rectangle { width, height } => (0, *width, *height, Vec::new()),
             Profile::Circle { radius } => (1, *radius, 0.0, Vec::new()),
-            Profile::Polygon { vertices } => (
-                2,
+            Profile::Polygon { vertices } | Profile::Smooth { vertices } => (
+                if matches!(profile, Profile::Smooth { .. }) {
+                    3
+                } else {
+                    2
+                },
                 0.0,
                 0.0,
                 vertices.iter().flat_map(|(u, v)| [*u, *v]).collect(),
