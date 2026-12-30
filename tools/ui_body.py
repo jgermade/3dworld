@@ -34,7 +34,7 @@ PARTS = [
     ("pelvis", 0, 424, 516, [(432, 44), (452, 56), (478, 44), (508, 17)], [(434, 22, 24), (462, 27, 33), (508, 17, 21)], 0.4),
     ("uparm_l", 88, 240, 376, [(249, 15), (278, 20), (367, 11)], [(290, 20, 20)], 0.25),
     ("forearm_l", 91, 378, 496, [(386, 10), (412, 16), (488, 9)], [(418, 16, 17)], 0.25),
-    ("hand_l", 93, 498, 568, [(529, 12)], [(529, 18, 13)], 0.4),
+    ("hand_l", 93, 498, 538, [(511, 12), (529, 9)], [(507, 12, 12), (520, 17, 17), (533, 15, 15)], 0.5),
 ]
 
 # Which has the ball, which the socket, where it turns if not where they meet,
@@ -51,6 +51,9 @@ JOINTS = [
     ("shin_l", "foot_l", None, 0.55),
 ]
 
+# From one finger to the next, in a view that a hand fills.
+APART = 41
+
 # Lines cut into the armour: the view they are drawn in, and what they are on.
 # The other side follows.
 LINES = [
@@ -63,9 +66,6 @@ LINES = [
     ("Front", "thigh_front_l", [(19, 648), (33, 634), (47, 648)]),
     ("Front", "shin_front_l", [(20, 692), (34, 706), (48, 692)]),
     ("Front", "uparm_front_l", [(74, 300), (88, 309), (102, 300)]),
-    ("Right", "hand_", [(-10, 530), (-9, 556)]),
-    ("Right", "hand_", [(-4, 530), (-4, 560)]),
-    ("Right", "hand_", [(4, 530), (3, 558)]),
 ]
 
 # Half a step, with the arms swinging.
@@ -86,6 +86,8 @@ class Hands(Ui):
     only part with no colour yet."""
 
     parts_made = 0
+    # With the view filled by a hand there is nothing opposite in it.
+    near = False
 
     def outline(self, side=False, aside=False):
         """The clay by rows: `{y: (left, right)}`."""
@@ -97,7 +99,7 @@ class Hands(Ui):
             ["import", "-window", self.window, "-crop", crop, "-depth", "8", "rgb:-"],
             env=self.env, check=True, capture_output=True,
         ).stdout
-        first = MIDDLE - LEFT if aside and not side else 0
+        first = MIDDLE - LEFT if aside and not side and not self.near else 0
         rows = {}
         for y in range(0, h, 2):
             line = raw[y * w * 3 : (y + 1) * w * 3]
@@ -138,8 +140,8 @@ class Hands(Ui):
             self.stroke((edge, y), (wanted, y))
 
     @step("sculpt")
-    def shape(self, name, middle, top, bottom, front, deep, boxy):
-        aside = middle != 0
+    def shape(self, name, middle, top, bottom, front, deep, boxy, colour="Skin"):
+        aside = middle != 0 or self.near
         self.click("Clay")
         self.click("Front")
         # A new ball comes beside what there is, and so with one opposite.
@@ -182,7 +184,7 @@ class Hands(Ui):
             self.slide("Boxy", boxy)
         self.key("ctrl+Return")
         self.expect("added Shape")
-        self.dress(name, "Skin")
+        self.dress(name, colour)
         self.key("Escape")
 
     @step("armour")
@@ -205,6 +207,116 @@ class Hands(Ui):
         self.click("Done drawing")
         self.key("Escape")
 
+    # ---- the hand -----------------------------------------------------
+
+    @step("place")
+    def turned(self, at, degrees):
+        """A quarter-turn or less by the ring that faces the view, in steps."""
+        def on_ring(angle):
+            a = math.radians(angle)
+            return at[0] + 78 * math.cos(a), at[1] + 78 * math.sin(a)
+
+        # Between the arrows, where nothing else is.
+        path = [on_ring(135 + degrees * i / 6) for i in range(7)]
+        self.stroke(*path, hold=("shift",))
+        self.key("Return")
+
+    @step("place")
+    def slid(self, at, across, up, copy=False):
+        """By the arrows, seen square on: sideways and then up."""
+        x, y = at
+        if across:
+            # The button on the screen: held on the keyboard, some desktops take
+            # the drag for moving the window.
+            if copy:
+                self.click("Lock Alt")
+            self.stroke((x + 112, y), (x + 112 + across, y))
+            if copy:
+                self.click("Lock Alt")
+            self.key("Return")
+        if up:
+            self.stroke((x + across, y - 112), (x + across, y - 112 - up))
+            self.key("Return")
+        return x + across, y - up
+
+    @step("place")
+    def carried(self, start, end, onto=None):
+        """By one of its points, to a point of another part or to anywhere."""
+        self.stroke(start, end)
+        if onto:
+            self.expect(f"on the {onto}")
+
+    def green_arrow(self):
+        """How high in the view the arrow to the right is."""
+        raw = subprocess.run(
+            ["import", "-window", self.window, "-crop", f"20x{BOTTOM - TOP}+{MIDDLE + 84}+{TOP}",
+             "-depth", "8", "rgb:-"],
+            env=self.env, check=True, capture_output=True,
+        ).stdout
+        rows = [
+            i // 60 for i in range(0, len(raw), 3)
+            if raw[i] < 130 and raw[i + 1] > 170 and raw[i + 2] < 150
+        ]
+        return TOP + sum(rows) / len(rows)
+
+    def fingers(self):
+        """Four fingers on the palm and a thumb across from them, all half closed."""
+        self.click("Front")
+        self.select("hand_l")
+        self.key("shift+f")
+        self.frames(8)
+        self.wheel(4, 800, 490)
+        self.stroke((1000, 700), (1000, 600), hold=("shift",))
+        self.key("Escape")
+        self.near = True
+        # A finger beside the palm: two pieces that turn about one knuckle.
+        x, y = MIDDLE + 200, 440
+        half = 47
+        thick = [(y, 27), (y - 46, 20), (y + 46, 20)]
+        self.shape("finger_l", 200, y - 64, y + 64, thick, [(at, w, w) for at, w in thick], 0)
+
+        def after(degrees, up):
+            a = math.radians(degrees)
+            return x + up * math.sin(a), y - up * math.cos(a)
+
+        self.click("Front")
+        self.select("finger_l")
+        self.key("ctrl+d")
+        self.turned((x, y), 75)
+        self.select("finger_l")
+        self.turned((x, y), 15)
+        self.select("finger copy_l")
+        self.carried(after(75, half), after(15, -half), "knuckle")
+        # The rest goes where it looks right, and not on anything.
+        self.click("Snap")
+        finger = ("finger_l", "finger copy_l")
+        self.select(*finger)
+        self.carried(after(15, half), (MIDDLE, 480))
+        # Seen from the side, one is slid to the front and there are four.
+        self.click("Right")
+        self.frames(5)
+        at = MIDDLE, self.green_arrow()
+        root = 480 - at[1]
+        at = self.slid(at, -1.5 * APART, 0)
+        first = at
+        for up in (-10, 5, 14):
+            at = self.slid(at, APART, up, copy=True)
+        # The thumb is one more of the first, turned forwards.
+        self.select(*finger)
+        self.key("ctrl+d")
+        self.turned(first, 45)
+        a = math.radians(45)
+        self.carried(
+            (first[0] - root * math.sin(a), first[1] + root * math.cos(a)), (MIDDLE - 66, 415)
+        )
+        pieces = [f"finger copy {n}_l" for n in range(2, 10)]
+        self.select("hand_l", *finger, *pieces)
+        self.click("Unite")
+        self.expect("are one")
+        self.click("Snap")
+        self.near = False
+        self.key("Escape")
+
     @step("joint")
     def ball_joint(self, on, under, at, size):
         self.select(on, under)
@@ -219,9 +331,10 @@ class Hands(Ui):
 
     def ball_seen(self):
         """The middle of the white ring round the ball, on the side nearer to
-        the right."""
-        w = RIGHT - MIDDLE
-        crop = f"{w}x{BOTTOM - TOP}+{MIDDLE}+{TOP}"
+        the right if there is one opposite."""
+        left = LEFT if self.near else MIDDLE
+        w = RIGHT - left
+        crop = f"{w}x{BOTTOM - TOP}+{left}+{TOP}"
         raw = subprocess.run(
             ["import", "-window", self.window, "-crop", crop, "-depth", "8", "rgb:-"],
             env=self.env, check=True, capture_output=True,
@@ -232,7 +345,7 @@ class Hands(Ui):
             if raw[i] > 250 and raw[i + 1] > 250 and raw[i + 2] > 250
         ]
         xs, ys = [x for x, _ in white], [y for _, y in white]
-        return MIDDLE + (min(xs) + max(xs)) / 2, TOP + (min(ys) + max(ys)) / 2
+        return left + (min(xs) + max(xs)) / 2, TOP + (min(ys) + max(ys)) / 2
 
     @step("pose")
     def bend(self, group, axis, degrees):
@@ -266,10 +379,12 @@ def body(ui, only=None):
         ("leg_l", ("thigh_l", "lowleg_l")),
     ):
         ui.group(name, *members)
-    ui.armour(*[part[0] for part in PARTS])
+    # A hand is of one piece with its fingers, and as thin as they are.
+    ui.armour(*[part[0] for part in PARTS if part[0] != "hand_l"])
     for joint in JOINTS:
         ui.ball_joint(*joint)
     ui.lines()
+    ui.fingers()
 
 
 def main():

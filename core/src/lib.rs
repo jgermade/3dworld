@@ -15,6 +15,7 @@ pub mod history;
 pub mod joint;
 pub mod line;
 pub mod sections;
+pub mod snap;
 
 pub use arena::{Arena, Id};
 pub use armour::Armour;
@@ -26,6 +27,7 @@ pub use face::{FaceError, FaceLoop, face_loop};
 pub use history::History;
 pub use joint::Joint;
 pub use sections::{Section, Sections, Shape};
+pub use snap::{SnapPoint, Spot};
 
 /// Re-exported so callers need one dependency, not two, and so that the
 /// kernel's vocabulary is the document's vocabulary.

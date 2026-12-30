@@ -54,8 +54,14 @@ pub(crate) fn standing(at: Vec3, along: Vec3) -> Mat4 {
 
 /// Which way the poles of a ball point, and a rod is turned as well. What is
 /// round has a seam in it, and a seam that lies in a plane something was parted
-/// at, or along another seam, comes out of a cut with a crack beside it.
-const ASKEW: Vec3 = Vec3::new(0.43, 0.61, 0.67);
+/// at, or along another seam, comes out of a cut with a crack beside it. No way
+/// is right for every part, so there are others for when one fails.
+pub(crate) const ASKEW: [Vec3; 4] = [
+    Vec3::new(0.43, 0.61, 0.67),
+    Vec3::new(-0.58, 0.37, 0.73),
+    Vec3::new(0.71, -0.53, 0.46),
+    Vec3::new(0.29, 0.83, -0.48),
+];
 
 /// The kernel, and every solid made with it on the way to the two wanted.
 pub(crate) struct Bench<'a, K: GeometryKernel> {
@@ -63,6 +69,7 @@ pub(crate) struct Bench<'a, K: GeometryKernel> {
     pub made: Vec<Body>,
     /// The middle of the ball, which everything is placed from.
     pub at: Vec3,
+    pub askew: Vec3,
     pub tolerance: Tolerance,
 }
 
@@ -77,7 +84,7 @@ impl<K: GeometryKernel> Bench<'_, K> {
     pub fn ball(&mut self, radius: f64) -> Result<Body> {
         let body = self.kernel.create_sphere(radius)?;
         let from = self.kernel.bounds(body)?.center();
-        let m = standing(self.at, ASKEW.normalize(0.0).unwrap_or(Vec3::Z));
+        let m = standing(self.at, self.askew.normalize(0.0).unwrap_or(Vec3::Z));
         self.put(body, &m.mul(&Mat4::from_translation(from * -1.0)))
     }
 

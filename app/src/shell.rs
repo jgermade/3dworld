@@ -561,7 +561,9 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("b", false, _) => Some(Command::AddBox),
             ("s", false, _) => Some(Command::AddSphere),
             ("c", false, _) => Some(Command::AddCylinder),
-            ("f", false, _) => Some(Command::ZoomToFit),
+            ("f", false, false) => Some(Command::ZoomToFit),
+            ("f", false, true) => Some(Command::ZoomToSelection),
+            ("m", false, _) => Some(Command::ToggleSnap),
             ("a", true, _) => Some(Command::SelectAll),
             ("u", false, _) => Some(Command::Boolean(BooleanOp::Union)),
             ("d", false, _) => Some(Command::Boolean(BooleanOp::Difference)),
@@ -1186,6 +1188,9 @@ fn chrome<K: GeometryKernel + Default>(
         root.painter().line(on_screen, stroke);
     }
 
+    // 4.8. What a part can be held by, and where it is being put.
+    snap_marks(root, stage, editor, &project_3d);
+
     // ---- 5. The manipulators --------------------------------------------
     //
     // The arithmetic is in [`crate::gizmo`], where a test can reach it. What is
@@ -1214,8 +1219,7 @@ fn chrome<K: GeometryKernel + Default>(
     let held = root.input(|i| i.pointer.primary_down());
     let pressed = root.input(|i| i.pointer.primary_pressed());
 
-    let session_slot = egui::Id::new("w3d_gizmo_session");
-    let mut session: Option<gizmo::Session> = root.data_mut(|d| d.get_temp(session_slot));
+    let mut session = gizmo::recall(root.ctx());
 
     // 5.1. A drag in flight. It reads the cursor, draws where it would land,
     // and applies nothing until the button comes up.
@@ -1223,6 +1227,21 @@ fn chrome<K: GeometryKernel + Default>(
         if held {
             if let Some(at) = pointer {
                 state.track(at, mods);
+                if let gizmo::Handle::Translate { axis } = state.handle
+                    && !(mods.snap || mods.fine)
+                    && let Some(level) =
+                        editor.level_with(axis, state.value, state.axis.points_per_unit)
+                {
+                    state.catch(level.value);
+                    let painter = root.painter().with_clip_rect(stage);
+                    let line = level.line.map(&project_3d);
+                    if let [Some(a), Some(b)] = line {
+                        painter.line_segment([a, b], egui::Stroke::new(1.5, ui::MARK));
+                        painter.circle_filled(a, 3.5, ui::MARK);
+                        painter.circle_filled(b, 3.5, ui::MARK);
+                        tag(&painter, b, level.name);
+                    }
+                }
             }
             root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
 
@@ -1439,7 +1458,15 @@ fn chrome<K: GeometryKernel + Default>(
     // 5.4. Hovering, and grabbing. A handle is grabbed by its shaft or its
     // ring, never by the box around it.
     let busy = session.as_ref().is_some_and(|s| s.dragging);
-    let hovered = pointer.filter(|_| !busy).and_then(|at| {
+    // A point of the part is taken before the handle that begins there, and the
+    // head of an arrow before a point that happens to be under it.
+    let scale = f64::from(editor.viewport().0) / sw;
+    let on_head = pointer.is_some_and(|at| handles.iter().any(|c| c.is_headed(at)));
+    let on_point = !busy
+        && !on_head
+        && pointer
+            .is_some_and(|at| editor.hover_point(f64::from(at.x) * scale, f64::from(at.y) * scale));
+    let hovered = pointer.filter(|_| !busy && !on_point).and_then(|at| {
         handles
             .iter()
             .position(|c| c.hit(at, gizmo::GRAB_TOLERANCE))
@@ -1599,7 +1626,7 @@ fn chrome<K: GeometryKernel + Default>(
 
     gizmo.dragging = session.as_ref().is_some_and(|s| s.dragging);
     gizmo.open = session.is_some();
-    root.data_mut(|d| d.insert_temp(session_slot, session));
+    gizmo::keep(root.ctx(), session);
 }
 
 /// What the readout asked for this frame.
@@ -1689,7 +1716,7 @@ impl Candidate {
             let p = centre + u * (radius * t.cos()) + v * (radius * t.sin());
             // The far half of the ring is dropped rather than drawn through the
             // solid: a handle you cannot see is a handle you grab by accident.
-            if (eye - p).dot(p - centre) < 0.0 {
+            if gizmo::is_behind(eye, centre, p) {
                 ring.push(egui::Pos2::new(f32::NAN, f32::NAN));
                 continue;
             }
@@ -1717,6 +1744,12 @@ impl Candidate {
             .windows(2)
             .filter(|w| w.iter().all(|p| p.x.is_finite() && p.y.is_finite()))
             .any(|w| gizmo::hit_segment(at, w[0], w[1], tolerance))
+    }
+
+    /// Whether that is on the head of an arrow.
+    fn is_headed(&self, at: egui::Pos2) -> bool {
+        self.ends
+            .is_some_and(|(_, to)| (at - to).length() <= gizmo::GRAB_TOLERANCE * 1.6)
     }
 
     /// The drag this handle starts, or `None` when it is edge-on and there is
@@ -1828,6 +1861,77 @@ fn selection_bounds<K: GeometryKernel + Default>(
         }
     }
     (!bounds.is_empty()).then_some(bounds)
+}
+
+fn tag(painter: &egui::Painter, at: egui::Pos2, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let font = egui::FontId::proportional(12.5);
+    let text = painter.layout_no_wrap(name.to_owned(), font, egui::Color32::WHITE);
+    let place = egui::Rect::from_min_size(at + egui::vec2(22.0, 20.0), text.size());
+    painter.rect_filled(
+        place.expand2(egui::vec2(7.0, 4.0)),
+        6.0,
+        egui::Color32::from_black_alpha(215),
+    );
+    painter.galley(place.min, text, egui::Color32::WHITE);
+}
+
+/// The points of what is selected, the one the pointer is by, and while it is
+/// carried by one, the box of it where it would be put.
+fn snap_marks<K: GeometryKernel + Default>(
+    root: &mut egui::Ui,
+    stage: egui::Rect,
+    editor: &mut Editor<K>,
+    project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+) {
+    let painter = root.painter().with_clip_rect(stage);
+    for at in editor.snap_dots().into_iter().filter_map(project) {
+        painter.circle_filled(at, 4.0, egui::Color32::from_black_alpha(190));
+        painter.circle_filled(at, 2.6, egui::Color32::WHITE);
+    }
+    if let Some((from, by)) = editor.carried() {
+        let m = w3d_core::kernel::Mat4::from_translation(by);
+        ghost_box(root, stage, editor, project, &m, ui::MARK);
+        if let (Some(a), Some(b)) = (project(from), project(from + by)) {
+            painter.extend(egui::Shape::dashed_line(
+                &[a, b],
+                egui::Stroke::new(1.5, ui::MARK),
+                6.0,
+                5.0,
+            ));
+        }
+        root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+    }
+    let Some(mark) = editor.snap_mark() else {
+        return;
+    };
+    if let Some(at) = project(mark.at) {
+        let square = egui::Rect::from_center_size(at, egui::Vec2::splat(15.0));
+        let caught = !mark.name.is_empty();
+        let ink = if caught {
+            ui::MARK
+        } else {
+            egui::Color32::WHITE
+        };
+        for (width, ink) in [(4.5, egui::Color32::from_black_alpha(170)), (2.5, ink)] {
+            painter.rect_stroke(
+                square,
+                2.0,
+                egui::Stroke::new(width, ink),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if editor.carrying() {
+            tag(&painter, at, mark.name);
+        } else {
+            tag(&painter, at, &format!("drag by its {}", mark.name));
+        }
+        if !editor.carrying() {
+            root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+        }
+    }
 }
 
 /// The selection's box, as it would be after `m` — the preview a drag draws

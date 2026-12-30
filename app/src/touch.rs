@@ -152,9 +152,9 @@ mod tests {
             let mut e = editor();
             let before = *e.camera();
             let mut f = Fingers::default();
-            f.event(&mut e, Started, 7, (500.0, 500.0), held, false);
-            f.event(&mut e, Moved, 7, (600.0, 500.0), held, false);
-            f.event(&mut e, Ended, 7, (600.0, 500.0), held, false);
+            f.event(&mut e, Started, 7, (50.0, 500.0), held, false);
+            f.event(&mut e, Moved, 7, (150.0, 500.0), held, false);
+            f.event(&mut e, Ended, 7, (150.0, 500.0), held, false);
             assert_eq!(e.camera().target != before.target, pans);
             assert_eq!(e.camera().yaw != before.yaw, !pans);
             assert!(!e.is_dragging());

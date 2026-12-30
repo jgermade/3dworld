@@ -1563,6 +1563,17 @@ impl<K: GeometryKernel> Document<K> {
         Ok(&self.meshes[&body.raw()])
     }
 
+    /// Where something else is likely to be put at on a solid.
+    ///
+    /// # Errors
+    /// The same as [`Document::mesh`].
+    pub fn snap_points(&mut self, id: NodeId) -> Result<Vec<crate::SnapPoint>> {
+        let near = self.tolerance.linear.max(self.quality.sag * 0.1);
+        let shape = self.node(id)?.shape.clone();
+        let mesh = self.mesh(id)?;
+        Ok(crate::snap::snap_points(mesh, shape.as_deref(), near))
+    }
+
     pub fn cached_mesh_count(&self) -> usize {
         self.meshes.len()
     }

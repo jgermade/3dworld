@@ -4,7 +4,7 @@
 //! front and back, that press onto the bar where two ribs hold it, so nothing
 //! has to be glued and the joints between frames are left to turn.
 
-use crate::bench::Bench;
+use crate::bench::{ASKEW, Bench};
 use crate::document::{Document, Node, NodeId, Result};
 use crate::sections::Sections;
 use w3d_kernel::{Aabb, Body, GeometryKernel, KernelError, Mat4, Mesh, Quality, Vec3};
@@ -203,6 +203,7 @@ impl<K: GeometryKernel> Document<K> {
             kernel: self.kernel_mut(),
             made: Vec::new(),
             at: Vec3::ZERO,
+            askew: ASKEW[0],
             tolerance,
         };
         let made = made(&mut bench, node.body, &inside, &shape.place, &own);

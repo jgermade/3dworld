@@ -4,7 +4,7 @@
 //! printed apart and pressed together. It is made of what every kernel has —
 //! spheres, cylinders and booleans — so there is nothing new on the seam.
 
-use crate::bench::{Bench, crossings, nearest};
+use crate::bench::{ASKEW, Bench, crossings, nearest};
 use crate::document::{Document, NodeId, Result};
 use w3d_kernel::{Body, BooleanOp, GeometryKernel, KernelError, Vec3};
 
@@ -148,7 +148,21 @@ impl<K: GeometryKernel> Document<K> {
 
     /// Gives `on` a ball and `under` the socket that grips it. Both keep their
     /// names, colours and places in the tree.
+    ///
+    /// A cut that a kernel cannot make one way it often can another, so a
+    /// failure is only one once every way of placing the round pieces has failed.
     pub fn ball_joint(&mut self, on: NodeId, under: NodeId, joint: &BallJoint) -> Result<()> {
+        let mut done = self.jointed(on, under, joint, ASKEW[0]);
+        for &askew in &ASKEW[1..] {
+            if done.is_ok() {
+                break;
+            }
+            done = self.jointed(on, under, joint, askew);
+        }
+        done
+    }
+
+    fn jointed(&mut self, on: NodeId, under: NodeId, joint: &BallJoint, askew: Vec3) -> Result<()> {
         if let Some(why) = joint.trouble() {
             return Err(KernelError::Degenerate(why).into());
         }
@@ -191,6 +205,7 @@ impl<K: GeometryKernel> Document<K> {
             kernel: self.kernel_mut(),
             made: Vec::new(),
             at: c,
+            askew,
             tolerance,
         };
         let off = |way, gap| Off { way, gap };
@@ -213,6 +228,13 @@ impl<K: GeometryKernel> Document<K> {
             self.track(body);
         }
         let (with_ball, with_socket, open) = both?;
+        // A cut that went wrong leaves a part in two, and says nothing of it.
+        for (was, is) in [(a, with_ball), (b, with_socket)] {
+            let kernel = self.kernel();
+            if kernel.topology(is)?.solids > kernel.topology(was)?.solids {
+                return Err(KernelError::Degenerate("a part comes out in two").into());
+            }
+        }
 
         self.begin_transaction("Ball joint");
         self.remake(on, "Ball", with_ball);

@@ -8,13 +8,13 @@
 //! [`Input`] and [`Command`] and does what [`Reaction`] tells it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use w3d_core::kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, Mat4, Profile, SketchPlane, Vec3,
 };
-use w3d_core::{Armour, BallJoint, Document, Joint, NodeId};
+use w3d_core::{Armour, BallJoint, Document, Joint, Node, NodeId};
 use w3d_render::{Camera, Pick};
 
 use w3d_core::sections::Sections;
@@ -23,12 +23,15 @@ mod armouring;
 mod jointing;
 mod lining;
 mod sculpt;
+mod snapping;
 mod symmetry;
 pub use armouring::Armouring;
 pub use jointing::Jointing;
 pub use lining::Lining;
 use sculpt::Shaping;
 pub use sculpt::{Brush, Kind};
+use snapping::Snapping;
+pub use snapping::{Alignment, Marked};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -117,6 +120,10 @@ pub enum Command {
     Escape,
     SelectAll,
     ZoomToFit,
+    /// The view as close as what is selected fills it.
+    ZoomToSelection,
+    /// Whether parts catch on the points of others.
+    ToggleSnap,
     SetView(ViewDirection),
     SetSelectionMode(SelectionMode),
     TranslateSelection(Vec3),
@@ -354,6 +361,7 @@ pub struct Editor<K: GeometryKernel> {
     jointing: Option<Jointing>,
     armouring: Option<Armouring>,
     lining: Option<Lining>,
+    snapping: Snapping,
     symmetry: bool,
     /// The last ones made, for how their corners and ends were.
     finish: Sections,
@@ -399,6 +407,7 @@ impl<K: GeometryKernel> Editor<K> {
             jointing: None,
             armouring: None,
             lining: None,
+            snapping: Snapping::default(),
             symmetry: false,
             finish: Sections::default(),
             pivot: None,
@@ -460,6 +469,7 @@ impl<K: GeometryKernel> Editor<K> {
         self.drag = None;
         self.end_stroke();
         self.pending_pull = None;
+        self.let_go();
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -660,7 +670,9 @@ impl<K: GeometryKernel> Editor<K> {
                     self.drag = Some(drag);
                     return Reaction::Redraw;
                 }
-                if button == Button::Left && (self.grab_ball(&drag) || self.start_line(&drag)) {
+                if button == Button::Left
+                    && (self.grab_ball(&drag) || self.start_line(&drag) || self.grab_point(&drag))
+                {
                     self.drag = Some(drag);
                     return Reaction::Redraw;
                 }
@@ -685,6 +697,12 @@ impl<K: GeometryKernel> Editor<K> {
                         || self.jointing.is_some()
                         || self.armouring.is_some()
                     {
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_body = None;
+                        self.hovered_face = None;
+                        return Reaction::Redraw;
+                    }
+                    if self.hover_point(x, y) {
                         self.hovered_edge = EdgeHover::None;
                         self.hovered_body = None;
                         self.hovered_face = None;
@@ -736,7 +754,7 @@ impl<K: GeometryKernel> Editor<K> {
                     return Reaction::Redraw;
                 }
                 let (start, moved, now) = (drag.start, drag.moved, (x, y));
-                if self.drag_ball(start, now) || self.draw_line(x, y) {
+                if self.drag_ball(start, now) || self.draw_line(x, y) || self.carry_to(x, y) {
                     return Reaction::Redraw;
                 }
                 if !moved {
@@ -772,7 +790,8 @@ impl<K: GeometryKernel> Editor<K> {
             Input::Up { button } => {
                 // A face dragged in the viewport is applied here, once, however
                 // many frames the drag took.
-                let stroked = self.end_stroke() | self.drop_ball() | self.end_line();
+                let stroked =
+                    self.end_stroke() | self.drop_ball() | self.end_line() | self.drop_point();
                 let pulled = self.on_both_sides(Self::commit_pending_pull);
                 let Some(drag) = self.drag.take() else {
                     return if pulled {
@@ -822,11 +841,15 @@ impl<K: GeometryKernel> Editor<K> {
                 alt,
             } => {
                 let stroking = self.shaping.stroke_is_on();
+                let carrying = self.carrying();
                 if let Some(drag) = &mut self.drag {
                     drag.additive = additive;
                     drag.ctrl = ctrl;
                     drag.alt = alt;
-                    if drag.moved && !stroking {
+                    let last = drag.last;
+                    if carrying {
+                        self.carry_to(last.0, last.1);
+                    } else if drag.moved && !stroking {
                         if drag.additive {
                             self.status = String::from("Camera: Pan (Shift)");
                         } else if drag.ctrl {
@@ -1368,7 +1391,10 @@ impl<K: GeometryKernel> Editor<K> {
                 Ok(String::from("selection cleared"))
             }
             Command::Escape => {
-                if self.jointing.take().is_some() {
+                if self.let_go() {
+                    self.drag = None;
+                    Ok(String::from("put back"))
+                } else if self.jointing.take().is_some() {
                     Ok(String::from("joint given up"))
                 } else if self.armouring.take().is_some() {
                     Ok(String::from("armour given up"))
@@ -1444,6 +1470,19 @@ impl<K: GeometryKernel> Editor<K> {
                     Ok(String::from("framed"))
                 }
             }
+            Command::ZoomToSelection => {
+                let bounds = self.selection_bounds()?;
+                self.camera.fit(&bounds);
+                Ok(String::from("framed what is selected"))
+            }
+            Command::ToggleSnap => {
+                self.snapping.on = !self.snapping.on;
+                Ok(String::from(if self.snapping.on {
+                    "parts catch on the points of others"
+                } else {
+                    "parts do not catch on anything"
+                }))
+            }
             Command::SetView(dir) => {
                 self.align_camera(dir);
                 Ok(self.status.clone())
@@ -1452,21 +1491,7 @@ impl<K: GeometryKernel> Editor<K> {
                 self.set_selection_mode(mode);
                 Ok(self.status.clone())
             }
-            Command::TranslateSelection(t) => {
-                let selected = self.selection();
-                if selected.is_empty() {
-                    Err(String::from("nothing selected to translate"))
-                } else {
-                    self.doc.begin_transaction("Translate");
-                    let m = w3d_core::kernel::Mat4::from_translation(t);
-                    for id in self.doc.bodies_under(&selected) {
-                        let _ = self.doc.transform(id, &m);
-                    }
-                    let _ = self.doc.carry_joints(&selected, &m);
-                    self.doc.commit_transaction();
-                    Ok(format!("translated {} object(s)", selected.len()))
-                }
-            }
+            Command::TranslateSelection(t) => self.move_selection(t),
             Command::RotateSelection { axis, angle_deg } => {
                 let selected = self.selection();
                 if selected.is_empty() {
@@ -1557,9 +1582,13 @@ impl<K: GeometryKernel> Editor<K> {
                     Ok(format!("painted {} object(s)", ids.len()))
                 }
             }
-            Command::Duplicate => self.copy_selection(&Mat4::IDENTITY, |n| format!("{n} copy")),
+            Command::Duplicate => {
+                let name = self.another();
+                self.copy_selection(&Mat4::IDENTITY, name)
+            }
             Command::DuplicateBy(by) => {
-                self.copy_selection(&Mat4::from_translation(by), |n| format!("{n} copy"))
+                let name = self.another();
+                self.copy_selection(&Mat4::from_translation(by), name)
             }
             Command::MirrorCopy(axis) => {
                 let flip = match axis {
@@ -1908,6 +1937,45 @@ impl<K: GeometryKernel> Editor<K> {
             "resized to {:.2} × {:.2} × {:.2}",
             size.x, size.y, size.z
         ))
+    }
+
+    fn move_selection(&mut self, by: Vec3) -> Result<String, String> {
+        let selected = self.selection();
+        if selected.is_empty() {
+            return Err(String::from("nothing selected to translate"));
+        }
+        self.doc.begin_transaction("Translate");
+        let m = Mat4::from_translation(by);
+        for id in self.doc.bodies_under(&selected) {
+            let _ = self.doc.transform(id, &m);
+        }
+        let _ = self.doc.carry_joints(&selected, &m);
+        self.doc.commit_transaction();
+        Ok(format!("translated {} object(s)", selected.len()))
+    }
+
+    /// Names a copy as no other part is. Which side it is on stays at the end,
+    /// where it is looked for: a copy of `finger_l` is `finger copy_l`, and has
+    /// one opposite.
+    fn another(&self) -> impl Fn(&str) -> String + use<K> {
+        let taken: HashSet<String> = self.doc.nodes().map(|(_, n)| n.name.clone()).collect();
+        let taken = RefCell::new(taken);
+        move |name| {
+            let sides = ["_l", "_r", " L", " R", ".l", ".r"];
+            let side = sides.into_iter().find(|s| name.ends_with(s)).unwrap_or("");
+            let stem = &name[..name.len() - side.len()];
+            // A copy of a copy is one more of the first.
+            let stem = stem.split(" copy").next().unwrap_or(stem);
+            let mut taken = taken.borrow_mut();
+            let free = (1..).map(|n| match n {
+                1 => format!("{stem} copy{side}"),
+                n => format!("{stem} copy {n}{side}"),
+            });
+            let name = free.into_iter().find(|n| !taken.contains(n));
+            let name = name.unwrap_or_default();
+            taken.insert(name.clone());
+            name
+        }
     }
 
     fn copy_selection(
@@ -2820,6 +2888,9 @@ impl<K: GeometryKernel> Editor<K> {
 
     fn boolean(&mut self, op: BooleanOp) -> Result<String, String> {
         let selected = self.selection();
+        if op == BooleanOp::Union && selected.len() > 2 {
+            return self.unite(&selected);
+        }
         let [a, b] = selected[..] else {
             return Err(format!(
                 "a boolean needs exactly two bodies selected, not {}",
@@ -2835,6 +2906,38 @@ impl<K: GeometryKernel> Editor<K> {
             // A boolean is the operation most likely to fail on real geometry,
             // and the kernel's message is the only useful thing to say.
             Err(e) => Err(format!("{} failed: {e}", label(op))),
+        }
+    }
+
+    /// All of them as one solid, which keeps the name of the first. All or
+    /// none: with one that cannot be joined, everything is as it was.
+    fn unite(&mut self, parts: &[NodeId]) -> Result<String, String> {
+        if parts
+            .iter()
+            .any(|&id| self.doc.node(id).is_ok_and(Node::is_group))
+        {
+            return Err(String::from("only solids can be united, and not groups"));
+        }
+        let name = self.name_of(parts[0]);
+        self.doc.begin_transaction("Union");
+        let mut made = Ok(parts[0]);
+        for &next in &parts[1..] {
+            made = made.and_then(|whole| self.doc.boolean(BooleanOp::Union, whole, next));
+        }
+        if let Ok(id) = made {
+            let _ = self.doc.rename(id, name.clone());
+        }
+        self.doc.commit_transaction();
+        match made {
+            Ok(id) => {
+                self.doc.clear_selection();
+                let _ = self.doc.select(id);
+                Ok(format!("{} parts are one: {name}", parts.len()))
+            }
+            Err(e) => {
+                self.doc.undo();
+                Err(format!("these do not join: {e}"))
+            }
         }
     }
 

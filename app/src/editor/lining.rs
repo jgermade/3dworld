@@ -63,16 +63,25 @@ impl<K: GeometryKernel> Editor<K> {
         Ok(String::from("line width"))
     }
 
+    /// The solids that can be seen.
+    pub(super) fn seen(&self) -> Vec<NodeId> {
+        let seen = self.doc.nodes().filter(|(_, n)| n.visible && !n.is_group());
+        seen.map(|(id, _)| id).collect()
+    }
+
     /// The nearest place under the pointer, on one part or on any.
     fn surface_at(&mut self, x: f64, y: f64, only: Option<NodeId>) -> Option<(NodeId, OnSurface)> {
+        let seen = only.map_or_else(|| self.seen(), |id| vec![id]);
+        self.surface_of(x, y, seen)
+    }
+
+    pub(super) fn surface_of(
+        &mut self,
+        x: f64,
+        y: f64,
+        seen: Vec<NodeId>,
+    ) -> Option<(NodeId, OnSurface)> {
         let (from, along) = self.ray_at(x, y)?;
-        let seen: Vec<NodeId> = match only {
-            Some(id) => vec![id],
-            None => {
-                let seen = self.doc.nodes().filter(|(_, n)| n.visible && !n.is_group());
-                seen.map(|(id, _)| id).collect()
-            }
-        };
         let mut best: Option<(f64, NodeId, Vec3)> = None;
         for id in seen {
             let Ok(mesh) = self.doc.mesh(id) else {

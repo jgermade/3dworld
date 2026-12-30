@@ -9,6 +9,8 @@
 
 #include "w3d_occt.h"
 
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -191,6 +193,27 @@ int32_t w3d_occt_make_cylinder(W3dOcctContext *ctx, double radius, double height
   });
 }
 
+// What a solid encloses, near enough to tell a part from a splinter of it.
+static double enclosed(const TopoDS_Shape &shape) {
+  GProp_GProps props;
+  BRepGProp::VolumeProperties(shape, props, 1.0e-5);
+  return props.Mass();
+}
+
+// Whether a boolean can have come out at this volume. An operation that loses
+// a face says it is done and gives back a splinter, or a solid inside out.
+static bool can_be(int32_t op, double a, double b, double got) {
+  const double slack = 0.0005 * std::max(a, b);
+  switch (op) {
+  case W3D_OCCT_OP_UNION:
+    return got >= std::max(a, b) - slack && got <= a + b + slack;
+  case W3D_OCCT_OP_DIFFERENCE:
+    return got >= std::max(a - b, 0.0) - slack && got <= a + slack;
+  default:
+    return got >= -slack && got <= std::min(a, b) + slack;
+  }
+}
+
 int32_t w3d_occt_boolean(W3dOcctContext *ctx, int32_t op, uint32_t a, uint32_t b,
                          double fuzzy, uint32_t *out) {
   const TopoDS_Shape *sa = ctx->find(a);
@@ -233,6 +256,11 @@ int32_t w3d_occt_boolean(W3dOcctContext *ctx, int32_t op, uint32_t a, uint32_t b
     algo->Build();
     if (!algo->IsDone()) {
       return fail("boolean did not complete");
+    }
+    const double va = enclosed(shape_a), vb = enclosed(shape_b);
+    // A sheet or a solid already inside out has no volume to hold it to.
+    if (va > 0.0 && vb > 0.0 && !can_be(op, va, vb, enclosed(algo->Shape()))) {
+      return fail("the boolean lost part of a solid");
     }
     *out = ctx->store(algo->Shape());
     return W3D_OCCT_OK;

@@ -307,6 +307,29 @@ icon!(
     []
 );
 icon!(
+    MAGNET,
+    [
+        [
+            (3.2, 2.2),
+            (3.2, 8.6),
+            (4.4, 11.6),
+            (8., 13.4),
+            (11.6, 11.6),
+            (12.8, 8.6),
+            (12.8, 2.2),
+            (9.6, 2.2),
+            (9.6, 8.4),
+            (8., 10.),
+            (6.4, 8.4),
+            (6.4, 2.2),
+            (3.2, 2.2)
+        ],
+        [(3.2, 5.2), (6.4, 5.2)],
+        [(9.6, 5.2), (12.8, 5.2)]
+    ],
+    []
+);
+icon!(
     TRASH,
     [
         [(2.5, 4.5), (13.5, 4.5)],
@@ -884,8 +907,27 @@ fn top_bar<K: GeometryKernel + Default>(
                     execute_command(editor, Command::SetView(view));
                 }
             }
-            if icon_button(ui, FIT, "See everything", "F", false).clicked() {
-                execute_command(editor, Command::ZoomToFit);
+            let some = !editor.selection().is_empty();
+            let near = some && ui.input(|i| i.modifiers.shift);
+            let (name, keys, view) = if near {
+                ("See what is selected", "Shift F", Command::ZoomToSelection)
+            } else {
+                ("See everything", "F", Command::ZoomToFit)
+            };
+            let fit = icon_button(ui, FIT, name, keys, near);
+            let fit = if some && !near {
+                fit.on_hover_text("With Shift, only what is selected")
+            } else {
+                fit
+            };
+            if fit.clicked() {
+                execute_command(editor, view);
+            }
+            if icon_button(ui, MAGNET, "Snap", "M", editor.snaps())
+                .on_hover_text("Drag a part by one of its points. Ctrl lets it go anywhere.")
+                .clicked()
+            {
+                execute_command(editor, Command::ToggleSnap);
             }
             if icon_button(ui, MIRROR, "Symmetry", "X", editor.symmetry()).clicked() {
                 execute_command(editor, Command::ToggleSymmetry);
@@ -2065,6 +2107,10 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         }) {
             execute_command(editor, Command::Shell(1.5));
         }
+    }
+    let whole = editor.selected_edge().is_none() && editor.selected_face().is_none();
+    if whole && selected > 2 && solids == selected && action(ui, UNITE, "Unite", "U").clicked() {
+        execute_command(editor, Command::Boolean(BooleanOp::Union));
     }
     if editor.to_joint().is_some() && action(ui, JOINT, "Ball joint", "J").clicked() {
         execute_command(editor, Command::StartJoint);

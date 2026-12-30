@@ -508,6 +508,51 @@ impl Sections {
         Some((middle(self.list.first()?), middle(self.list.last()?)))
     }
 
+    /// The two tips of it, with what is rounded.
+    pub fn tips(&self) -> Option<(Vec3, Vec3)> {
+        let (low, high) = self.ends()?;
+        Some((
+            low - Vec3::Z * self.bottom.max(0.0),
+            high + Vec3::Z * self.top.max(0.0),
+        ))
+    }
+
+    /// The middle of the round of each end, where another shape turned about it
+    /// goes on from this one: as far from the tip as the sides are from there.
+    pub fn knuckles(&self) -> Option<[Vec3; 2]> {
+        const STEPS: i32 = 16;
+        let all = self.all();
+        let (low, high) = self.tips()?;
+        let half = |s: &Section| {
+            let points = self.outline(s);
+            let reach = |v: fn(&(f64, f64)) -> f64| {
+                let least = points.iter().map(v).fold(f64::INFINITY, f64::min);
+                let most = points.iter().map(v).fold(f64::NEG_INFINITY, f64::max);
+                (most - least) / 2.0
+            };
+            reach(|p| p.0).min(reach(|p| p.1))
+        };
+        let inwards = |tip: Vec3, sections: Vec<&Section>| {
+            sections.windows(2).find_map(|w| {
+                (0..=STEPS).find_map(|i| {
+                    let t = f64::from(i) / f64::from(STEPS);
+                    let mix = |a: f64, b: f64| a + (b - a) * t;
+                    let at = Vec3::new(
+                        mix(w[0].right, w[1].right),
+                        mix(w[0].back, w[1].back),
+                        mix(w[0].height, w[1].height),
+                    );
+                    let sides = mix(half(w[0]), half(w[1]));
+                    ((at.z - tip.z).abs() >= sides).then_some(at)
+                })
+            })
+        };
+        Some([
+            inwards(low, all.iter().collect())?,
+            inwards(high, all.iter().rev().collect())?,
+        ])
+    }
+
     /// The widest or deepest it is.
     pub fn reach_out(&self) -> f64 {
         let across = |s: &Section| s.width.max(s.depth);
@@ -1093,5 +1138,18 @@ mod tests {
         assert!((shape.inwards().unwrap().transform_point(there) - p).length() < 1.0e-9);
         let flat = shape.moved(&Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)));
         assert!(flat.inwards().is_none());
+    }
+
+    #[test]
+    fn a_long_ball_has_a_knuckle_as_far_from_each_tip_as_from_its_sides() {
+        let mut limb = Sections::clay();
+        limb.stretch(true, Vec3::new(0.0, 0.0, 20.0));
+        let (low, high) = limb.tips().unwrap();
+        let [a, b] = limb.knuckles().unwrap();
+        for (tip, at) in [(low, a), (high, b)] {
+            let deep = (tip - at).length();
+            assert!((7.0..=10.5).contains(&deep), "{deep}");
+        }
+        assert!(b.z - a.z > 18.0);
     }
 }

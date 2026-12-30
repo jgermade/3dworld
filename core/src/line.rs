@@ -1,7 +1,7 @@
 //! A line drawn on a solid and cut into it: the edge of a panel, the parting
 //! between two fingers.
 
-use crate::bench::{Bench, crossings};
+use crate::bench::{ASKEW, Bench, crossings};
 use crate::document::{Document, NodeId, Result};
 use w3d_kernel::{GeometryKernel, KernelError, Profile, SketchPlane, Vec3};
 
@@ -81,6 +81,7 @@ impl<K: GeometryKernel> Document<K> {
             kernel: self.kernel_mut(),
             made: Vec::new(),
             at: Vec3::ZERO,
+            askew: ASKEW[0],
             tolerance,
         };
         let mut cut = Ok(whole);

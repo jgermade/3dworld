@@ -108,6 +108,10 @@ pub(super) fn ring(at: Vec3, facing: Vec3, radius: f64) -> Option<Vec<Vec3>> {
     Some((0..=32).map(on).collect())
 }
 
+/// Half of what the view is high, as a part of all there is, below which only a
+/// part of it is being looked at.
+const NEAR: f64 = 0.25;
+
 impl<K: GeometryKernel> Editor<K> {
     pub fn shape_place(&self) -> Mat4 {
         self.shaping.place
@@ -121,6 +125,20 @@ impl<K: GeometryKernel> Editor<K> {
     pub(super) fn clay_to_hand(&mut self) -> Sections {
         let mut sections = Sections::clay();
         let all = self.doc.visible_bounds();
+        // Looked at from near, what is being made is a part of what is seen:
+        // a finger, with the hand filling the view.
+        let ahead = self.camera.target - self.camera.eye();
+        let half = ahead.length() * (self.camera.fov_y * 0.5).tan();
+        if !all.is_empty()
+            && half < all.size().length() * NEAR
+            && let Some(right) = ahead.cross(Vec3::Z).normalize(0.0)
+        {
+            let part = half / 4.0;
+            sections.scale(part / 10.0);
+            self.brush.size = part / 2.0;
+            sections.shift(self.camera.target + right * (half * 0.6));
+            return sections;
+        }
         if all.is_empty() {
             return sections;
         }

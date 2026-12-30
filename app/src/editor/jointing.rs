@@ -192,8 +192,9 @@ impl<K: GeometryKernel> Editor<K> {
         let (Some(a), Some(b)) = (self.across_view(start, held), self.across_view(to, held)) else {
             return true;
         };
+        let at = self.joint_caught(held + (b - a));
         if let Some(made) = &mut self.jointing {
-            made.joint.at = held + (b - a);
+            made.joint.at = at;
         }
         true
     }
