@@ -10,6 +10,7 @@ pub mod document;
 pub mod face;
 pub mod history;
 pub mod joint;
+pub mod sections;
 
 pub use arena::{Arena, Id};
 pub use document::{
@@ -18,6 +19,7 @@ pub use document::{
 pub use face::{FaceError, FaceLoop, face_loop};
 pub use history::History;
 pub use joint::Joint;
+pub use sections::{Section, Sections, Shape};
 
 /// Re-exported so callers need one dependency, not two, and so that the
 /// kernel's vocabulary is the document's vocabulary.

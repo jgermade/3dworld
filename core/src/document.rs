@@ -8,6 +8,7 @@
 use crate::arena::{Arena, Id};
 use crate::history::{Edit, History};
 use crate::joint::Joint;
+use crate::sections::{Sections, Shape};
 use std::collections::{HashMap, HashSet};
 use w3d_kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, KernelError, Mat4, Mesh, Quality, Tolerance,
@@ -152,6 +153,9 @@ pub struct Node {
     pub color: Option<[u8; 3]>,
     /// Where a group turns. On a group only.
     pub joint: Option<Joint>,
+    /// What the solid was made from, while it is still that solid: an operation
+    /// that changes the geometry any other way than by moving it leaves none.
+    pub shape: Option<Box<Shape>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -186,6 +190,7 @@ impl Node {
             visible: true,
             color: None,
             joint: None,
+            shape: None,
             parent: None,
             children: Vec::new(),
         }
@@ -349,6 +354,7 @@ impl<K: GeometryKernel> Document<K> {
             node.visible = entry.visible;
             node.color = entry.color;
             node.joint = entry.joint;
+            node.shape = entry.shape;
             node.parent = parent;
             if !node.is_group() {
                 doc.created.push(node.body);
@@ -524,6 +530,12 @@ impl<K: GeometryKernel> Document<K> {
     /// `begin_transaction` and `commit_transaction` form a single undo step.
     pub fn begin_transaction(&mut self, label: &'static str) {
         self.history.begin(label);
+    }
+
+    /// Goes on with the last undo step, to be ended by `commit_transaction`:
+    /// for what follows from an edit and should be taken back with it.
+    pub fn reopen_transaction(&mut self) {
+        self.history.reopen();
     }
 
     /// Commits a user-grouped transaction.
@@ -707,6 +719,65 @@ impl<K: GeometryKernel> Document<K> {
         Ok(self.insert("Add Loft", Node::new(name, body)))
     }
 
+    fn solid_of(&mut self, sections: &Sections, place: &Mat4) -> Result<Body> {
+        let (profiles, planes) = sections.profiles();
+        let mut body = self.kernel.loft(&profiles, &planes)?;
+        self.track(body);
+        if *place != Mat4::IDENTITY {
+            body = self.kernel.transform(body, place)?;
+            self.track(body);
+        }
+        Ok(body)
+    }
+
+    /// A solid through sections, which remembers them.
+    pub fn add_shape(&mut self, name: impl Into<String>, sections: Sections) -> Result<NodeId> {
+        let place = Mat4::IDENTITY;
+        let body = self.solid_of(&sections, &place)?;
+        let mut node = Node::new(name, body);
+        node.shape = Some(Box::new(Shape { sections, place }));
+        Ok(self.insert("Add Shape", node))
+    }
+
+    /// The same solid from other sections, where it is now.
+    pub fn reshape(&mut self, id: NodeId, sections: Sections) -> Result<()> {
+        let before = self.node(id)?.clone();
+        let Some(place) = before.shape.as_ref().map(|s| s.place) else {
+            return Err(KernelError::Degenerate("this solid was not made of sections").into());
+        };
+        let body = self.solid_of(&sections, &place)?;
+        let after = Node {
+            body,
+            shape: Some(Box::new(Shape { sections, place })),
+            ..before.clone()
+        };
+        self.replace(id, "Shape", before, after);
+        Ok(())
+    }
+
+    /// Makes `twin` the reflection of `id` by `m`: its solid, its colour and
+    /// whether it is seen. Its name and its place in the tree are its own.
+    pub fn reflect_onto(&mut self, id: NodeId, twin: NodeId, m: &Mat4) -> Result<()> {
+        let from = self.node(id)?.clone();
+        let before = self.node(twin)?.clone();
+        let body = if from.is_group() {
+            before.body
+        } else {
+            let body = self.kernel.transform(from.body, m)?;
+            self.track(body)
+        };
+        let after = Node {
+            body,
+            visible: from.visible,
+            color: from.color,
+            joint: from.joint.map(|j| j.carried(m)),
+            shape: from.shape.map(|s| Box::new(s.moved(m))),
+            ..before.clone()
+        };
+        self.replace(twin, "Reflect", before, after);
+        Ok(())
+    }
+
     // ---- editing ------------------------------------------------------
 
     /// Consumes both operands as *nodes* and leaves one behind. The kernel
@@ -719,6 +790,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.kernel.boolean(op, na.body, nb.body, self.tolerance)?;
         let body = self.track(body);
 
+        let color = na.color;
         let name = match op {
             BooleanOp::Union => format!("{} ∪ {}", na.name, nb.name),
             BooleanOp::Difference => format!("{} − {}", na.name, nb.name),
@@ -742,7 +814,10 @@ impl<K: GeometryKernel> Document<K> {
         self.detach(b, &nb);
         self.nodes.remove(b);
         self.history.record(Edit::Remove { id: b, node: nb });
-        let id = self.insert_child(Node::new(name, body), parent);
+        let mut node = Node::new(name, body);
+        // What is left is the first of the two, cut or added to.
+        node.color = color;
+        let id = self.insert_child(node, parent);
         self.history.commit();
         Ok(id)
     }
@@ -753,6 +828,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: before.shape.clone().map(|s| Box::new(s.moved(m))),
             ..before.clone()
         };
         self.replace(id, "Transform", before, after);
@@ -765,6 +841,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: None,
             ..before.clone()
         };
         self.replace(id, "Fillet", before, after);
@@ -777,6 +854,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: None,
             ..before.clone()
         };
         self.replace(id, "Chamfer", before, after);
@@ -794,6 +872,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: None,
             ..before.clone()
         };
         self.replace(id, "Fillet edge", before, after);
@@ -807,6 +886,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: None,
             ..before.clone()
         };
         self.replace(id, "Chamfer edge", before, after);
@@ -819,6 +899,7 @@ impl<K: GeometryKernel> Document<K> {
         let body = self.track(body);
         let after = Node {
             body,
+            shape: None,
             ..before.clone()
         };
         self.replace(id, "Shell", before, after);
@@ -910,6 +991,7 @@ impl<K: GeometryKernel> Document<K> {
                     let body = self.track(body);
                     let after = Node {
                         body,
+                        shape: None,
                         ..before.clone()
                     };
                     self.replace(id, "Push/Pull Face", before, after);
@@ -1030,7 +1112,7 @@ impl<K: GeometryKernel> Document<K> {
         inside
     }
 
-    fn nodes_under(&self, ids: &[NodeId]) -> Vec<NodeId> {
+    pub fn nodes_under(&self, ids: &[NodeId]) -> Vec<NodeId> {
         let under = |mut id: NodeId| loop {
             if ids.contains(&id) {
                 return true;
@@ -1081,6 +1163,7 @@ impl<K: GeometryKernel> Document<K> {
             copy.visible = from.visible;
             copy.color = from.color;
             copy.joint = from.joint.map(|j| j.carried(m));
+            copy.shape = from.shape.map(|s| Box::new(s.moved(m)));
             plan.push((id, copy));
         }
 
@@ -1517,6 +1600,8 @@ pub struct LoadedNode {
     pub color: Option<[u8; 3]>,
     /// See [`Node::joint`].
     pub joint: Option<Joint>,
+    /// See [`Node::shape`].
+    pub shape: Option<Box<Shape>>,
     /// The node this one sits inside, by identity, and always one that appears
     /// **earlier in the list** — see [`Loaded::validate`].
     pub parent: Option<Uid>,

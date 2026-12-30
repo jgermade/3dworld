@@ -20,7 +20,6 @@
 pub mod editor;
 pub mod gizmo;
 pub mod scene;
-pub mod sections;
 pub mod shell;
 pub mod touch;
 pub mod ui;

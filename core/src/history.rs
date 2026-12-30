@@ -133,6 +133,18 @@ impl History {
         }
     }
 
+    /// Goes on with the last step, so that what follows is taken back with it.
+    pub(crate) fn reopen(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.depth += 1;
+        } else if let Some(mut last) = self.done.pop() {
+            last.depth = 1;
+            self.open = Some(last);
+        } else {
+            self.begin("Edit");
+        }
+    }
+
     pub(crate) fn record(&mut self, edit: Edit) {
         if let Some(open) = self.open.as_mut() {
             open.edits.push(edit);

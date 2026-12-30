@@ -185,6 +185,9 @@ struct NodeEntry {
     /// Optional in version 2, and on a group only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joint: Option<JointEntry>,
+    /// Optional in version 2, and on a solid only: what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<ShapeEntry>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -195,6 +198,82 @@ struct NodeEntry {
     /// in it to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     geometry: Option<String>,
+}
+
+/// The sections a solid was made through, and where it has been taken since.
+#[derive(Serialize, Deserialize)]
+struct ShapeEntry {
+    /// The first three rows of the matrix from the sections to the document.
+    place: [[f64; 4]; 3],
+    corners: f64,
+    faceted: bool,
+    round_top: f64,
+    round_bottom: f64,
+    sections: Vec<SectionEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SectionEntry {
+    height: f64,
+    width: f64,
+    depth: f64,
+    right: f64,
+    back: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pulled: Vec<f64>,
+}
+
+impl ShapeEntry {
+    fn new(shape: &w3d_core::Shape) -> Self {
+        let [a, b, c, _] = shape.place.0;
+        let made = &shape.sections;
+        Self {
+            place: [a, b, c],
+            corners: made.square,
+            faceted: made.faceted,
+            round_top: made.top,
+            round_bottom: made.bottom,
+            sections: made
+                .list
+                .iter()
+                .map(|s| SectionEntry {
+                    height: s.height,
+                    width: s.width,
+                    depth: s.depth,
+                    right: s.right,
+                    back: s.back,
+                    pulled: s.pulled.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// `None` for sections no solid could be made through.
+    fn read(&self) -> Option<w3d_core::Shape> {
+        let [a, b, c] = self.place;
+        let shape = w3d_core::Shape {
+            place: w3d_core::kernel::Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]),
+            sections: w3d_core::Sections {
+                list: self
+                    .sections
+                    .iter()
+                    .map(|s| w3d_core::Section {
+                        height: s.height,
+                        width: s.width,
+                        depth: s.depth,
+                        right: s.right,
+                        back: s.back,
+                        pulled: s.pulled.clone(),
+                    })
+                    .collect(),
+                square: self.corners,
+                faceted: self.faceted,
+                top: self.round_top,
+                bottom: self.round_bottom,
+            },
+        };
+        (shape.sections.trouble().is_none() && shape.inwards().is_some()).then_some(shape)
+    }
 }
 
 /// Where a group turns: a point, two of its axes at rest, and its angles.
@@ -297,6 +376,7 @@ pub fn save_with_options<K: GeometryKernel>(
                 let [at, x, z, pose] = [j.at, j.x, j.z, j.pose].map(|v| [v.x, v.y, v.z]);
                 JointEntry { at, x, z, pose }
             }),
+            shape: node.shape.as_deref().map(ShapeEntry::new),
             parent,
             geometry,
         });
@@ -479,6 +559,17 @@ pub fn load_with_metadata<K: GeometryKernel>(
                         )));
                     }
                     Some(joint)
+                }
+                None => None,
+            },
+            shape: match &entry.shape {
+                Some(s) => {
+                    let shape = s.read().filter(|_| entry.geometry.is_some());
+                    Some(Box::new(shape.ok_or_else(|| {
+                        FormatError::Malformed(format!(
+                            "node {i} has a shape that no solid could have been made from"
+                        ))
+                    })?))
                 }
                 None => None,
             },

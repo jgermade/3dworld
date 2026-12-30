@@ -25,6 +25,9 @@ pub struct Scene {
     /// on a shape fails every time, and a hundred failures a second is how a
     /// modeller becomes unusable rather than merely wrong.
     refused: HashSet<u32>,
+    /// The shape being made, which is not in the document yet, and what it was
+    /// uploaded from.
+    shape: Option<(Mesh, Result<GpuMesh, MeshError>)>,
     hover_edge_mesh: Option<GpuMesh>,
     selected_edge_mesh: Option<GpuMesh>,
     last_hover_edge: Option<([f32; 3], [f32; 3])>,
@@ -33,6 +36,22 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// The shape being made, uploaded again only when it has changed.
+    pub fn update_shape(
+        &mut self,
+        device: &wgpu::Device,
+        max_buffer_size: u64,
+        shape: Option<Mesh>,
+    ) {
+        self.shape = shape.map(|mesh| match self.shape.take() {
+            Some(kept) if kept.0 == mesh => kept,
+            _ => {
+                let sent = GpuMesh::upload(device, max_buffer_size, "shape", &mesh);
+                (mesh, sent)
+            }
+        });
+    }
+
     pub fn update_edge_highlight(
         &mut self,
         device: &wgpu::Device,
@@ -113,11 +132,12 @@ impl Scene {
         hovered_body: Option<NodeId>,
         selected_face: Option<(NodeId, u32)>,
         hovered_face: Option<(NodeId, u32)>,
+        shaped: Option<NodeId>,
     ) -> Vec<Object<'a>> {
         let under = doc.bodies_under(selected);
         let mut list: Vec<Object<'a>> = doc
             .nodes()
-            .filter(|(_, node)| node.visible)
+            .filter(|(id, node)| node.visible && shaped != Some(*id))
             .filter_map(|(id, node)| {
                 let face =
                     selected_face.and_then(|(sel_id, f)| if sel_id == id { Some(f) } else { None });
@@ -141,6 +161,17 @@ impl Scene {
             })
             .collect();
 
+        if let Some((_, Ok(mesh))) = &self.shape {
+            let color = shaped.and_then(|id| doc.node(id).ok()?.color);
+            list.push(Object {
+                mesh,
+                id: u32::MAX - 3,
+                material: Material {
+                    color: color.map_or(Material::default().color, linear),
+                    ..Material::default()
+                },
+            });
+        }
         if let Some(sel_e) = &self.selected_edge_mesh {
             list.push(Object {
                 mesh: sel_e,

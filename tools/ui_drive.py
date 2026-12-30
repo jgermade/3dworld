@@ -175,6 +175,12 @@ class Ui:
         self.click(field, "SpinButton")
         self._type(f"{value:g}")
 
+    @step("sculpt")
+    def slide(self, name, part):
+        """Presses on a slider that far along it, from 0 to 1."""
+        _, (x0, y0, x1, y1) = self.find("Slider", name)
+        self.click_at(x0 + (x1 - x0) * part, (y0 + y1) / 2)
+
     def row(self, first, values):
         """One press, then the numbers with Tab between them and Return at the
         end, so that the next key pressed is not for a number."""
@@ -194,15 +200,19 @@ class Ui:
 
     def select(self, *names):
         for i, name in enumerate(names):
-            for _ in range(20):
-                _, (_, y0, _, y1) = self.find("Button", name)
-                if y0 < 300:
-                    self.wheel(-3, 100, 500)
-                elif y1 > HEIGHT - 130:
-                    self.wheel(3, 100, 500)
-                else:
-                    break
+            self.find_row(name)
             self.click(name, hold=("ctrl",) if i else ())
+
+    def find_row(self, name):
+        """Rolls the tree until the row is well inside its card."""
+        for _ in range(30):
+            _, (_, y0, _, y1) = self.find("Button", name)
+            if y0 < 340:
+                self.wheel(-3, 100, 500)
+            elif y1 > HEIGHT - 130:
+                self.wheel(3, 100, 500)
+            else:
+                break
 
     def rename(self, name):
         self.click(self.find_name_field(), "TextInput")
@@ -309,6 +319,19 @@ class Ui:
         self.expect("grouped")
         self.rename(name)
 
+    def delete(self, name):
+        self.select(name)
+        self.key("Delete")
+        self.expect("deleted")
+
+    @step("cut")
+    def cut(self, name, cutter):
+        """Takes one solid out of another, which keeps its name."""
+        self.select(name, cutter)
+        self.click("Subtract")
+        self.expect("difference")
+        self.rename(name)
+
     @step("mirror")
     def mirror(self, *names):
         self.select(*names)
@@ -375,6 +398,27 @@ class Ui:
             if (role, name) == ("Button", part) and x0 > WIDTH / 2:
                 self.click_at((x0 + x1) / 2, (y0 + y1) / 2)
         self.expect(f"turning about {part}")
+
+    @step("sculpt")
+    def stroke(self, *points, hold=()):
+        """Presses at the first point of the view, goes through the others and
+        lets go."""
+        self.actions += 1
+        self._move(*points[0])
+        self.frames(2)
+        for key in hold:
+            self._x("keydown", key)
+        self._x("mousedown", "1")
+        self.frames(1)
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            steps = max(2, int(max(abs(x1 - x0), abs(y1 - y0)) / 12))
+            for i in range(1, steps + 1):
+                self._move(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+                self.frames(1)
+        self._x("mouseup", "1")
+        for key in hold:
+            self._x("keyup", key)
+        self.frames(2)
 
     @step("pose")
     def pose(self, group, xyz):

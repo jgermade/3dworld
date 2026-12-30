@@ -19,9 +19,9 @@ use egui::{Color32, Modifiers, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, ve
 use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
-use crate::editor::{Axis, Command, Editor, SelectionMode, ViewDirection};
-use crate::sections::Sections;
+use crate::editor::{Axis, Command, Editor, Kind, SelectionMode, ViewDirection};
 use crate::shell::execute_command;
+use w3d_core::sections::Sections;
 
 pub const PANEL: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1f);
 const SURFACE: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x2e);
@@ -436,6 +436,20 @@ icon!(
     [(8., 8., 3.4)]
 );
 icon!(CHECK, [[(3., 8.5), (6.5, 12.), (13., 4.5)]], []);
+icon!(
+    CLAY,
+    [[
+        (2., 13.),
+        (3., 8.),
+        (6., 6.),
+        (8., 2.5),
+        (11., 5.),
+        (13.5, 9.),
+        (14., 13.),
+        (2., 13.)
+    ]],
+    []
+);
 icon!(CLOSE, [[(4., 4.), (12., 12.)], [(12., 4.), (4., 12.)]], []);
 icon!(
     FACE,
@@ -871,6 +885,9 @@ fn top_bar<K: GeometryKernel + Default>(
             if icon_button(ui, FIT, "See everything", "F", false).clicked() {
                 execute_command(editor, Command::ZoomToFit);
             }
+            if icon_button(ui, MIRROR, "Symmetry", "X", editor.symmetry()).clicked() {
+                execute_command(editor, Command::ToggleSymmetry);
+            }
             if icon_button(ui, GRID, "Ground grid", "", *show_grid).clicked() {
                 *show_grid = !*show_grid;
             }
@@ -970,6 +987,17 @@ fn add_card<K: GeometryKernel + Default>(
             }
         });
         ui.horizontal(|ui| {
+            let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
+                .into_iter()
+                .find(|&cap| !editor.supports(cap));
+            if capable(
+                ui,
+                editor,
+                lacking.unwrap_or(Capability::SmoothProfile),
+                |ui| tile(ui, CLAY, "Clay", ""),
+            ) {
+                execute_command(editor, Command::StartClay);
+            }
             // Gated because this path has three points and so bends. A backend
             // that sweeps only in a straight line declines it, which is why
             // the capability is named for the bend and not for the sweep.
@@ -1344,6 +1372,13 @@ fn inspector<K: GeometryKernel + Default>(
         };
         ui.add_space(2.0);
         swatches(ui, editor);
+        if ui
+            .button("Select this colour")
+            .on_hover_text("Every part painted like this one (K)")
+            .clicked()
+        {
+            execute_command(editor, Command::SelectSameColor);
+        }
         ui.separator();
 
         let now = bounds.size();
@@ -1380,86 +1415,25 @@ fn sections_card<K: GeometryKernel + Default>(
     editor: &mut Editor<K>,
     mut made: Sections,
 ) {
-    const COLUMNS: [&str; 5] = ["Height", "Width", "Depth", "Right", "Back"];
     let before = made.clone();
     let (mut finish, mut cancel) = (false, false);
     let at = screen.right_top() + vec2(-GAP, GAP);
     floating(ctx, "w3d_sections", at, egui::Align2::RIGHT_TOP, |ui| {
         ui.set_width(356.0);
         ui.horizontal(|ui| {
-            heading(ui, "Sections");
+            heading(ui, "Shape");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Add section").clicked() {
+                if editor.numbers() && ui.button("Add section").clicked() {
                     made.grow();
                     // Straight on to what the new one needs.
                     focus_on(ctx, format!("Section {} Height", made.list.len()));
                 }
             });
         });
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        let cell = 60.0;
-        ui.horizontal(|ui| {
-            for name in COLUMNS {
-                let (rect, _) = ui.allocate_exact_size(vec2(cell, 14.0), Sense::hover());
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    name,
-                    egui::FontId::proportional(11.5),
-                    MUTED,
-                );
-            }
-        });
-        let mut gone = None;
-        let removable = made.list.len() > 2;
-        for (i, section) in made.list.iter_mut().enumerate().rev() {
-            ui.horizontal(|ui| {
-                let fields = [
-                    &mut section.height,
-                    &mut section.width,
-                    &mut section.depth,
-                    &mut section.right,
-                    &mut section.back,
-                ];
-                for (name, value) in COLUMNS.into_iter().zip(fields) {
-                    let least = if matches!(name, "Width" | "Depth") {
-                        0.01
-                    } else {
-                        -1.0e6
-                    };
-                    let label = format!("Section {} {name}", i + 1);
-                    if let Some(new) = number(ui, &label, None, *value, least..=1.0e6, cell) {
-                        *value = new;
-                    }
-                }
-                let name = format!("Remove section {}", i + 1);
-                if removable && icon_button(ui, CLOSE, &name, "", false).clicked() {
-                    gone = Some(i);
-                }
-            });
+        brush_row(ui, editor);
+        if editor.numbers() {
+            numbers_table(ui, screen, &mut made);
         }
-        if let Some(i) = gone {
-            made.list.remove(i);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            for (name, value, most) in [
-                ("Corners", &mut made.square, 100.0),
-                ("Round top", &mut made.top, 1.0e6),
-                ("Round bottom", &mut made.bottom, 1.0e6),
-            ] {
-                ui.vertical(|ui| {
-                    ui.label(muted(name));
-                    if let Some(new) = number(ui, name, None, *value, 0.0..=most, 82.0) {
-                        *value = new;
-                    }
-                });
-            }
-            ui.vertical(|ui| {
-                ui.label(muted(""));
-                ui.checkbox(&mut made.faceted, "Faceted");
-            });
-        });
         ui.add_space(4.0);
         // Under the numbers and not in the bar below, which is half a window
         // away from the last thing typed.
@@ -1492,6 +1466,129 @@ fn sections_card<K: GeometryKernel + Default>(
         execute_command(editor, Command::FinishSections);
     } else if cancel {
         execute_command(editor, Command::CancelSections);
+    }
+}
+
+/// Every section as numbers, for a shape that is known and not felt for.
+fn numbers_table(ui: &mut Ui, screen: Rect, made: &mut Sections) {
+    const COLUMNS: [&str; 5] = ["Height", "Width", "Depth", "Right", "Back"];
+    ui.separator();
+    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+    let cell = 60.0;
+    ui.horizontal(|ui| {
+        for name in COLUMNS {
+            let (rect, _) = ui.allocate_exact_size(vec2(cell, 14.0), Sense::hover());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                name,
+                egui::FontId::proportional(11.5),
+                MUTED,
+            );
+        }
+    });
+    let mut gone = None;
+    let removable = made.list.len() > 2;
+    // Pulling puts sections in as it needs them, more than a card can hold.
+    let tall = (screen.height() - 420.0).max(120.0);
+    egui::ScrollArea::vertical()
+        .max_height(tall)
+        .show(ui, |ui| {
+            for (i, section) in made.list.iter_mut().enumerate().rev() {
+                ui.horizontal(|ui| {
+                    let fields = [
+                        &mut section.height,
+                        &mut section.width,
+                        &mut section.depth,
+                        &mut section.right,
+                        &mut section.back,
+                    ];
+                    for (name, value) in COLUMNS.into_iter().zip(fields) {
+                        let least = if matches!(name, "Width" | "Depth") {
+                            0.01
+                        } else {
+                            -1.0e6
+                        };
+                        let label = format!("Section {} {name}", i + 1);
+                        if let Some(new) = number(ui, &label, None, *value, least..=1.0e6, cell) {
+                            *value = new;
+                        }
+                    }
+                    let name = format!("Remove section {}", i + 1);
+                    if removable && icon_button(ui, CLOSE, &name, "", false).clicked() {
+                        gone = Some(i);
+                    }
+                });
+            }
+        });
+    if let Some(i) = gone {
+        made.list.remove(i);
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        for (name, value, most) in [
+            ("Corners", &mut made.square, 100.0),
+            ("Round top", &mut made.top, 1.0e6),
+            ("Round bottom", &mut made.bottom, 1.0e6),
+        ] {
+            ui.vertical(|ui| {
+                ui.label(muted(name));
+                if let Some(new) = number(ui, name, None, *value, 0.0..=most, 82.0) {
+                    *value = new;
+                }
+            });
+        }
+        ui.vertical(|ui| {
+            ui.label(muted(""));
+            ui.checkbox(&mut made.faceted, "Faceted");
+        });
+    });
+}
+
+/// How the pointer works on the shape in the view.
+fn brush_row<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    let before = editor.brush();
+    let mut brush = before;
+    ui.horizontal(|ui| {
+        for (name, kind, does) in [
+            ("Build", Kind::Build, "Pull out where the pointer passes"),
+            ("Move", Kind::Move, "Take hold of the shape and drag it"),
+        ] {
+            if ui
+                .selectable_label(brush.kind == kind, name)
+                .on_hover_text(does)
+                .clicked()
+            {
+                brush.kind = kind;
+            }
+        }
+        upright(ui);
+        let numbers = editor.numbers();
+        if ui
+            .selectable_label(numbers, "Numbers")
+            .on_hover_text("Every section, to be typed")
+            .clicked()
+        {
+            execute_command(editor, Command::ToggleNumbers);
+        }
+    });
+    // Slid and not typed: how large a brush should be is seen, not known.
+    let largest = editor.shape_extent().max(brush.size);
+    ui.spacing_mut().slider_width = 200.0;
+    ui.add(
+        egui::Slider::new(&mut brush.size, largest / 100.0..=largest)
+            .logarithmic(true)
+            .custom_formatter(|v, _| shown(v))
+            .text("Brush size"),
+    )
+    .on_hover_text("[ and ] make it smaller and larger");
+    ui.add(
+        egui::Slider::new(&mut brush.strength, 1.0..=100.0)
+            .custom_formatter(|v, _| shown(v))
+            .text("Brush strength"),
+    );
+    if brush != before {
+        execute_command(editor, Command::SetBrush(brush));
     }
 }
 
@@ -1670,7 +1767,9 @@ fn bottom_bar<K: GeometryKernel + Default>(
 
 fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if editor.sections().is_some() {
-        ui.label(muted("Tab goes to the next number, F frames what is drawn"));
+        ui.label(muted(
+            "Drag on the shape: pull · Alt: push in · Shift: smooth · Beside it: turn the view",
+        ));
         return;
     }
     if editor.sketch_state().active {
@@ -1757,6 +1856,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         }
         if editor.limb_above().is_some() && action(ui, UP, "Select limb", "L").clicked() {
             execute_command(editor, Command::SelectLimb);
+        }
+        if editor.can_sculpt() && action(ui, CLAY, "Sculpt", "E").clicked() {
+            execute_command(editor, Command::Sculpt);
         }
         if action(ui, COPY, "Duplicate", "Ctrl D").clicked() {
             execute_command(editor, Command::Duplicate);

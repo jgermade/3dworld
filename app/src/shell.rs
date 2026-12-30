@@ -546,6 +546,11 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("i", false, _) => Some(Command::Boolean(BooleanOp::Intersection)),
             ("r", false, _) => Some(Command::Fillet),
             ("n", false, _) => Some(Command::StartSections),
+            ("e", false, _) => Some(Command::Sculpt),
+            ("x", false, _) => Some(Command::ToggleSymmetry),
+            ("[", false, _) => Some(Command::ScaleBrush(0.8)),
+            ("]", false, _) => Some(Command::ScaleBrush(1.25)),
+            ("k", false, _) => Some(Command::SelectSameColor),
             ("l", false, _) => Some(Command::SelectLimb),
             ("p", false, _) => Some(Command::PushPullFace(5.0)),
             ("h", false, _) => Some(Command::Shell(1.5)),
@@ -615,6 +620,7 @@ impl<K: GeometryKernel + Default> Live<K> {
                     hovered_body,
                     selected_face,
                     hovered_face,
+                    self.editor.shaped(),
                 );
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
@@ -635,6 +641,7 @@ impl<K: GeometryKernel + Default> Live<K> {
                     hovered_body,
                     selected_face,
                     hovered_face,
+                    self.editor.shaped(),
                 );
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
@@ -691,6 +698,11 @@ impl<K: GeometryKernel + Default> Live<K> {
             });
         }
 
+        self.scene.update_shape(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            self.editor.shape_mesh(),
+        );
         let hover = self.editor.hovered_edge();
         let hover_edge = hover.hit().map(|(_, _, p0, p1)| (p0, p1, hover.is_near()));
         let sel_pts = self.editor.selected_edge().map(|(_, _, p0, p1)| (p0, p1));
@@ -780,6 +792,7 @@ impl<K: GeometryKernel + Default> Live<K> {
             hovered_body,
             selected_face,
             hovered_face,
+            self.editor.shaped(),
         );
         let vp = viewport(&self.gpu, &self.config);
         self.renderer.prepare(&vp, self.editor.camera(), &objects);
@@ -1101,10 +1114,20 @@ fn chrome<K: GeometryKernel + Default>(
 
     // 4.6. The sections of a solid that is being made.
     if let Some(sections) = editor.sections() {
-        let stroke = egui::Stroke::new(1.5, ui::MARK);
+        // Faint, because they are drawn over the shape and not on it.
+        let stroke = egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.35));
+        let place = editor.shape_place();
         for wire in sections.wires() {
-            let on_screen: Vec<_> = wire.iter().filter_map(|&p| project_3d(p)).collect();
+            let on_screen: Vec<_> = wire
+                .iter()
+                .filter_map(|&p| project_3d(place.transform_point(p)))
+                .collect();
             root.painter().line(on_screen, stroke);
+        }
+        if let Some(ring) = editor.brush_ring() {
+            let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+            root.painter()
+                .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
         }
     }
 

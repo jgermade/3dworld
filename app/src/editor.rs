@@ -17,7 +17,12 @@ use w3d_core::kernel::{
 use w3d_core::{Document, Joint, NodeId};
 use w3d_render::{Camera, Pick};
 
-use crate::sections::Sections;
+use w3d_core::sections::Sections;
+
+mod sculpt;
+mod symmetry;
+use sculpt::Shaping;
+pub use sculpt::{Brush, Kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -54,6 +59,19 @@ pub enum Command {
     SetSections(Sections),
     FinishSections,
     CancelSections,
+    /// Start from a ball, to be pulled into shape.
+    StartClay,
+    /// Take the selected solid of sections back to its shape.
+    Sculpt,
+    SetBrush(Brush),
+    /// Make the brush this many times as large.
+    ScaleBrush(f64),
+    /// Show or put away the table of what is being shaped.
+    ToggleNumbers,
+    /// Whether what is done to one side is done to the other.
+    ToggleSymmetry,
+    /// Every solid painted like the selected one.
+    SelectSameColor,
     EnterSketchMode,
     FinishSketch,
     CancelSketch,
@@ -274,7 +292,10 @@ fn other_side(name: &str) -> String {
             return format!("{stem}{a}");
         }
     }
-    format!("{name} mirrored")
+    match name.strip_suffix(" mirrored") {
+        Some(stem) => stem.to_owned(),
+        None => format!("{name} mirrored"),
+    }
 }
 
 pub struct Editor<K: GeometryKernel> {
@@ -296,6 +317,11 @@ pub struct Editor<K: GeometryKernel> {
     hovered_edge: EdgeHover,
     sketch_state: SketchState,
     sections: Option<Sections>,
+    shaping: Shaping,
+    brush: Brush,
+    /// Whether the table is open: it is for sections, and away for clay.
+    numbers: bool,
+    symmetry: bool,
     /// The last ones made, for how their corners and ends were.
     finish: Sections,
     /// The point rotations turn about: a joint. It outlives the selection it was
@@ -330,6 +356,14 @@ impl<K: GeometryKernel> Editor<K> {
             hovered_edge: EdgeHover::None,
             sketch_state: SketchState::default(),
             sections: None,
+            shaping: Shaping::new(),
+            brush: Brush {
+                kind: Kind::Build,
+                size: 5.0,
+                strength: 50.0,
+            },
+            numbers: true,
+            symmetry: false,
             finish: Sections::default(),
             pivot: None,
             measured: RefCell::default(),
@@ -388,6 +422,7 @@ impl<K: GeometryKernel> Editor<K> {
 
     pub fn cancel_drag(&mut self) {
         self.drag = None;
+        self.end_stroke();
         self.pending_pull = None;
     }
 
@@ -576,7 +611,7 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
-                self.drag = Some(Drag {
+                let drag = Drag {
                     button,
                     start: (x, y),
                     last: (x, y),
@@ -584,7 +619,12 @@ impl<K: GeometryKernel> Editor<K> {
                     additive,
                     ctrl,
                     alt,
-                });
+                };
+                if self.sections.is_some() && button == Button::Left && self.start_stroke(&drag) {
+                    self.drag = Some(drag);
+                    return Reaction::Redraw;
+                }
+                self.drag = Some(drag);
                 Reaction::Nothing
             }
             Input::Move { x, y } => {
@@ -592,6 +632,10 @@ impl<K: GeometryKernel> Editor<K> {
                 let Some(drag) = &mut self.drag else {
                     // A sketch is drawn over whatever is there, and none of it
                     // is what the pointer is about.
+                    if self.sections.is_some() {
+                        self.hover_shape(x, y);
+                        return Reaction::Redraw;
+                    }
                     if self.sketch_state.active {
                         self.hovered_edge = EdgeHover::None;
                         self.hovered_body = None;
@@ -638,6 +682,11 @@ impl<K: GeometryKernel> Editor<K> {
                 if (x - drag.start.0).hypot(y - drag.start.1) > DRAG_SLOP {
                     drag.moved = true;
                 }
+                if self.shaping.stroke_is_on() {
+                    let (smooth, inwards) = (drag.additive, drag.alt);
+                    self.stroke_to(x, y, smooth, inwards);
+                    return Reaction::Redraw;
+                }
                 if !drag.moved {
                     return Reaction::Nothing;
                 }
@@ -668,7 +717,8 @@ impl<K: GeometryKernel> Editor<K> {
             Input::Up { button } => {
                 // A face dragged in the viewport is applied here, once, however
                 // many frames the drag took.
-                let pulled = self.commit_pending_pull();
+                let stroked = self.end_stroke();
+                let pulled = self.on_both_sides(Self::commit_pending_pull);
                 let Some(drag) = self.drag.take() else {
                     return if pulled {
                         Reaction::Redraw
@@ -676,8 +726,12 @@ impl<K: GeometryKernel> Editor<K> {
                         Reaction::Nothing
                     };
                 };
-                if pulled {
+                if pulled || stroked {
                     return Reaction::Redraw;
+                }
+                // A click beside the shape chooses nothing while there is one.
+                if self.sections.is_some() {
+                    return Reaction::Nothing;
                 }
                 if drag.button != button || drag.moved || button != Button::Left {
                     return Reaction::Nothing;
@@ -708,11 +762,12 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
+                let stroking = self.shaping.stroke_is_on();
                 if let Some(drag) = &mut self.drag {
                     drag.additive = additive;
                     drag.ctrl = ctrl;
                     drag.alt = alt;
-                    if drag.moved {
+                    if drag.moved && !stroking {
                         if drag.additive {
                             self.status = String::from("Camera: Pan (Shift)");
                         } else if drag.ctrl {
@@ -904,6 +959,21 @@ impl<K: GeometryKernel> Editor<K> {
         K: Default,
     {
         match command {
+            // These put a document back or bring one in, and are not work on it.
+            Command::Undo
+            | Command::Redo
+            | Command::Open
+            | Command::ImportStep
+            | Command::MirrorCopy(_) => self.carry_out(command),
+            _ => self.on_both_sides(|editor| editor.carry_out(command)),
+        }
+    }
+
+    fn carry_out(&mut self, command: Command) -> Result<String, String>
+    where
+        K: Default,
+    {
+        match command {
             Command::AddBox => self.add("Box", |doc, name| {
                 doc.add_box(name, Vec3::new(20.0, 20.0, 20.0))
             }),
@@ -972,11 +1042,110 @@ impl<K: GeometryKernel> Editor<K> {
                     }
                 }
                 // Finished as the last one was: plates come in families.
+                self.shaping = Shaping::new();
+                self.numbers = true;
                 self.sections = Some(Sections {
                     list: Sections::default().list,
                     ..self.finish.clone()
                 });
                 Ok(String::from("give each section its height and its size"))
+            }
+            Command::StartClay => {
+                for cap in [Capability::MultiSectionLoft, Capability::SmoothProfile] {
+                    if !self.supports(cap) {
+                        return Err(cap.absence().to_owned());
+                    }
+                }
+                self.shaping = Shaping::new();
+                self.numbers = false;
+                self.brush.size = 5.0;
+                self.sections = Some(Sections::clay());
+                Ok(String::from(
+                    "drag on it to pull, beside it to turn the view",
+                ))
+            }
+            Command::Sculpt => {
+                let [id] = self.selection()[..] else {
+                    return Err(String::from("sculpting needs one shape selected"));
+                };
+                let shape = self.doc.node(id).ok().and_then(|n| n.shape.clone());
+                let shaping = shape.and_then(|s| Some((Shaping::of(id, &s)?, s.sections)));
+                match shaping {
+                    Some((shaping, sections)) => {
+                        self.numbers = false;
+                        // A quarter of what there is to work on.
+                        if let Ok(bounds) = self.selection_bounds() {
+                            let size = bounds.size();
+                            let least = size.x.min(size.y).min(size.z);
+                            self.brush.size = (least * 25.0).round().max(1.0) / 100.0;
+                        }
+                        self.shaping = shaping;
+                        self.sections = Some(sections);
+                        self.selected_face = None;
+                        self.selected_edge = None;
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_face = None;
+                        self.hovered_body = None;
+                        Ok(String::from(
+                            "drag on it to pull, beside it to turn the view",
+                        ))
+                    }
+                    None => Err(String::from(
+                        "only a solid made as sections or clay, and not cut since, can be sculpted",
+                    )),
+                }
+            }
+            Command::SetBrush(brush) => {
+                self.brush = Brush {
+                    size: brush.size.max(0.01),
+                    strength: brush.strength.clamp(1.0, 100.0),
+                    ..brush
+                };
+                Ok(format!("brush of {:.1}", self.brush.size))
+            }
+            Command::ScaleBrush(by) => {
+                if self.sections.is_none() {
+                    return Err(String::from("there is no shape being made"));
+                }
+                self.brush.size = (self.brush.size * by).clamp(0.01, 1.0e6);
+                Ok(String::from("brush size"))
+            }
+            Command::ToggleNumbers => {
+                self.numbers = !self.numbers;
+                Ok(String::from(if self.numbers {
+                    "every section, to be typed"
+                } else {
+                    "by hand"
+                }))
+            }
+            Command::ToggleSymmetry => {
+                self.symmetry = !self.symmetry;
+                Ok(String::from(if self.symmetry {
+                    "both sides at once"
+                } else {
+                    "one side at a time"
+                }))
+            }
+            Command::SelectSameColor => {
+                let ids = self.doc.bodies_under(&self.selection());
+                let Some(color) = ids
+                    .first()
+                    .and_then(|id| self.doc.node(*id).ok())
+                    .map(|n| n.color)
+                else {
+                    return Err(String::from("select a part of the colour you want"));
+                };
+                let same: Vec<_> = self
+                    .doc
+                    .nodes()
+                    .filter(|(_, n)| !n.is_group() && n.color == color)
+                    .map(|(id, _)| id)
+                    .collect();
+                self.doc.clear_selection();
+                for id in &same {
+                    let _ = self.doc.select(*id);
+                }
+                Ok(format!("selected {}", same.len()))
             }
             Command::SetSections(sections) => {
                 let said = sections.trouble().unwrap_or("sections changed").to_owned();
@@ -989,8 +1158,14 @@ impl<K: GeometryKernel> Editor<K> {
                     let made = match sections.trouble() {
                         Some(why) => Err(why.to_owned()),
                         None => {
-                            let (profiles, planes) = sections.profiles();
-                            self.add("Shape", |doc, name| doc.add_loft(name, &profiles, &planes))
+                            if let Some(id) = self.shaping.of {
+                                self.doc
+                                    .reshape(id, sections.clone())
+                                    .map(|()| format!("shaped {}", self.name_of(id)))
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                self.add("Shape", |doc, name| doc.add_shape(name, sections.clone()))
+                            }
                         }
                     };
                     if made.is_err() {
@@ -1077,6 +1252,7 @@ impl<K: GeometryKernel> Editor<K> {
             Command::MeasureDistance => self.measure_distance(),
             Command::Boolean(op) => self.boolean(op),
             Command::DeleteSelected => self.delete_selected(),
+            Command::Undo if self.unstroke().is_some() => Ok(String::from("took back a stroke")),
             Command::Undo => Ok(match self.doc.undo() {
                 Some(label) => format!("undid {label}"),
                 None => String::from("nothing to undo"),
@@ -1150,7 +1326,7 @@ impl<K: GeometryKernel> Editor<K> {
                     // What is being made, and not everything round it.
                     bounds = Aabb::EMPTY;
                     for p in sections.wires().into_iter().flatten() {
-                        bounds.expand(p);
+                        bounds.expand(self.shaping.place.transform_point(p));
                     }
                 }
                 if bounds.is_empty() {
@@ -2513,11 +2689,14 @@ impl<K: GeometryKernel> Editor<K> {
         if selected.is_empty() {
             return Err(String::from("nothing selected"));
         }
-        for id in &selected {
-            if let Err(e) = self.doc.remove(*id) {
-                return Err(format!("could not delete: {e}"));
-            }
+        // A group goes with what is in it. Taking only the group away is
+        // `Ungroup`, and says so.
+        let all = self.doc.nodes_under(&selected);
+        self.doc.begin_transaction("Delete");
+        for id in all {
+            let _ = self.doc.remove(id);
         }
+        self.doc.commit_transaction();
         self.doc.clear_selection();
         Ok(format!("deleted {}", selected.len()))
     }
@@ -3833,5 +4012,179 @@ mod tests {
         let undone_bounds = e.document().bounds(id).unwrap();
         assert!((undone_bounds.min - initial_bounds.min).length() < 1e-6);
         assert!((undone_bounds.max - initial_bounds.max).length() < 1e-6);
+    }
+
+    fn looking_from_the_front() -> Editor<FakeKernel> {
+        let mut e = editor();
+        e.set_viewport(1000, 800);
+        e
+    }
+
+    fn drag_shape(e: &mut Editor<FakeKernel>, from: (f64, f64), to: (f64, f64), alt: bool) {
+        e.input(Input::Down {
+            x: from.0,
+            y: from.1,
+            button: Button::Left,
+            additive: false,
+            ctrl: false,
+            alt,
+        });
+        for i in 1..=10 {
+            let t = f64::from(i) / 10.0;
+            e.input(Input::Move {
+                x: from.0 + (to.0 - from.0) * t,
+                y: from.1 + (to.1 - from.1) * t,
+            });
+        }
+        e.input(Input::Up {
+            button: Button::Left,
+        });
+    }
+
+    fn extent(e: &Editor<FakeKernel>) -> Aabb {
+        let mut all = Aabb::EMPTY;
+        for ring in e.sections().unwrap().net() {
+            for p in ring {
+                all.expand(p);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_drag_on_the_shape_pulls_it_and_one_beside_it_turns_the_view() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        let (whole, eye) = (extent(&e).size(), e.camera().eye());
+        drag_shape(&mut e, (500.0, 400.0), (520.0, 400.0), false);
+        assert!(extent(&e).size().y > whole.y + 0.1, "{:?}", extent(&e));
+        assert_eq!(e.camera().eye(), eye);
+        e.run(Command::Undo);
+        assert_eq!(extent(&e).size(), whole);
+        drag_shape(&mut e, (500.0, 400.0), (520.0, 400.0), true);
+        assert!(extent(&e).min.y > -whole.y / 2.0 + 0.05, "{:?}", extent(&e));
+        drag_shape(&mut e, (10.0, 10.0), (60.0, 10.0), false);
+        assert!((e.camera().eye() - eye).length() > 0.1);
+    }
+
+    #[test]
+    fn with_symmetry_a_shape_taken_hold_of_grows_on_both_sides() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::SetBrush(Brush {
+            kind: Kind::Move,
+            ..e.brush()
+        }));
+        // The right-hand edge of it, found from the middle outwards.
+        let edge = (500..1000)
+            .rev()
+            .map(f64::from)
+            .find(|&x| {
+                e.input(Input::Move { x, y: 400.0 });
+                e.brush_ring().is_some()
+            })
+            .unwrap();
+        for (symmetry, both) in [(false, false), (true, true)] {
+            if symmetry {
+                e.run(Command::Undo);
+                e.run(Command::ToggleSymmetry);
+            }
+            // `edge` is already a little beside the shape.
+            drag_shape(&mut e, (edge, 400.0), (edge + 60.0, 400.0), false);
+            let all = extent(&e);
+            assert!(all.max.x > 11.0, "{all:?}");
+            assert_eq!(all.min.x < -11.0, both, "{all:?}");
+        }
+    }
+
+    #[test]
+    fn a_shape_taken_up_again_stays_the_same_part_where_it_was() {
+        let mut e = editor();
+        e.run(Command::StartClay);
+        e.run(Command::FinishSections);
+        e.run(Command::Rename(String::from("head")));
+        e.run(Command::MoveTo(Vec3::new(0.0, 0.0, 50.0)));
+        assert!(e.can_sculpt());
+        e.run(Command::Sculpt);
+        let mut sections = e.sections().unwrap().clone();
+        for s in &mut sections.list {
+            s.width *= 2.0;
+        }
+        e.run(Command::SetSections(sections));
+        e.run(Command::FinishSections);
+        assert_eq!(e.document().len(), 1);
+        let bounds = e.selection_bounds().unwrap();
+        assert!((bounds.size().x - 40.0).abs() < 0.1, "{bounds:?}");
+        assert!((bounds.center().z - 50.0).abs() < 0.1, "{bounds:?}");
+        assert_eq!(e.name_of(e.selection()[0]), "head");
+        // A solid that has been cut is not its sections any more.
+        e.run(Command::Fillet);
+        assert!(!e.can_sculpt());
+    }
+
+    #[test]
+    fn with_symmetry_the_other_side_follows_in_one_step() {
+        let mut e = editor();
+        e.run(Command::ToggleSymmetry);
+        e.run(Command::AddSphere);
+        assert_eq!(e.document().len(), 1, "it crosses the middle");
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, 0.0)));
+        e.run(Command::Rename(String::from("ball_l")));
+        e.run(Command::SetColor(Some([1, 2, 3])));
+        let opposite = |e: &Editor<FakeKernel>, name: &str| {
+            let found = e.document().nodes().find(|(_, n)| n.name == name);
+            found.map(|(id, n)| (id, n.color, n.is_group()))
+        };
+        let (twin, color, _) = opposite(&e, "ball_r").unwrap();
+        assert_eq!(color, Some([1, 2, 3]));
+        assert!((e.document().bounds(twin).unwrap().center().x + 30.0).abs() < 0.1);
+
+        let ball = e.selection()[0];
+        e.run(Command::AddBox);
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, 40.0)));
+        e.run(Command::Rename(String::from("box_l")));
+        let _ = e.document_mut().select(ball);
+        e.run(Command::GroupSelection);
+        e.run(Command::Rename(String::from("arm_l")));
+        let (arm, _, group) = opposite(&e, "arm_r").unwrap();
+        assert!(group);
+        assert_eq!(e.document().children_of(arm).len(), 2);
+        assert_eq!(e.document().len(), 6);
+
+        // What one step did, one step takes back.
+        e.run(Command::Undo);
+        assert!(opposite(&e, "arm_r").is_none());
+        e.run(Command::Redo);
+        e.run(Command::DeleteSelected);
+        assert!(opposite(&e, "arm_r").is_none());
+        assert_eq!(e.document().len(), 0, "with what was in them");
+    }
+
+    #[test]
+    fn a_part_cut_from_another_keeps_its_colour_and_a_colour_can_be_chosen_whole() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.run(Command::SetColor(Some([9, 9, 9])));
+        let a = e.selection()[0];
+        e.run(Command::AddSphere);
+        let b = e.selection()[0];
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(a);
+        let _ = e.document_mut().select(b);
+        e.run(Command::Boolean(BooleanOp::Difference));
+        assert_eq!(e.selection_color(), Some([9, 9, 9]));
+        e.run(Command::AddBox);
+        e.run(Command::SetColor(Some([9, 9, 9])));
+        e.run(Command::AddSphere);
+        e.run(Command::SetColor(Some([1, 1, 1])));
+        let first = e.document().nodes().next().unwrap().0;
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(first);
+        e.run(Command::SelectSameColor);
+        assert_eq!(e.selection().len(), 2);
     }
 }

@@ -594,3 +594,35 @@ fn a_joint_survives_and_one_that_is_not_a_joint_is_refused() {
         Err(FormatError::Malformed(_))
     ));
 }
+
+#[test]
+fn what_a_solid_was_shaped_from_survives_and_is_dropped_when_it_is_cut() {
+    use w3d_core::sections::{Sections, Touch};
+    let mut doc = Document::new(FakeKernel::default());
+    let mut sections = Sections::clay();
+    let at = Vec3::new(10.0, 0.0, 0.0);
+    sections.ready(at, 4.0);
+    sections.pull(&[Touch { at, by: at }], 4.0);
+    let id = doc.add_shape("calf", sections).unwrap();
+    doc.transform(id, &Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0)))
+        .unwrap();
+    let shape = doc.node(id).unwrap().shape.clone();
+    assert!(shape.is_some());
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    assert_eq!(after.nodes().next().unwrap().1.shape, shape);
+
+    let mut broken: serde_json::Value = {
+        let entries = w3d_format::zip::read(&bytes).unwrap();
+        serde_json::from_slice(&entries["manifest.json"]).unwrap()
+    };
+    broken["nodes"][0]["shape"]["sections"][1]["height"] = (-900.0).into();
+    let broken = with_manifest(&bytes, |_| broken.to_string());
+    assert!(matches!(
+        load(FakeKernel::default(), &broken),
+        Err(FormatError::Malformed(_))
+    ));
+
+    doc.fillet(id, 0.5).unwrap();
+    assert!(doc.node(id).unwrap().shape.is_none());
+}
