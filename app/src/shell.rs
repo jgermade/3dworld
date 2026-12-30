@@ -378,8 +378,9 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
                     return;
                 }
                 // If egui widget consumed this cursor movement (e.g. over a ribbon button or outliner),
-                // do not orbit or hover-test 3D geometry.
+                // do not orbit or hover-test 3D geometry, and nothing stays lit behind it.
                 if response.consumed {
+                    live.editor.clear_hovered_face();
                     return;
                 }
                 let reaction = live.editor.input(Input::Move {
@@ -1186,6 +1187,12 @@ fn chrome<K: GeometryKernel + Default>(
             _ => egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.6)),
         };
         root.painter().line(on_screen, stroke);
+    }
+
+    for path in editor.fold_path() {
+        let on_screen: Vec<_> = path.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
     }
 
     // 4.8. What a part can be held by, and where it is being put.

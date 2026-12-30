@@ -24,13 +24,27 @@ const HALVES: [&str; 2] = ["front", "back"];
 
 /// `thigh_l` and `frame` are `thigh_frame_l`: the side stays at the end, where
 /// everything that works on both sides looks for it.
-fn piece(name: &str, what: &str) -> String {
-    for side in ["_l", "_r", " L", " R", ".l", ".r"] {
-        if let Some(stem) = name.strip_suffix(side) {
-            return format!("{stem}_{what}{side}");
-        }
+pub(crate) fn piece(name: &str, what: &str) -> String {
+    let (stem, side) = sided(name);
+    format!("{stem}_{what}{side}")
+}
+
+/// A name and the side it ends in, if it does.
+fn sided(name: &str) -> (&str, &str) {
+    let sides = ["_l", "_r", " L", " R", ".l", ".r"];
+    let side = sides.into_iter().find(|s| name.ends_with(s)).unwrap_or("");
+    (&name[..name.len() - side.len()], side)
+}
+
+/// The other way round for a piece that was given a number: `finger_2_l` is
+/// the second of `finger_l`.
+pub(crate) fn numbered(name: &str) -> (String, Option<usize>) {
+    let (stem, side) = sided(name);
+    let split = stem.rsplit_once('_');
+    match split.and_then(|(of, n)| Some((of, n.parse().ok()?))) {
+        Some((of, n)) => (format!("{of}{side}"), Some(n)),
+        None => (name.to_owned(), None),
     }
-    format!("{name}_{what}")
 }
 
 impl Sections {
@@ -289,6 +303,8 @@ mod tests {
     fn a_piece_keeps_its_side_at_the_end() {
         assert_eq!(piece("thigh_l", "frame"), "thigh_frame_l");
         assert_eq!(piece("head", "front"), "head_front");
+        assert_eq!(numbered("finger_2_l"), (String::from("finger_l"), Some(2)));
+        assert_eq!(numbered("shin_l"), (String::from("shin_l"), None));
     }
 
     #[test]

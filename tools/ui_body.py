@@ -38,16 +38,17 @@ PARTS = [
 ]
 
 # Which has the ball, which the socket, where it turns if not where they meet,
-# and how large the ball is, along its slider.
+# and how large it is, along its slider. Then what kind it is, and how many
+# quarters round from the front it folds.
 JOINTS = [
     ("chest", "head", None, 0.3),
     ("chest", "belly", None, 0.35),
     ("belly", "pelvis", None, 0.35),
     ("chest", "uparm_l", (72, 266), 0.5),
-    ("uparm_l", "forearm_l", None, 0.55),
+    ("uparm_l", "forearm_l", None, None, "Hinge"),
     ("forearm_l", "hand_l", None, 0.5),
     ("pelvis", "thigh_l", (34, 503), 0.45),
-    ("thigh_l", "shin_l", None, 0.55),
+    ("thigh_l", "shin_l", None, None, "Hinge", 2),
     ("shin_l", "foot_l", None, 0.55),
 ]
 
@@ -71,13 +72,13 @@ LINES = [
 # Half a step, with the arms swinging.
 POSE = [
     ("arm_l", "X", 30),
-    ("lowarm_l", "X", -35),
+    ("lowarm_l", "Fold", 35),
     ("arm_r", "X", -40),
-    ("lowarm_r", "X", -70),
+    ("lowarm_r", "Fold", 70),
     ("leg_l", "X", -32),
-    ("lowleg_l", "X", 28),
+    ("lowleg_l", "Fold", 28),
     ("leg_r", "X", 18),
-    ("lowleg_r", "X", 22),
+    ("lowleg_r", "Fold", 22),
 ]
 
 
@@ -148,7 +149,9 @@ class Hands(Ui):
         x0, y0, x1, y1 = self.box(self.outline(aside=self.parts_made > 0))
         self.parts_made += 1
         # As wide as it is on average, then where it goes, then as long.
-        width = 2 * sum(half for _, half in front) / len(front)
+        # The two sides may differ: how far to the left, and to the right.
+        front = [(y, half if isinstance(half, tuple) else (half, half)) for y, half in front]
+        width = sum(sum(half) for _, half in front) / len(front)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         self.brush("Scale")
         up = 200 * math.log(width / (x1 - x0))
@@ -171,11 +174,11 @@ class Hands(Ui):
         def out(place):
             return abs(place[0] - (top + bottom) / 2)
 
-        for height, half in sorted(front, key=out):
-            self.pull(height, MIDDLE + middle + half, True, aside=aside)
+        for height, (left, right) in sorted(front, key=out):
+            self.pull(height, MIDDLE + middle + right, True, aside=aside)
             # In the middle the other side follows.
             if aside:
-                self.pull(height, MIDDLE + middle - half, False, aside=aside)
+                self.pull(height, MIDDLE + middle - left, False, aside=aside)
         self.click("Right")
         for height, forwards, backwards in sorted(deep, key=out):
             self.pull(height, MIDDLE - forwards, False, side=True)
@@ -318,15 +321,32 @@ class Hands(Ui):
         self.key("Escape")
 
     @step("joint")
-    def ball_joint(self, on, under, at, size):
+    def ball_joint(self, on, under, at, size=None, kind="Ball", quarters=0):
         self.select(on, under)
-        self.click("Ball joint")
-        self.slide("Ball size", size)
+        self.click("Joint")
+        # The card is as wide as the names on it, and settles after a moment.
+        self.frames(3)
+        self.click(kind)
+        for _ in range(quarters):
+            self.click("Fold another way")
+        if size:
+            self.slide("Hinge size" if kind == "Hinge" else "Ball size", size)
         if at:
             x, y = self.ball_seen()
             self.stroke((x, y), (MIDDLE + at[0], at[1]))
         self.key("ctrl+Return")
         self.expect("turns in")
+        self.key("Escape")
+
+    @step("joint")
+    def folds_at(self, name, *places):
+        """Cuts a part where it is pressed, and then what is left of it."""
+        self.select(name)
+        for at in places:
+            self.click("Hinge")
+            self.click_at(*at)
+            self.key("ctrl+Return")
+            self.expect("folds on")
         self.key("Escape")
 
     def ball_seen(self):
@@ -346,6 +366,11 @@ class Hands(Ui):
         ]
         xs, ys = [x for x, _ in white], [y for _, y in white]
         return left + (min(xs) + max(xs)) / 2, TOP + (min(ys) + max(ys)) / 2
+
+    @step("pose")
+    def fold(self, group, degrees, most=100):
+        self.select(group)
+        self.slide("Fold", degrees / most)
 
     @step("pose")
     def bend(self, group, axis, degrees):
@@ -404,8 +429,11 @@ def main():
         ui.shot("body-side", "Right")
         ui.shot("body")
         ui.click("Symmetry")
-        for limb in POSE:
-            ui.bend(*limb)
+        for limb, way, degrees in POSE:
+            if way == "Fold":
+                ui.fold(limb, degrees)
+            else:
+                ui.bend(limb, way, degrees)
         ui.shot("body-walking")
         ui.save()
         print(ui.hand.report())

@@ -572,6 +572,7 @@ fn a_joint_survives_and_one_that_is_not_a_joint_is_refused() {
     let arm = doc.add_group("arm");
     let joint = w3d_core::Joint {
         pose: Vec3::new(-30.5, 0.0, 12.25),
+        folds: Some(95.0),
         ..w3d_core::Joint::new(Vec3::new(1.0, 2.0, 3.0))
     };
     doc.set_joint(arm, Some(joint)).unwrap();

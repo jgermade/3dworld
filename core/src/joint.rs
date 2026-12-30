@@ -21,6 +21,8 @@ pub struct Joint {
     pub z: Vec3,
     /// Degrees about X, then Y, then Z, of the axes at rest.
     pub pose: Vec3,
+    /// A hinge: it turns about X alone, from straight to this many degrees.
+    pub folds: Option<f64>,
 }
 
 impl Joint {
@@ -30,6 +32,7 @@ impl Joint {
             x: Vec3::X,
             z: Vec3::Z,
             pose: Vec3::ZERO,
+            folds: None,
         }
     }
 
@@ -39,7 +42,8 @@ impl Joint {
         let numbers = [self.at, self.x, self.z, self.pose]
             .iter()
             .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
-        numbers && self.x.cross(self.z).length() > 0.0
+        let folds = self.folds.is_none_or(|f| f.is_finite() && f > 0.0);
+        numbers && folds && self.x.cross(self.z).length() > 0.0
     }
 
     fn rest(&self) -> Mat4 {
@@ -54,7 +58,11 @@ impl Joint {
 
     /// This joint at another pose, and the turn about [`Joint::at`] that takes
     /// the limb there from where it is.
+    /// A hinge goes as near to it as it can.
     pub fn posed(&self, pose: Vec3) -> (Self, Mat4) {
+        let pose = self
+            .folds
+            .map_or(pose, |most| Vec3::new(pose.x.clamp(0.0, most), 0.0, 0.0));
         let turn = self
             .rest()
             .mul(&rotation(pose))
@@ -91,7 +99,8 @@ impl Joint {
         let mut pose = self.pose;
         if x.cross(y).dot(z) < 0.0 {
             let kept = |i: usize| moved[i].dot(rest[i]);
-            if kept(0) <= kept(1) && kept(0) <= kept(2) {
+            // A hinge closes about X, whichever way it was reflected.
+            if self.folds.is_some() || kept(0) <= kept(1) && kept(0) <= kept(2) {
                 x = -x;
                 pose = Vec3::new(pose.x, -pose.y, -pose.z);
             } else if kept(1) <= kept(2) {
@@ -111,6 +120,7 @@ impl Joint {
             x,
             z,
             pose,
+            folds: self.folds,
         }
     }
 }
@@ -186,6 +196,31 @@ mod tests {
             pose: Vec3::new(-70.0, 12.0, 5.0),
             ..Joint::new(Vec3::new(20.0, 0.0, 98.0))
         }
+    }
+
+    #[test]
+    fn a_hinge_goes_from_straight_to_shut_and_mirrored_shuts_the_same_way() {
+        let finger = Joint {
+            x: Vec3::Z,
+            z: Vec3::X,
+            folds: Some(100.0),
+            ..Joint::new(Vec3::new(9.0, 0.0, 0.0))
+        };
+        assert_eq!(
+            finger.posed(Vec3::new(140.0, 9.0, 0.0)).0.pose,
+            Vec3::new(100.0, 0.0, 0.0)
+        );
+        assert_eq!(finger.posed(Vec3::new(-20.0, 0.0, 0.0)).0.pose, Vec3::ZERO);
+        let (bent, turn) = finger.posed(Vec3::new(60.0, 0.0, 0.0));
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let (there, other) = finger.carried(&mirror).posed(Vec3::new(60.0, 0.0, 0.0));
+        assert_eq!(there.pose, bent.pose);
+        let tip = turn.transform_vector(Vec3::X);
+        let flipped = other.transform_vector(-Vec3::X);
+        assert!(
+            close(mirror.transform_vector(tip), flipped),
+            "{tip:?} {flipped:?}"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use w3d_core::kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, Mat4, Profile, SketchPlane, Vec3,
 };
-use w3d_core::{Armour, BallJoint, Document, Joint, Node, NodeId};
+use w3d_core::{Armour, BallJoint, Document, Fold, Joint, Node, NodeId};
 use w3d_render::{Camera, Pick};
 
 use w3d_core::sections::Sections;
@@ -26,7 +26,7 @@ mod sculpt;
 mod snapping;
 mod symmetry;
 pub use armouring::Armouring;
-pub use jointing::Jointing;
+pub use jointing::{JointKind, Jointing};
 pub use lining::Lining;
 use sculpt::Shaping;
 pub use sculpt::{Brush, Kind};
@@ -92,6 +92,10 @@ pub enum Command {
     EndLine,
     StartJoint,
     SetJoint(BallJoint),
+    SetJointKind(JointKind),
+    SetFold(Fold),
+    /// Folds a quarter further round.
+    TurnFold,
     SwapJoint,
     FinishJoint,
     CancelJoint,
@@ -359,6 +363,7 @@ pub struct Editor<K: GeometryKernel> {
     /// Whether the table is open: it is for sections, and away for clay.
     numbers: bool,
     jointing: Option<Jointing>,
+    joint_kind: JointKind,
     armouring: Option<Armouring>,
     lining: Option<Lining>,
     snapping: Snapping,
@@ -405,6 +410,7 @@ impl<K: GeometryKernel> Editor<K> {
             },
             numbers: true,
             jointing: None,
+            joint_kind: JointKind::default(),
             armouring: None,
             lining: None,
             snapping: Snapping::default(),
@@ -477,7 +483,14 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     pub fn hover_picked(&mut self, pick: Pick) {
-        let Some((object, face)) = pick.hit() else {
+        // It was asked for a frame ago, and what has begun since is not about
+        // what was under the pointer then.
+        let busy = self.sections.is_some()
+            || self.sketch_state.active
+            || self.lining.is_some()
+            || self.jointing.is_some()
+            || self.armouring.is_some();
+        let Some((object, face)) = pick.hit().filter(|_| !busy) else {
             self.hovered_body = None;
             self.hovered_face = None;
             return;
@@ -685,6 +698,7 @@ impl<K: GeometryKernel> Editor<K> {
                     // A sketch is drawn over whatever is there, and none of it
                     // is what the pointer is about.
                     if self.sections.is_some() {
+                        self.clear_hovered_face();
                         self.hover_shape(x, y);
                         return Reaction::Redraw;
                     }
@@ -1229,14 +1243,16 @@ impl<K: GeometryKernel> Editor<K> {
                 }
                 None => Err(String::from("there is no joint being made")),
             },
-            Command::SwapJoint => match &mut self.jointing {
+            Command::SetJointKind(kind) => self.set_joint_kind(kind),
+            Command::SetFold(fold) => match &mut self.jointing {
                 Some(made) => {
-                    (made.on, made.under) = (made.under, made.on);
-                    let on = made.on;
-                    Ok(format!("the ball is on {}", self.name_of(on)))
+                    made.fold = fold;
+                    Ok(format!("folds {:.0}°", fold.most))
                 }
                 None => Err(String::from("there is no joint being made")),
             },
+            Command::TurnFold => self.turn_fold(),
+            Command::SwapJoint => self.swap_joint(),
             Command::FinishJoint => self.finish_jointing(),
             Command::CancelJoint => {
                 self.jointing = None;
@@ -1907,7 +1923,13 @@ impl<K: GeometryKernel> Editor<K> {
 
     fn turn_selection(&mut self, turn: &Mat4) -> Result<usize, String> {
         if let Some((id, joint)) = self.selected_joint() {
-            return self.turn_limb(id, joint.turned(turn), turn);
+            // A hinge goes as near to it as it can.
+            let turned = joint.turned(turn);
+            let (joint, turn) = match joint.folds {
+                Some(_) => joint.posed(turned.pose),
+                None => (turned, *turn),
+            };
+            return self.turn_limb(id, joint, &turn);
         }
         let at = match self.pivot() {
             Some(p) => p,
@@ -4028,6 +4050,15 @@ mod tests {
         // Clearing hover
         e.clear_hovered_face();
         assert_eq!(e.hovered_face(), None);
+
+        // What was under the pointer is known a frame late, and is not lit if a
+        // shape has been begun since.
+        e.run(Command::StartClay);
+        e.hover_picked(Pick {
+            object: id.index(),
+            face: 2,
+        });
+        assert_eq!((e.hovered_face(), e.hovered_body()), (None, None));
     }
 
     #[test]
@@ -4570,6 +4601,88 @@ mod tests {
         e.run(Command::Escape);
         assert!(e.jointing().is_none());
         assert_eq!(e.selection().len(), 2, "only the joint was given up");
+    }
+
+    #[test]
+    fn one_part_is_folded_where_it_is_pressed_and_goes_no_further_than_it_folds() {
+        let mut e = looking_from_the_front();
+        e.run(Command::AddBox);
+        e.run(Command::Rename(String::from("finger")));
+        e.run(Command::Resize(Vec3::new(14.0, 14.0, 60.0)));
+        e.run(Command::MoveTo(Vec3::ZERO));
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::StartJoint);
+        let made = *e.jointing().unwrap();
+        assert!(made.is_cut() && made.kind == JointKind::Hinge);
+        assert!((made.fold.way.z.abs() - 1.0).abs() < 1.0e-9, "{made:?}");
+        assert!((made.fold.towards - -Vec3::Y).length() < 1.0e-9);
+        assert!((made.joint.radius - 6.3).abs() < 1.0e-6);
+
+        // To one side of the middle and above it: it is on the line all the same.
+        drag_shape(&mut e, (505.0, 320.0), (505.0, 320.0), false);
+        let at = e.jointing().unwrap().joint.at;
+        assert!(
+            at.z > 5.0 && at.x.abs() < 1.0e-6 && at.y.abs() < 1.0e-6,
+            "{at:?}"
+        );
+        drag_shape(&mut e, (500.0, 320.0), (540.0, 360.0), false);
+        let lower = e.jointing().unwrap().joint.at;
+        assert!(lower.z < at.z - 2.0 && lower.x.abs() < 1.0e-6, "{lower:?}");
+
+        let way = e.jointing().unwrap().fold.way;
+        e.run(Command::SwapJoint);
+        assert_eq!(e.jointing().unwrap().fold.way, -way);
+        e.run(Command::TurnFold);
+        assert!(e.jointing().unwrap().fold.towards.y.abs() < 1.0e-9);
+        assert_eq!(e.fold_path().len(), 3);
+        let one_part = e.try_run(Command::SetJointKind(JointKind::Ball));
+        assert!(one_part.is_err());
+        e.run(Command::Escape);
+        assert!(e.jointing().is_none());
+    }
+
+    #[test]
+    fn a_hinge_between_two_parts_bends_its_limb_one_way() {
+        let mut e = looking_from_the_front();
+        for (name, up) in [("thigh", 0.0), ("shin", -22.0)] {
+            e.run(Command::AddBox);
+            e.run(Command::Rename(String::from(name)));
+            e.run(Command::MoveTo(Vec3::new(0.0, 0.0, up)));
+        }
+        let shin = e.selection()[0];
+        e.run(Command::GroupSelection);
+        let lower = e.selection()[0];
+        let thigh = e.document().nodes().find(|(_, n)| n.name == "thigh");
+        let thigh = thigh.unwrap().0;
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(thigh);
+        let _ = e.document_mut().select(shin);
+        e.run(Command::StartJoint);
+        assert_eq!(e.jointing().unwrap().kind, JointKind::Ball);
+        assert!(e.fold_path().is_empty());
+        e.run(Command::SetJointKind(JointKind::Hinge));
+        // A knee closes to the back.
+        e.run(Command::TurnFold);
+        e.run(Command::TurnFold);
+        assert!((e.jointing().unwrap().fold.towards - Vec3::Y).length() < 1.0e-9);
+        e.run(Command::FinishJoint);
+        assert!(e.jointing().is_none(), "{}", e.status());
+        let joint = e.document().node(lower).unwrap().joint.unwrap();
+        assert_eq!(joint.folds, Some(100.0));
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(lower);
+        e.run(Command::Pose(Vec3::new(400.0, 20.0, 0.0)));
+        let bent = e.selected_joint().unwrap().1;
+        assert_eq!(bent.pose, Vec3::new(100.0, 0.0, 0.0));
+        let at = e.document().bounds(shin).unwrap().center();
+        assert!(at.y > 3.0, "behind the thigh: {at:?}");
+        // By its ring as well: it is shut already.
+        e.run(Command::RotateBy(Vec3::new(0.0, 0.0, 30.0)));
+        let pose = e.selected_joint().unwrap().1.pose;
+        assert!(pose.y == 0.0 && pose.z == 0.0, "{pose:?}");
+        // The kind that was used last is the one offered next.
+        assert_eq!(e.joint_kind, JointKind::Hinge);
     }
 
     #[test]

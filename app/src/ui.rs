@@ -20,7 +20,8 @@ use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
 use crate::editor::{
-    Armouring, Axis, Command, Editor, Jointing, Kind, Lining, SelectionMode, ViewDirection,
+    Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, SelectionMode,
+    ViewDirection,
 };
 use crate::shell::execute_command;
 use w3d_core::sections::Sections;
@@ -1622,7 +1623,8 @@ fn line_card<K: GeometryKernel + Default>(
     });
 }
 
-/// How large a ball joint is and how tight, while it is being placed.
+/// What kind of joint, how large, how tight and which way it folds, while it is
+/// being placed.
 fn joint_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
     screen: Rect,
@@ -1630,15 +1632,56 @@ fn joint_card<K: GeometryKernel + Default>(
     made: Jointing,
 ) {
     let mut joint = made.joint;
+    let mut fold = made.fold;
     let at = screen.right_top() + vec2(-GAP, GAP);
     floating(ctx, "w3d_joint", at, egui::Align2::RIGHT_TOP, |ui| {
         ui.set_width(356.0);
-        heading(ui, "Ball joint");
+        let (on, under) = (editor.name_of(made.on), editor.name_of(made.under));
+        let hinge = made.kind == JointKind::Hinge;
+        if made.is_cut() {
+            heading(ui, "Hinge");
+            ui.label(format!("Cuts {on} in two that fold on each other"));
+        } else {
+            heading(ui, "Joint");
+            ui.horizontal(|ui| {
+                for (kind, name, hint) in [
+                    (JointKind::Ball, "Ball", "Turns every way, about 60° each"),
+                    (
+                        JointKind::FoldingBall,
+                        "Folding ball",
+                        "Turns every way, and lies flat to one side: a knuckle",
+                    ),
+                    (JointKind::Hinge, "Hinge", "Folds one way: an elbow, a knee"),
+                ] {
+                    let chosen = ui.selectable_label(made.kind == kind, name);
+                    if chosen.on_hover_text(hint).clicked() && made.kind != kind {
+                        execute_command(editor, Command::SetJointKind(kind));
+                    }
+                }
+            });
+        }
         ui.horizontal(|ui| {
-            let (on, under) = (editor.name_of(made.on), editor.name_of(made.under));
-            ui.label(format!("Ball on {on}, socket on {under}"));
-            if ui.button("Swap").clicked() {
-                execute_command(editor, Command::SwapJoint);
+            if made.is_cut() {
+                if ui.button("Move the other end").clicked() {
+                    execute_command(editor, Command::SwapJoint);
+                }
+            } else {
+                ui.label(if hinge {
+                    format!("Tongue on {on}, cheeks on {under}")
+                } else {
+                    format!("Ball on {on}, socket on {under}")
+                });
+                if ui.button("Swap").clicked() {
+                    execute_command(editor, Command::SwapJoint);
+                }
+            }
+            if made.kind != JointKind::Ball
+                && ui
+                    .button("Fold another way")
+                    .on_hover_text("A quarter further round")
+                    .clicked()
+            {
+                execute_command(editor, Command::TurnFold);
             }
         });
         ui.spacing_mut().slider_width = 200.0;
@@ -1647,8 +1690,16 @@ fn joint_card<K: GeometryKernel + Default>(
         ui.add(
             egui::Slider::new(&mut across, made.largest / 5.0..=made.largest * 2.0)
                 .custom_formatter(|v, _| shown(v))
-                .text("Ball size"),
+                .text(if hinge { "Hinge size" } else { "Ball size" }),
         );
+        if made.kind != JointKind::Ball {
+            ui.add(
+                egui::Slider::new(&mut fold.most, 30.0..=130.0)
+                    .custom_formatter(|v, _| format!("{v:.0}°"))
+                    .text("Folds"),
+            )
+            .on_hover_text("How far it closes. Both parts are cut away by half of it.");
+        }
         // A larger ball is gripped by as much more.
         if across != joint.radius * 2.0 {
             joint.radius = across / 2.0;
@@ -1660,8 +1711,14 @@ fn joint_card<K: GeometryKernel + Default>(
                 .custom_formatter(|v, _| format!("{v:.2}"))
                 .text("Fit"),
         )
-        .on_hover_text("How much wider the socket is than the ball. Less than nothing grips.");
-        ui.label(muted(if joint.fit < 0.0 {
+        .on_hover_text(if hinge {
+            "How much wider the slot is than the tongue. Less than nothing grips."
+        } else {
+            "How much wider the socket is than the ball. Less than nothing grips."
+        });
+        ui.label(muted(if hinge && joint.fit <= 0.0 {
+            "Snaps together: a stud on each side of the tongue holds it"
+        } else if joint.fit < 0.0 {
             "Grips: it holds a pose once pressed together"
         } else {
             "Loose: it turns freely and holds nothing"
@@ -1676,8 +1733,14 @@ fn joint_card<K: GeometryKernel + Default>(
             }
         });
     });
-    if joint != made.joint && editor.jointing().is_some() {
-        execute_command(editor, Command::SetJoint(joint));
+    // Unless a button has just given it others.
+    if editor.jointing() == Some(&made) {
+        if joint != made.joint {
+            execute_command(editor, Command::SetJoint(joint));
+        }
+        if fold != made.fold {
+            execute_command(editor, Command::SetFold(fold));
+        }
     }
     if editor.jointing().is_some()
         && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, egui::Key::Enter))
@@ -1890,7 +1953,24 @@ fn swatches<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
 /// Turning, and what about: a type-and-Enter box for each axis, and the joint.
 fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     let joint = editor.selected_joint().map(|(_, joint)| joint);
-    if let Some(joint) = joint {
+    if let Some((joint, most)) = joint.and_then(|j| Some((j, j.folds?))) {
+        // One way and so far: a number of which every value is a pose.
+        let kept = ui.id().with("w3d_fold");
+        let mut at = ui.data(|d| d.get_temp(kept)).unwrap_or(joint.pose.x);
+        ui.spacing_mut().slider_width = 170.0;
+        let slider = egui::Slider::new(&mut at, 0.0..=most)
+            .custom_formatter(|v, _| format!("{v:.0}°"))
+            .text("Fold");
+        let slid = ui.add(slider);
+        if slid.dragged() {
+            ui.data_mut(|d| d.insert_temp(kept, at));
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(kept));
+            if (at - joint.pose.x).abs() > 1.0e-9 {
+                execute_command(editor, Command::Pose(Vec3::new(at, 0.0, 0.0)));
+            }
+        }
+    } else if let Some(joint) = joint {
         // How far it is bent, and not how much further to bend it: a number
         // that can be read, changed, and put back.
         if let Some(pose) = numbers(ui, "Bend", joint.pose, -360.0..=360.0) {
@@ -2015,10 +2095,12 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         )));
         return;
     }
-    if editor.jointing().is_some() {
-        ui.label(muted(
-            "Drag the ball to where it should turn · Beside it: turn the view",
-        ));
+    if let Some(made) = editor.jointing() {
+        ui.label(muted(if made.is_cut() {
+            "Press the part where it should fold · Beside it: turn the view"
+        } else {
+            "Drag the ball to where it should turn · Beside it: turn the view"
+        }));
         return;
     }
     if editor.armouring().is_some() {
@@ -2112,7 +2194,10 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if whole && selected > 2 && solids == selected && action(ui, UNITE, "Unite", "U").clicked() {
         execute_command(editor, Command::Boolean(BooleanOp::Union));
     }
-    if editor.to_joint().is_some() && action(ui, JOINT, "Ball joint", "J").clicked() {
+    if editor.to_joint().is_some() && action(ui, JOINT, "Joint", "J").clicked() {
+        execute_command(editor, Command::StartJoint);
+    }
+    if whole && editor.to_fold().is_some() && action(ui, JOINT, "Hinge", "J").clicked() {
         execute_command(editor, Command::StartJoint);
     }
     if editor.can_armour() && action(ui, SHELL, "Armour", "A").clicked() {

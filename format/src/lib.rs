@@ -284,6 +284,9 @@ struct JointEntry {
     x: [f64; 3],
     z: [f64; 3],
     pose: [f64; 3],
+    /// Of a hinge: how far it closes, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folds: Option<f64>,
 }
 
 /// `#rrggbb` and nothing else.
@@ -375,7 +378,13 @@ pub fn save_with_options<K: GeometryKernel>(
                 .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
             joint: node.joint.map(|j| {
                 let [at, x, z, pose] = [j.at, j.x, j.z, j.pose].map(|v| [v.x, v.y, v.z]);
-                JointEntry { at, x, z, pose }
+                JointEntry {
+                    at,
+                    x,
+                    z,
+                    pose,
+                    folds: j.folds,
+                }
             }),
             shape: node.shape.as_deref().map(ShapeEntry::new),
             parent,
@@ -552,7 +561,13 @@ pub fn load_with_metadata<K: GeometryKernel>(
                 Some(j) => {
                     let [at, x, z, pose] =
                         [j.at, j.x, j.z, j.pose].map(|[x, y, z]| Vec3::new(x, y, z));
-                    let joint = w3d_core::Joint { at, x, z, pose };
+                    let joint = w3d_core::Joint {
+                        at,
+                        x,
+                        z,
+                        pose,
+                        folds: j.folds,
+                    };
                     if entry.geometry.is_some() || !joint.is_sound() {
                         return Err(FormatError::Malformed(format!(
                             "node {i} has a joint that is not one: a group has it, and it needs a \

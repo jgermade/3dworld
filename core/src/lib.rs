@@ -11,6 +11,7 @@ pub mod ball;
 mod bench;
 pub mod document;
 pub mod face;
+pub mod fold;
 pub mod history;
 pub mod joint;
 pub mod line;
@@ -24,6 +25,7 @@ pub use document::{
     Document, DocumentError, Loaded, LoadedNode, Node, NodeId, PushPull, Uid, Unit,
 };
 pub use face::{FaceError, FaceLoop, face_loop};
+pub use fold::{Fold, Girth};
 pub use history::History;
 pub use joint::Joint;
 pub use sections::{Section, Sections, Shape};
