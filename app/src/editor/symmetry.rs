@@ -33,7 +33,7 @@ impl<K: GeometryKernel> Editor<K> {
 
     /// Whether it is wholly on one side of the middle. What crosses it is
     /// symmetrical by being shaped so, and has nothing opposite.
-    fn aside(&self, id: NodeId) -> bool {
+    pub(super) fn aside(&self, id: NodeId) -> bool {
         let near = self.doc.tolerance().linear;
         self.bounds_under(&[id])
             .is_ok_and(|b| !b.is_empty() && (b.min.x >= -near || b.max.x <= near))

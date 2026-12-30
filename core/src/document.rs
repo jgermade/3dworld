@@ -272,6 +272,9 @@ pub struct Document<K: GeometryKernel> {
     meshes: HashMap<u32, Mesh>,
 }
 
+/// How far from its true surface a part may be drawn, for its size.
+const SEEN: f64 = 3.0e-4;
+
 impl<K: GeometryKernel> Document<K> {
     pub fn new(kernel: K) -> Self {
         Self {
@@ -549,6 +552,11 @@ impl<K: GeometryKernel> Document<K> {
         self.history.record(Edit::Insert { id, node });
         self.history.commit();
         id
+    }
+
+    /// A node put together elsewhere in this crate.
+    pub(crate) fn add_node(&mut self, label: &'static str, node: Node) -> NodeId {
+        self.insert(label, node)
     }
 
     // ---- construction -------------------------------------------------
@@ -1541,7 +1549,15 @@ impl<K: GeometryKernel> Document<K> {
     pub fn mesh(&mut self, id: NodeId) -> Result<&Mesh> {
         let body = self.body_of(id)?;
         if !self.meshes.contains_key(&body.raw()) {
-            let mesh = self.kernel.tessellate(body, self.quality)?;
+            // As fine as was asked, unless that is finer than can be seen on
+            // something this large: 0.01 on a limb of 80 is fifty thousand
+            // triangles, and a second to wait for after every change.
+            let large = self.kernel.bounds(body)?.size().length();
+            let quality = Quality {
+                sag: self.quality.sag.max(large * SEEN),
+                ..self.quality
+            };
+            let mesh = self.kernel.tessellate(body, quality)?;
             self.meshes.insert(body.raw(), mesh);
         }
         Ok(&self.meshes[&body.raw()])

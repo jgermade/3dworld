@@ -241,10 +241,15 @@ impl Sections {
         self.all()
             .iter()
             .map(|s| {
-                let vertices = self.outline(s);
+                let mut vertices = self.outline(s);
                 let profile = if self.faceted {
                     Profile::Polygon { vertices }
                 } else {
+                    // Where the first is, the side has a seam from top to
+                    // bottom. It is kept off the planes things are cut in two
+                    // at: a cut that runs along a seam can take nothing.
+                    let aside = vertices.len() * 3 / 16;
+                    vertices.rotate_left(aside);
                     Profile::Smooth { vertices }
                 };
                 let plane = SketchPlane {
@@ -495,6 +500,75 @@ impl Sections {
                 s.pulled[k] = (s.pulled[k] + by / all.max(1.0)).max(out * (LEAST - 1.0));
             }
         }
+    }
+
+    /// The middle of each end, the lower first.
+    pub fn ends(&self) -> Option<(Vec3, Vec3)> {
+        let middle = |s: &Section| Vec3::new(s.right, s.back, s.height);
+        Some((middle(self.list.first()?), middle(self.list.last()?)))
+    }
+
+    /// The widest or deepest it is.
+    pub fn reach_out(&self) -> f64 {
+        let across = |s: &Section| s.width.max(s.depth);
+        self.list.iter().map(across).fold(0.0, f64::max)
+    }
+
+    /// The same shape `wall` inside this one, which is measured square to the
+    /// surface and so is more than a narrower section where the sides slope.
+    /// `None` when there is no inside left.
+    #[must_use]
+    pub fn inset(&self, wall: f64) -> Option<Self> {
+        const STEPS: i32 = 18;
+        let full = Self {
+            list: self.all(),
+            bottom: 0.0,
+            top: 0.0,
+            ..self.clone()
+        };
+        let (middle, half) = full.span()?;
+        let room = half - wall;
+        if room <= 0.0 {
+            return None;
+        }
+        let height = |i: i32| {
+            middle - room * (f64::from(i) * core::f64::consts::PI / f64::from(STEPS)).cos()
+        };
+        let mut list = Vec::new();
+        for z in (0..=STEPS).map(height) {
+            // The furthest in that any of the surface about here comes, being
+            // `wall` thick.
+            let side = |axis: usize, way: f64| {
+                (-8..=8)
+                    .map(|k| {
+                        let (up, in_) = (f64::from(k) * core::f64::consts::PI / 16.0).sin_cos();
+                        full.edge(z + up * wall, axis, way) - in_ * wall
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let [left, right] = [-1.0, 1.0].map(|way| side(0, way));
+            let [front, back] = [-1.0, 1.0].map(|way| side(1, way));
+            let (width, depth) = (left + right, front + back);
+            let near = |s: &&Section| (s.height - z).abs();
+            let pulled = full.list.iter().min_by(|a, b| near(a).total_cmp(&near(b)));
+            let fits = width.min(depth) > wall * 0.3;
+            if fits {
+                list.push(Section {
+                    height: z,
+                    width,
+                    depth,
+                    right: (right - left) / 2.0,
+                    back: (back - front) / 2.0,
+                    pulled: pulled.map(|s| s.pulled.clone()).unwrap_or_default(),
+                });
+            } else if list.len() >= 4 {
+                break;
+            } else {
+                list.clear();
+            }
+        }
+        let inside = Self { list, ..full };
+        (inside.list.len() >= 3 && inside.trouble().is_none()).then_some(inside)
     }
 
     /// How far a side reaches at a height, `way` being 1 or -1.

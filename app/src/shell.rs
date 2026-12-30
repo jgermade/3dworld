@@ -571,6 +571,8 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("e", false, _) => Some(Command::Sculpt),
             ("x", false, _) => Some(Command::ToggleSymmetry),
             ("j", false, _) => Some(Command::StartJoint),
+            ("a", false, _) => Some(Command::StartArmour),
+            ("g", false, _) => Some(Command::StartLine),
             ("[", false, _) => Some(Command::ScaleBrush(0.8)),
             ("]", false, _) => Some(Command::ScaleBrush(1.25)),
             ("k", false, _) => Some(Command::SelectSameColor),
@@ -736,7 +738,10 @@ impl<K: GeometryKernel + Default> Live<K> {
             sel_pts,
         );
 
-        let cursor_icon = if hover.is_on() {
+        let over_ball = self.editor.jointing().filter(|j| j.over);
+        let cursor_icon = if over_ball.is_some() {
+            winit::window::CursorIcon::Grab
+        } else if hover.is_on() || self.editor.line_is_over() {
             winit::window::CursorIcon::Crosshair
         } else if self.editor.hovered_face().is_some() || self.editor.hovered_body().is_some() {
             winit::window::CursorIcon::Pointer
@@ -1156,10 +1161,24 @@ fn chrome<K: GeometryKernel + Default>(
         }
     }
 
+    // 4.65. A line being drawn on a part.
+    for line in editor.line_drawn() {
+        let on_screen: Vec<_> = line.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
+    }
+
+    for ring in editor.line_rings() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
+    }
+
     // 4.7. The ball joint that is being placed, over the parts it is inside.
     for (i, ring) in editor.joint_rings().iter().enumerate() {
         let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
         let stroke = match i % 4 {
+            0 if editor.jointing().is_some_and(|j| j.over) => egui::Stroke::new(4.5, ui::MARK),
             0 => egui::Stroke::new(2.5, ui::MARK),
             3 => egui::Stroke::new(2.0, egui::Color32::WHITE),
             _ => egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.6)),
@@ -1370,7 +1389,11 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
         }
-    } else if editor.sections().is_some() || editor.jointing().is_some() {
+    } else if editor.sections().is_some()
+        || editor.jointing().is_some()
+        || editor.armouring().is_some()
+        || editor.lining().is_some()
+    {
         // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {
         let centre = bounds.center();

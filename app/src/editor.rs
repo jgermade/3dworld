@@ -14,15 +14,19 @@ use std::path::{Path, PathBuf};
 use w3d_core::kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, Mat4, Profile, SketchPlane, Vec3,
 };
-use w3d_core::{BallJoint, Document, Joint, NodeId};
+use w3d_core::{Armour, BallJoint, Document, Joint, NodeId};
 use w3d_render::{Camera, Pick};
 
 use w3d_core::sections::Sections;
 
+mod armouring;
 mod jointing;
+mod lining;
 mod sculpt;
 mod symmetry;
+pub use armouring::Armouring;
 pub use jointing::Jointing;
+pub use lining::Lining;
 use sculpt::Shaping;
 pub use sculpt::{Brush, Kind};
 
@@ -74,6 +78,15 @@ pub enum Command {
     ToggleSymmetry,
     /// Join two selected parts by a ball and a socket: see where it goes, set
     /// it, change which part has the ball, make it, or give it up.
+    /// A frame and hollow armour from each shape that is chosen.
+    StartArmour,
+    SetArmour(Armour),
+    FinishArmour,
+    CancelArmour,
+    /// Lines drawn on a part and cut into it, until it is ended.
+    StartLine,
+    SetLineWidth(f64),
+    EndLine,
     StartJoint,
     SetJoint(BallJoint),
     SwapJoint,
@@ -339,6 +352,8 @@ pub struct Editor<K: GeometryKernel> {
     /// Whether the table is open: it is for sections, and away for clay.
     numbers: bool,
     jointing: Option<Jointing>,
+    armouring: Option<Armouring>,
+    lining: Option<Lining>,
     symmetry: bool,
     /// The last ones made, for how their corners and ends were.
     finish: Sections,
@@ -382,6 +397,8 @@ impl<K: GeometryKernel> Editor<K> {
             },
             numbers: true,
             jointing: None,
+            armouring: None,
+            lining: None,
             symmetry: false,
             finish: Sections::default(),
             pivot: None,
@@ -643,7 +660,7 @@ impl<K: GeometryKernel> Editor<K> {
                     self.drag = Some(drag);
                     return Reaction::Redraw;
                 }
-                if button == Button::Left && self.grab_ball(&drag) {
+                if button == Button::Left && (self.grab_ball(&drag) || self.start_line(&drag)) {
                     self.drag = Some(drag);
                     return Reaction::Redraw;
                 }
@@ -659,7 +676,15 @@ impl<K: GeometryKernel> Editor<K> {
                         self.hover_shape(x, y);
                         return Reaction::Redraw;
                     }
-                    if self.sketch_state.active {
+                    if self.lining.is_some() || self.jointing.is_some() {
+                        self.hover_line(x, y);
+                        self.hover_ball(x, y);
+                    }
+                    if self.sketch_state.active
+                        || self.lining.is_some()
+                        || self.jointing.is_some()
+                        || self.armouring.is_some()
+                    {
                         self.hovered_edge = EdgeHover::None;
                         self.hovered_body = None;
                         self.hovered_face = None;
@@ -711,7 +736,7 @@ impl<K: GeometryKernel> Editor<K> {
                     return Reaction::Redraw;
                 }
                 let (start, moved, now) = (drag.start, drag.moved, (x, y));
-                if self.drag_ball(start, now) {
+                if self.drag_ball(start, now) || self.draw_line(x, y) {
                     return Reaction::Redraw;
                 }
                 if !moved {
@@ -747,7 +772,7 @@ impl<K: GeometryKernel> Editor<K> {
             Input::Up { button } => {
                 // A face dragged in the viewport is applied here, once, however
                 // many frames the drag took.
-                let stroked = self.end_stroke() | self.drop_ball();
+                let stroked = self.end_stroke() | self.drop_ball() | self.end_line();
                 let pulled = self.on_both_sides(Self::commit_pending_pull);
                 let Some(drag) = self.drag.take() else {
                     return if pulled {
@@ -760,7 +785,11 @@ impl<K: GeometryKernel> Editor<K> {
                     return Reaction::Redraw;
                 }
                 // A click beside the shape chooses nothing while there is one.
-                if self.sections.is_some() || self.jointing.is_some() {
+                if self.sections.is_some()
+                    || self.jointing.is_some()
+                    || self.lining.is_some()
+                    || self.armouring.is_some()
+                {
                     return Reaction::Nothing;
                 }
                 if drag.button != button || drag.moved || button != Button::Left {
@@ -1156,6 +1185,19 @@ impl<K: GeometryKernel> Editor<K> {
                     "one side at a time"
                 }))
             }
+            Command::StartArmour => self.start_armouring(),
+            Command::SetArmour(armour) => self.set_armour(armour),
+            Command::FinishArmour => self.finish_armouring(),
+            Command::CancelArmour => {
+                self.armouring = None;
+                Ok(String::from("armour given up"))
+            }
+            Command::StartLine => self.start_lining(),
+            Command::SetLineWidth(width) => self.set_line_width(width),
+            Command::EndLine => {
+                self.lining = None;
+                Ok(String::from("done drawing"))
+            }
             Command::StartJoint => self.start_jointing(),
             Command::SetJoint(joint) => match &mut self.jointing {
                 Some(made) => {
@@ -1328,6 +1370,10 @@ impl<K: GeometryKernel> Editor<K> {
             Command::Escape => {
                 if self.jointing.take().is_some() {
                     Ok(String::from("joint given up"))
+                } else if self.armouring.take().is_some() {
+                    Ok(String::from("armour given up"))
+                } else if self.lining.take().is_some() {
+                    Ok(String::from("done drawing"))
                 } else if self.sections.take().is_some() {
                     Ok(String::from("sections given up"))
                 } else if self.sketch_state.active {

@@ -19,7 +19,9 @@ use egui::{Color32, Modifiers, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, ve
 use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
-use crate::editor::{Axis, Command, Editor, Jointing, Kind, SelectionMode, ViewDirection};
+use crate::editor::{
+    Armouring, Axis, Command, Editor, Jointing, Kind, Lining, SelectionMode, ViewDirection,
+};
 use crate::shell::execute_command;
 use w3d_core::sections::Sections;
 
@@ -1363,6 +1365,14 @@ fn inspector<K: GeometryKernel + Default>(
         joint_card(ctx, screen, editor, made);
         return;
     }
+    if let Some(made) = editor.armouring().cloned() {
+        armour_card(ctx, screen, editor, &made);
+        return;
+    }
+    if let Some(line) = editor.lining().cloned() {
+        line_card(ctx, screen, editor, &line);
+        return;
+    }
     if let Some(sections) = editor.sections().cloned() {
         sections_card(ctx, screen, editor, sections);
         return;
@@ -1446,6 +1456,14 @@ fn sections_card<K: GeometryKernel + Default>(
             });
         });
         brush_row(ui, editor);
+        if !made.faceted {
+            ui.add(
+                egui::Slider::new(&mut made.square, 0.0..=100.0)
+                    .custom_formatter(|v, _| shown(v))
+                    .text("Boxy"),
+            )
+            .on_hover_text("From round to square, seen from above");
+        }
         if editor.numbers() {
             numbers_table(ui, screen, &mut made);
         }
@@ -1482,6 +1500,84 @@ fn sections_card<K: GeometryKernel + Default>(
     } else if cancel {
         execute_command(editor, Command::CancelSections);
     }
+}
+
+/// How thick the armour is and the frame in it, before it is put on.
+fn armour_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    made: &Armouring,
+) {
+    let mut armour = made.armour;
+    let mut finish = false;
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    floating(ctx, "w3d_armour", at, egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(356.0);
+        heading(ui, "Armour");
+        ui.label(match made.parts[..] {
+            [one] => format!("Over {}", editor.name_of(one)),
+            _ => format!("Over {} shapes", made.parts.len()),
+        });
+        ui.spacing_mut().slider_width = 200.0;
+        ui.add(
+            egui::Slider::new(&mut armour.wall, made.across * 0.04..=made.across * 0.3)
+                .custom_formatter(|v, _| format!("{v:.2}"))
+                .text("Wall"),
+        )
+        .on_hover_text("How thick the shell is");
+        ui.add(
+            egui::Slider::new(&mut armour.frame, made.across * 0.15..=made.across * 0.8)
+                .custom_formatter(|v, _| format!("{:.0} %", v / made.across * 100.0))
+                .text("Frame"),
+        )
+        .on_hover_text("How thick the bar inside is, for how thick the part is");
+        ui.label(muted("Two hollow halves that press onto a dark bar"));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            finish = action(ui, CHECK, "Put on armour", "Ctrl Enter").clicked();
+            if action(ui, CLOSE, "Cancel armour", "Esc").clicked() {
+                execute_command(editor, Command::CancelArmour);
+            }
+        });
+    });
+    if armour != made.armour && editor.armouring().is_some() {
+        execute_command(editor, Command::SetArmour(armour));
+    }
+    if editor.armouring().is_some()
+        && (finish || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, egui::Key::Enter)))
+    {
+        execute_command(editor, Command::FinishArmour);
+    }
+}
+
+fn line_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    line: &Lining,
+) {
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    floating(ctx, "w3d_line", at, egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(356.0);
+        heading(ui, "Line");
+        ui.label(muted("Drag along a part to cut a line into it"));
+        ui.spacing_mut().slider_width = 200.0;
+        let mut width = line.width;
+        ui.add(
+            egui::Slider::new(&mut width, line.widest / 10.0..=line.widest)
+                .logarithmic(true)
+                .custom_formatter(|v, _| format!("{v:.2}"))
+                .text("Line width"),
+        );
+        if width != line.width {
+            execute_command(editor, Command::SetLineWidth(width));
+        }
+        ui.add_space(4.0);
+        if action(ui, CHECK, "Done drawing", "Esc").clicked() {
+            execute_command(editor, Command::EndLine);
+        }
+    });
 }
 
 /// How large a ball joint is and how tight, while it is being placed.
@@ -1855,6 +1951,14 @@ fn bottom_bar<K: GeometryKernel + Default>(
     .rect
 }
 
+fn line_action<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    if capable(ui, editor, Capability::SmoothProfile, |ui| {
+        action(ui, PEN, "Line", "G")
+    }) {
+        execute_command(editor, Command::StartLine);
+    }
+}
+
 fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if editor.sections().is_some() {
         let does = match editor.brush().kind {
@@ -1872,6 +1976,16 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if editor.jointing().is_some() {
         ui.label(muted(
             "Drag the ball to where it should turn · Beside it: turn the view",
+        ));
+        return;
+    }
+    if editor.armouring().is_some() {
+        ui.label(muted("Choose how thick it is, and put it on"));
+        return;
+    }
+    if editor.lining().is_some() {
+        ui.label(muted(
+            "Drag on a part: cut a line · Beside it, or with Ctrl: turn the view",
         ));
         return;
     }
@@ -1894,6 +2008,11 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     let selected = editor.selection().len();
     if selected == 0 {
         ui.label(muted("Click a part to work on it, or add a shape"));
+        if editor.document().is_empty() {
+            return;
+        }
+        upright(ui);
+        line_action(ui, editor);
         return;
     }
 
@@ -1936,9 +2055,6 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
                 execute_command(editor, Command::Boolean(op));
             }
         }
-        if action(ui, JOINT, "Ball joint", "J").clicked() {
-            execute_command(editor, Command::StartJoint);
-        }
         if icon_button(ui, RULER, "Measure distance", "", false).clicked() {
             execute_command(editor, Command::MeasureDistance);
         }
@@ -1949,6 +2065,15 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         }) {
             execute_command(editor, Command::Shell(1.5));
         }
+    }
+    if editor.to_joint().is_some() && action(ui, JOINT, "Ball joint", "J").clicked() {
+        execute_command(editor, Command::StartJoint);
+    }
+    if editor.can_armour() && action(ui, SHELL, "Armour", "A").clicked() {
+        execute_command(editor, Command::StartArmour);
+    }
+    if editor.selected_edge().is_none() && editor.selected_face().is_none() {
+        line_action(ui, editor);
     }
     if solids > 0 {
         if selected == 1 && solids == 1 || solids == 2 && selected == 2 {

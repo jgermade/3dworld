@@ -6,14 +6,18 @@
 //! and no `.wasm` anywhere.
 
 pub mod arena;
+mod armour;
 pub mod ball;
+mod bench;
 pub mod document;
 pub mod face;
 pub mod history;
 pub mod joint;
+pub mod line;
 pub mod sections;
 
 pub use arena::{Arena, Id};
+pub use armour::Armour;
 pub use ball::BallJoint;
 pub use document::{
     Document, DocumentError, Loaded, LoadedNode, Node, NodeId, PushPull, Uid, Unit,

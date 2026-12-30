@@ -24,31 +24,48 @@ LEFT, TOP, RIGHT, BOTTOM = 262, 92, 1225, 885
 # From the front, y down the window: where its middle is, then half its width
 # at some heights. From the side: how far it reaches forwards and backwards.
 PARTS = [
-    # What the arms will be in front of comes before them.
-    ("thigh_l", 33, 508, 668, [(518, 22), (556, 30), (658, 14)], [(518, 24, 24), (556, 30, 31), (658, 16, 15)]),
-    ("shin_l", 34, 670, 822, [(680, 13), (712, 19), (812, 8)], [(680, 15, 13), (720, 17, 24), (812, 9, 10)]),
-    ("foot_l", 35, 824, 868, [(852, 15)], [(852, 56, 20)]),
-    ("head", 0, 118, 212, [(142, 31), (166, 32), (201, 18)], [(142, 36, 37), (166, 37, 34), (201, 30, 12)]),
-    ("chest", 0, 222, 352, [(236, 50), (262, 65), (340, 34)], [(236, 18, 25), (276, 35, 30), (340, 22, 23)]),
-    ("belly", 0, 350, 426, [(359, 28), (388, 35), (417, 34)], [(359, 19, 19), (388, 24, 22), (417, 22, 22)]),
-    ("pelvis", 0, 424, 514, [(434, 40), (462, 53), (503, 20)], [(434, 22, 24), (462, 27, 36), (503, 17, 21)]),
-    ("uparm_l", 88, 240, 376, [(249, 14), (278, 19), (367, 10)], [(292, 19, 20)]),
-    ("forearm_l", 91, 378, 496, [(386, 9), (412, 15), (488, 7)], [(420, 15, 16)]),
-    ("hand_l", 93, 498, 568, [(529, 11)], [(529, 17, 12)]),
+    # What the arms will be in front of comes before them. Last, how boxy.
+    ("thigh_l", 33, 508, 668, [(518, 22), (556, 30), (658, 15)], [(518, 24, 24), (556, 30, 31), (658, 17, 16)], 0.25),
+    ("shin_l", 34, 670, 822, [(680, 14), (712, 20), (812, 9)], [(680, 16, 14), (718, 17, 25), (812, 10, 11)], 0.25),
+    ("foot_l", 35, 824, 868, [(852, 16)], [(852, 56, 20)], 0.45),
+    ("head", 0, 118, 212, [(142, 31), (166, 32), (201, 18)], [(142, 36, 37), (166, 37, 34), (201, 30, 12)], 0),
+    ("chest", 0, 222, 352, [(231, 50), (256, 64), (300, 60), (343, 42)], [(231, 17, 21), (270, 34, 28), (343, 24, 24)], 0.55),
+    ("belly", 0, 351, 420, [(357, 34), (385, 36), (413, 38)], [(359, 22, 22), (385, 23, 22), (411, 23, 23)], 0.5),
+    ("pelvis", 0, 424, 516, [(432, 44), (452, 56), (478, 44), (508, 17)], [(434, 22, 24), (462, 27, 33), (508, 17, 21)], 0.4),
+    ("uparm_l", 88, 240, 376, [(249, 15), (278, 20), (367, 11)], [(290, 20, 20)], 0.25),
+    ("forearm_l", 91, 378, 496, [(386, 10), (412, 16), (488, 9)], [(418, 16, 17)], 0.25),
+    ("hand_l", 93, 498, 568, [(529, 12)], [(529, 18, 13)], 0.4),
 ]
 
 # Which has the ball, which the socket, where it turns if not where they meet,
 # and how large the ball is, along its slider.
 JOINTS = [
-    ("head", "chest", None, 0.25),
-    ("chest", "belly", None, 0.3),
-    ("belly", "pelvis", None, 0.3),
-    ("chest", "uparm_l", (72, 264), 0.45),
-    ("uparm_l", "forearm_l", None, 0.45),
-    ("forearm_l", "hand_l", None, 0.4),
-    ("pelvis", "thigh_l", (34, 502), 0.4),
-    ("thigh_l", "shin_l", None, 0.45),
-    ("shin_l", "foot_l", None, 0.45),
+    ("chest", "head", None, 0.3),
+    ("chest", "belly", None, 0.35),
+    ("belly", "pelvis", None, 0.35),
+    ("chest", "uparm_l", (72, 266), 0.5),
+    ("uparm_l", "forearm_l", None, 0.55),
+    ("forearm_l", "hand_l", None, 0.5),
+    ("pelvis", "thigh_l", (34, 503), 0.45),
+    ("thigh_l", "shin_l", None, 0.55),
+    ("shin_l", "foot_l", None, 0.55),
+]
+
+# Lines cut into the armour: the view they are drawn in, and what they are on.
+# The other side follows.
+LINES = [
+    ("Front", "chest_front", [(0, 246), (0, 296)]),
+    ("Front", "chest_front", [(5, 306), (24, 311), (43, 303), (54, 284)]),
+    ("Front", "belly_front", [(0, 360), (0, 416)]),
+    ("Front", "belly_front", [(5, 388), (28, 383)]),
+    ("Front", "pelvis_front", [(46, 446), (27, 466), (13, 500)]),
+    ("Front", "head_front", [(20, 136), (24, 160), (18, 186), (8, 202)]),
+    ("Front", "thigh_front_l", [(19, 648), (33, 634), (47, 648)]),
+    ("Front", "shin_front_l", [(20, 692), (34, 706), (48, 692)]),
+    ("Front", "uparm_front_l", [(74, 300), (88, 309), (102, 300)]),
+    ("Right", "hand_", [(-10, 530), (-9, 556)]),
+    ("Right", "hand_", [(-4, 530), (-4, 560)]),
+    ("Right", "hand_", [(4, 530), (3, 558)]),
 ]
 
 # Half a step, with the arms swinging.
@@ -121,7 +138,7 @@ class Hands(Ui):
             self.stroke((edge, y), (wanted, y))
 
     @step("sculpt")
-    def shape(self, name, middle, top, bottom, front, deep):
+    def shape(self, name, middle, top, bottom, front, deep, boxy):
         aside = middle != 0
         self.click("Clay")
         self.click("Front")
@@ -161,9 +178,31 @@ class Hands(Ui):
         for height, forwards, backwards in sorted(deep, key=out):
             self.pull(height, MIDDLE - forwards, False, side=True)
             self.pull(height, MIDDLE + backwards, True, side=True)
+        if boxy:
+            self.slide("Boxy", boxy)
         self.key("ctrl+Return")
         self.expect("added Shape")
         self.dress(name, "Skin")
+        self.key("Escape")
+
+    @step("armour")
+    def armour(self, *names):
+        """Hollow armour on a frame, for all of them at once."""
+        self.select(*names)
+        self.click("Armour")
+        self.key("ctrl+Return")
+        self.expect("armoured")
+        self.key("Escape")
+
+    @step("lines")
+    def lines(self):
+        self.click("Front")
+        self.click("Line")
+        for view, part, places in LINES:
+            self.click(view)
+            self.stroke(*[(MIDDLE + x, y) for x, y in places])
+            self.expect(f"a line on {part}")
+        self.click("Done drawing")
         self.key("Escape")
 
     @step("joint")
@@ -213,7 +252,7 @@ def body(ui, only=None):
     ui.click("Front")
     ui.key("f")
     ui.frames(4)
-    ui.wheel(5, 500, 500)
+    ui.wheel(8, 500, 500)
     ui.key("Escape")
     for part in PARTS[:only]:
         ui.shape(*part)
@@ -227,8 +266,10 @@ def body(ui, only=None):
         ("leg_l", ("thigh_l", "lowleg_l")),
     ):
         ui.group(name, *members)
+    ui.armour(*[part[0] for part in PARTS])
     for joint in JOINTS:
         ui.ball_joint(*joint)
+    ui.lines()
 
 
 def main():

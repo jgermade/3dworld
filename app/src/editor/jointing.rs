@@ -17,6 +17,8 @@ pub struct Jointing {
     /// The largest ball worth offering for these two.
     pub largest: f64,
     held: Option<Vec3>,
+    /// The pointer is where a press would take hold of it.
+    pub over: bool,
 }
 
 /// What a printer has to leave for a ball to be gripped and still turn. Taken
@@ -29,15 +31,26 @@ impl<K: GeometryKernel> Editor<K> {
         self.jointing.as_ref()
     }
 
+    /// The two solids that are chosen, an armoured part being its frame
+    /// whichever piece of it was pressed.
+    pub fn to_joint(&self) -> Option<[NodeId; 2]> {
+        let [a, b] = self.selection()[..] else {
+            return None;
+        };
+        let [a, b] = [a, b].map(|id| self.doc.frame_of(id));
+        let solid = |id| self.doc.node(id).is_ok_and(|n| !n.is_group());
+        (a != b && solid(a) && solid(b)).then_some([a, b])
+    }
+
     pub(super) fn start_jointing(&mut self) -> Result<String, String> {
-        let [on, under] = self.selection()[..] else {
+        let Some([on, under]) = self.to_joint() else {
             return Err(String::from("a ball joint is between two parts"));
         };
         let said = |e: w3d_core::DocumentError| e.to_string();
         let at = self.doc.meeting(on, under).map_err(said)?;
         let mut least = f64::INFINITY;
         for id in [on, under] {
-            let size = self.doc.bounds(id).map_err(said)?.size();
+            let size = self.doc.dressed_bounds(id).map_err(said)?.size();
             least = least.min(size.x).min(size.y).min(size.z);
         }
         let radius = least * 0.22;
@@ -51,6 +64,7 @@ impl<K: GeometryKernel> Editor<K> {
             },
             largest: least * 0.5,
             held: None,
+            over: false,
         });
         Ok(String::from("drag the ball to where it should turn"))
     }
@@ -75,14 +89,21 @@ impl<K: GeometryKernel> Editor<K> {
             return Err(e.to_string());
         }
         self.jointing = None;
-        // A limb that has no joint yet turns about this one.
-        let mut turns = None;
-        for (id, other) in [(made.under, made.on), (made.on, made.under)] {
-            if turns.is_none() {
-                turns = self.limb_without(id, other);
-            }
-        }
-        if let Some(limb) = turns {
+        // A limb that has no joint yet turns about this one: the one with more
+        // parts to it, as an arm does on a chest, or the smaller of two, as a
+        // head does.
+        let sides = [(made.under, made.on), (made.on, made.under)];
+        let limbs = sides.iter().filter_map(|&(id, other)| {
+            let limb = self.limb_without(id, other)?;
+            let size = self.bounds_under(&[limb]).ok()?.size();
+            Some((
+                limb,
+                self.doc.bodies_under(&[limb]).len(),
+                size.x * size.y * size.z,
+            ))
+        });
+        let turns = limbs.min_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)));
+        if let Some((limb, ..)) = turns {
             let joint = w3d_core::Joint::new(made.joint.at);
             self.doc.reopen_transaction();
             let _ = self.doc.set_joint(limb, Some(joint));
@@ -138,18 +159,28 @@ impl<K: GeometryKernel> Editor<K> {
         })
     }
 
-    pub(super) fn grab_ball(&mut self, drag: &Drag) -> bool {
-        let Some((from, along)) = self.ray_at(drag.start.0, drag.start.1) else {
-            return false;
-        };
-        let Some(made) = &mut self.jointing else {
+    fn is_on_ball(&self, x: f64, y: f64) -> bool {
+        let (Some((from, along)), Some(made)) = (self.ray_at(x, y), &self.jointing) else {
             return false;
         };
         let to = made.joint.at - from;
-        let aside = (to - along * to.dot(along)).length();
-        if aside > made.joint.outside() {
+        (to - along * to.dot(along)).length() <= made.joint.outside()
+    }
+
+    pub(super) fn hover_ball(&mut self, x: f64, y: f64) {
+        let over = self.is_on_ball(x, y);
+        if let Some(made) = &mut self.jointing {
+            made.over = over;
+        }
+    }
+
+    pub(super) fn grab_ball(&mut self, drag: &Drag) -> bool {
+        if !self.is_on_ball(drag.start.0, drag.start.1) {
             return false;
         }
+        let Some(made) = &mut self.jointing else {
+            return false;
+        };
         made.held = Some(made.joint.at);
         true
     }

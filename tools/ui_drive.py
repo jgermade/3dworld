@@ -81,10 +81,12 @@ class Ui:
         if getattr(self, "window", None):
             self.hand.watch(args, self.widgets)
         return subprocess.run(
-            ["xdotool", *args], env=self.env, check=True, capture_output=True, text=True
+            # `--sync` waits for ever for what the window manager has missed.
+            ["xdotool", *args], env=self.env, check=True, capture_output=True, text=True,
+            timeout=30,
         ).stdout
 
-    def _until(self, done, what, seconds=8):
+    def _until(self, done, what, seconds=90):
         end = time.time() + seconds
         while not done():
             if getattr(self, "app", None) and self.app.poll() is not None:

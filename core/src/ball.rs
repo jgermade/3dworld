@@ -4,8 +4,9 @@
 //! printed apart and pressed together. It is made of what every kernel has —
 //! spheres, cylinders and booleans — so there is nothing new on the seam.
 
+use crate::bench::{Bench, crossings, nearest};
 use crate::document::{Document, NodeId, Result};
-use w3d_kernel::{Body, BooleanOp, GeometryKernel, KernelError, Mat4, Mesh, Tolerance, Vec3};
+use w3d_kernel::{Body, BooleanOp, GeometryKernel, KernelError, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BallJoint {
@@ -45,100 +46,6 @@ impl BallJoint {
         } else {
             None
         }
-    }
-}
-
-/// How far along a line each crossing of the solid is, nearest first.
-fn crossings(mesh: &Mesh, from: Vec3, along: Vec3) -> Vec<f64> {
-    let corner = |i: u32| {
-        let [x, y, z] = mesh.positions[i as usize];
-        Vec3::new(f64::from(x), f64::from(y), f64::from(z))
-    };
-    let mut out: Vec<f64> = mesh
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter_map(|t| {
-            let [a, b, c] = t.map(corner);
-            let (ab, ac) = (b - a, c - a);
-            let p = along.cross(ac);
-            let det = ab.dot(p);
-            if det == 0.0 {
-                return None;
-            }
-            let to = from - a;
-            let u = to.dot(p) / det;
-            let q = to.cross(ab);
-            let v = along.dot(q) / det;
-            let far = ac.dot(q) / det;
-            (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && far > 0.0).then_some(far)
-        })
-        .collect();
-    out.sort_by(f64::total_cmp);
-    out
-}
-
-/// Turns `Z` to `along`, and puts the origin at `at`.
-fn standing(at: Vec3, along: Vec3) -> Mat4 {
-    let aside = if along.z.abs() < 0.9 {
-        Vec3::Z
-    } else {
-        Vec3::X
-    };
-    let x = aside.cross(along).normalize(0.0).unwrap_or(Vec3::X);
-    let y = along.cross(x);
-    Mat4([
-        [x.x, y.x, along.x, at.x],
-        [x.y, y.y, along.y, at.y],
-        [x.z, y.z, along.z, at.z],
-        [0.0, 0.0, 0.0, 1.0],
-    ])
-}
-
-/// The kernel, and every solid made with it on the way to the two wanted.
-struct Bench<'a, K: GeometryKernel> {
-    kernel: &'a mut K,
-    made: Vec<Body>,
-    /// The middle of the ball, which everything is placed from.
-    at: Vec3,
-    tolerance: Tolerance,
-}
-
-impl<K: GeometryKernel> Bench<'_, K> {
-    fn put(&mut self, body: Body, m: &Mat4) -> Result<Body> {
-        self.made.push(body);
-        let body = self.kernel.transform(body, m)?;
-        self.made.push(body);
-        Ok(body)
-    }
-
-    fn ball(&mut self, radius: f64) -> Result<Body> {
-        let body = self.kernel.create_sphere(radius)?;
-        let from = self.kernel.bounds(body)?.center();
-        self.put(body, &Mat4::from_translation(self.at - from))
-    }
-
-    /// From `start` to `end` along `way`, both from the middle of the ball.
-    fn rod(&mut self, radius: f64, way: Vec3, start: f64, end: f64) -> Result<Body> {
-        let body = self.kernel.create_cylinder(radius, end - start)?;
-        let low = self.kernel.bounds(body)?;
-        let foot = Vec3::new(low.center().x, low.center().y, low.min.z);
-        let m = standing(self.at + way * start, way).mul(&Mat4::from_translation(foot * -1.0));
-        self.put(body, &m)
-    }
-
-    fn slab(&mut self, size: Vec3, way: Vec3, along: f64) -> Result<Body> {
-        let body = self.kernel.create_box(size)?;
-        let from = self.kernel.bounds(body)?.center();
-        let m = standing(self.at + way * along, way).mul(&Mat4::from_translation(from * -1.0));
-        self.put(body, &m)
-    }
-
-    fn boolean(&mut self, op: BooleanOp, a: Body, b: Body) -> Result<Body> {
-        let body = self.kernel.boolean(op, a, b, self.tolerance)?;
-        self.made.push(body);
-        Ok(body)
     }
 }
 
@@ -194,11 +101,38 @@ fn with_socket<K: GeometryKernel>(
     bench.boolean(BooleanOp::Difference, open, slit)
 }
 
+/// What is worn over a part of the joint: opened where the joint turns, towards
+/// the other part, and where its own part reaches in to hold it.
+fn opened<K: GeometryKernel>(
+    bench: &mut Bench<'_, K>,
+    worn: Body,
+    off: Off,
+    holds: f64,
+    other: Vec3,
+    joint: &BallJoint,
+) -> Result<Body> {
+    let room = joint.room();
+    let turns = bench.ball(room)?;
+    // A little narrower than the ball: one as wide only touches it, all the way
+    // round, and what is cut there comes out with a crack in it.
+    let way_out = bench.rod(room * 0.96, other, 0.0, room * 1.6)?;
+    let reach = bench.rod(holds + joint.radius * 0.15, off.way, 0.0, room.max(off.gap))?;
+    let mut left = worn;
+    for hole in [turns, way_out, reach] {
+        left = bench.less(left, hole)?;
+    }
+    if bench.kernel.bounds(left).is_ok_and(|b| !b.is_empty()) {
+        Ok(left)
+    } else {
+        Err(KernelError::Degenerate("the ball is too large for the armour").into())
+    }
+}
+
 impl<K: GeometryKernel> Document<K> {
     /// Where two parts meet: the middle of what their boxes share, or of the
     /// gap between them.
     pub fn meeting(&self, a: NodeId, b: NodeId) -> Result<Vec3> {
-        let (a, b) = (self.bounds(a)?, self.bounds(b)?);
+        let (a, b) = (self.dressed_bounds(a)?, self.dressed_bounds(b)?);
         let lo = Vec3::new(
             a.min.x.max(b.min.x),
             a.min.y.max(b.min.y),
@@ -219,14 +153,21 @@ impl<K: GeometryKernel> Document<K> {
             return Err(KernelError::Degenerate(why).into());
         }
         let c = joint.at;
-        let way = |doc: &Self, id: NodeId| -> Result<Vec3> {
-            (doc.bounds(id)?.center() - c)
-                .normalize(doc.tolerance().linear)
-                .ok_or_else(|| {
-                    KernelError::Degenerate("the ball is in the middle of the part").into()
-                })
+        let worn = [self.worn_over(on), self.worn_over(under)];
+        let way = |doc: &mut Self, id: NodeId, bare: bool| -> Result<Vec3> {
+            // A frame is a bar, and is held by the nearest of it.
+            let to = if bare {
+                doc.bounds(id)?.center()
+            } else {
+                let c = joint.at;
+                nearest(doc.mesh(id)?, c).unwrap_or(c)
+            };
+            (to - c).normalize(doc.tolerance().linear).ok_or_else(|| {
+                KernelError::Degenerate("the ball is in the middle of the part").into()
+            })
         };
-        let (to_ball, to_socket) = (way(self, on)?, way(self, under)?);
+        let to_ball = way(self, on, worn[0].is_empty())?;
+        let to_socket = way(self, under, worn[1].is_empty())?;
         // How far the part is from the middle of the ball, if that is outside
         // it: what holds the ball has to get there.
         let away = |doc: &mut Self, id: NodeId, along: Vec3| -> Result<f64> {
@@ -239,6 +180,12 @@ impl<K: GeometryKernel> Document<K> {
         };
         let (ball_gap, socket_gap) = (away(self, on, to_ball)?, away(self, under, to_socket)?);
         let (a, b) = (self.node(on)?.body, self.node(under)?.body);
+        let mut over = Vec::new();
+        for (ids, mine) in worn.iter().zip([true, false]) {
+            for &id in ids {
+                over.push((id, self.node(id)?.body, mine));
+            }
+        }
         let tolerance = self.tolerance();
         let mut bench = Bench {
             kernel: self.kernel_mut(),
@@ -249,17 +196,30 @@ impl<K: GeometryKernel> Document<K> {
         let off = |way, gap| Off { way, gap };
         let both = with_ball(&mut bench, a, off(to_ball, ball_gap), joint).and_then(|ball| {
             let under = off(to_socket, socket_gap);
-            Ok((ball, with_socket(&mut bench, b, under, to_ball, joint)?))
+            let socket = with_socket(&mut bench, b, under, to_ball, joint)?;
+            let mut open = Vec::new();
+            for (id, body, mine) in over {
+                let (off, holds, other) = if mine {
+                    (off(to_ball, ball_gap), joint.radius * 0.5, to_socket)
+                } else {
+                    (under, joint.radius, to_ball)
+                };
+                open.push((id, opened(&mut bench, body, off, holds, other, joint)?));
+            }
+            Ok((ball, socket, open))
         });
         // Whether it came to anything or not, so that they can be let go of.
         for body in bench.made {
             self.track(body);
         }
-        let (with_ball, with_socket) = both?;
+        let (with_ball, with_socket, open) = both?;
 
         self.begin_transaction("Ball joint");
         self.remake(on, "Ball", with_ball);
         self.remake(under, "Socket", with_socket);
+        for (id, body) in open {
+            self.remake(id, "Armour", body);
+        }
         self.commit_transaction();
         Ok(())
     }

@@ -92,6 +92,22 @@ impl Shaping {
 
 const FLIP: Vec3 = Vec3::new(-1.0, 1.0, 1.0);
 
+/// A circle lying on a surface.
+pub(super) fn ring(at: Vec3, facing: Vec3, radius: f64) -> Option<Vec<Vec3>> {
+    let side = if facing.z.abs() < 0.9 {
+        Vec3::Z
+    } else {
+        Vec3::X
+    };
+    let u = facing.cross(side).normalize(0.0)?;
+    let v = facing.cross(u);
+    let on = |i: i32| {
+        let (sin, cos) = (f64::from(i) / 32.0 * core::f64::consts::TAU).sin_cos();
+        at + (u * cos + v * sin) * radius
+    };
+    Some((0..=32).map(on).collect())
+}
+
 impl<K: GeometryKernel> Editor<K> {
     pub fn shape_place(&self) -> Mat4 {
         self.shaping.place
@@ -149,21 +165,7 @@ impl<K: GeometryKernel> Editor<K> {
     pub fn brush_ring(&self) -> Option<Vec<Vec3>> {
         self.sections.as_ref()?;
         let (at, facing) = self.shaping.under?;
-        let side = if facing.z.abs() < 0.9 {
-            Vec3::Z
-        } else {
-            Vec3::X
-        };
-        let u = facing.cross(side).normalize(0.0)?;
-        let v = facing.cross(u);
-        Some(
-            (0..=32)
-                .map(|i| {
-                    let (sin, cos) = (f64::from(i) / 32.0 * core::f64::consts::TAU).sin_cos();
-                    at + (u * cos + v * sin) * self.brush.size
-                })
-                .collect(),
-        )
+        ring(at, facing, self.brush.size)
     }
 
     /// The shape as triangles, in the document's axes, while there is one.
