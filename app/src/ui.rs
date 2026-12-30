@@ -19,7 +19,7 @@ use egui::{Color32, Modifiers, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, ve
 use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
-use crate::editor::{Axis, Command, Editor, Kind, SelectionMode, ViewDirection};
+use crate::editor::{Axis, Command, Editor, Jointing, Kind, SelectionMode, ViewDirection};
 use crate::shell::execute_command;
 use w3d_core::sections::Sections;
 
@@ -926,6 +926,17 @@ fn file_menu<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
                 ui.close();
             }
         }
+        ui.separator();
+        // Triangles, which every backend has: nothing to ask for.
+        for (name, plate) in [
+            ("Export 3MF to print…", true),
+            ("Export 3MF as it stands…", false),
+        ] {
+            if ui.add(egui::Button::new(name).frame(false)).clicked() {
+                execute_command(editor, Command::Export3mf { plate });
+                ui.close();
+            }
+        }
     });
 }
 
@@ -1348,6 +1359,10 @@ fn inspector<K: GeometryKernel + Default>(
     screen: Rect,
     editor: &mut Editor<K>,
 ) {
+    if let Some(made) = editor.jointing().copied() {
+        joint_card(ctx, screen, editor, made);
+        return;
+    }
     if let Some(sections) = editor.sections().cloned() {
         sections_card(ctx, screen, editor, sections);
         return;
@@ -1469,6 +1484,70 @@ fn sections_card<K: GeometryKernel + Default>(
     }
 }
 
+/// How large a ball joint is and how tight, while it is being placed.
+fn joint_card<K: GeometryKernel + Default>(
+    ctx: &egui::Context,
+    screen: Rect,
+    editor: &mut Editor<K>,
+    made: Jointing,
+) {
+    let mut joint = made.joint;
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    floating(ctx, "w3d_joint", at, egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(356.0);
+        heading(ui, "Ball joint");
+        ui.horizontal(|ui| {
+            let (on, under) = (editor.name_of(made.on), editor.name_of(made.under));
+            ui.label(format!("Ball on {on}, socket on {under}"));
+            if ui.button("Swap").clicked() {
+                execute_command(editor, Command::SwapJoint);
+            }
+        });
+        ui.spacing_mut().slider_width = 200.0;
+        let tight = joint.fit / joint.radius;
+        let mut across = joint.radius * 2.0;
+        ui.add(
+            egui::Slider::new(&mut across, made.largest / 5.0..=made.largest * 2.0)
+                .custom_formatter(|v, _| shown(v))
+                .text("Ball size"),
+        );
+        // A larger ball is gripped by as much more.
+        if across != joint.radius * 2.0 {
+            joint.radius = across / 2.0;
+            joint.fit = tight * joint.radius;
+        }
+        let most = (joint.radius * 0.25 * 100.0).ceil() / 100.0;
+        ui.add(
+            egui::Slider::new(&mut joint.fit, -most..=most)
+                .custom_formatter(|v, _| format!("{v:.2}"))
+                .text("Fit"),
+        )
+        .on_hover_text("How much wider the socket is than the ball. Less than nothing grips.");
+        ui.label(muted(if joint.fit < 0.0 {
+            "Grips: it holds a pose once pressed together"
+        } else {
+            "Loose: it turns freely and holds nothing"
+        }));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if action(ui, CHECK, "Make joint", "Ctrl Enter").clicked() {
+                execute_command(editor, Command::FinishJoint);
+            }
+            if action(ui, CLOSE, "Cancel joint", "Esc").clicked() {
+                execute_command(editor, Command::CancelJoint);
+            }
+        });
+    });
+    if joint != made.joint && editor.jointing().is_some() {
+        execute_command(editor, Command::SetJoint(joint));
+    }
+    if editor.jointing().is_some()
+        && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, egui::Key::Enter))
+    {
+        execute_command(editor, Command::FinishJoint);
+    }
+}
+
 /// Every section as numbers, for a shape that is known and not felt for.
 fn numbers_table(ui: &mut Ui, screen: Rect, made: &mut Sections) {
     const COLUMNS: [&str; 5] = ["Height", "Width", "Depth", "Right", "Back"];
@@ -1551,8 +1630,19 @@ fn brush_row<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     let mut brush = before;
     ui.horizontal(|ui| {
         for (name, kind, does) in [
+            (
+                "Outline",
+                Kind::Outline,
+                "Drag sideways for wider or narrower there, up or down for longer or shorter",
+            ),
             ("Build", Kind::Build, "Pull out where the pointer passes"),
-            ("Move", Kind::Move, "Take hold of the shape and drag it"),
+            (
+                "Move",
+                Kind::Move,
+                "Drag the surface, or drag an end to make it longer or lean",
+            ),
+            ("Place", Kind::Place, "Take the whole shape somewhere else"),
+            ("Scale", Kind::Scale, "Drag up for larger, down for smaller"),
         ] {
             if ui
                 .selectable_label(brush.kind == kind, name)
@@ -1767,8 +1857,21 @@ fn bottom_bar<K: GeometryKernel + Default>(
 
 fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if editor.sections().is_some() {
+        let does = match editor.brush().kind {
+            Kind::Outline => "sideways for wider, up or down for longer",
+            Kind::Build => "pull out · Alt: push in",
+            Kind::Move => "pull · Drag an end: longer or shorter",
+            Kind::Place => "take it somewhere else",
+            Kind::Scale => "up is larger, down is smaller",
+        };
+        ui.label(muted(format!(
+            "Drag on the shape: {does} · Shift: smooth · Beside it: turn the view"
+        )));
+        return;
+    }
+    if editor.jointing().is_some() {
         ui.label(muted(
-            "Drag on the shape: pull · Alt: push in · Shift: smooth · Beside it: turn the view",
+            "Drag the ball to where it should turn · Beside it: turn the view",
         ));
         return;
     }
@@ -1832,6 +1935,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
             if action(ui, icon, name, key).clicked() {
                 execute_command(editor, Command::Boolean(op));
             }
+        }
+        if action(ui, JOINT, "Ball joint", "J").clicked() {
+            execute_command(editor, Command::StartJoint);
         }
         if icon_button(ui, RULER, "Measure distance", "", false).clicked() {
             execute_command(editor, Command::MeasureDistance);

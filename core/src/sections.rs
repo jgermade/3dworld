@@ -259,8 +259,10 @@ impl Sections {
     /// A ball to push and pull at.
     #[must_use]
     pub fn clay() -> Self {
-        let list = [-9.9, -9.3, -8.0, -5.0, 0.0, 5.0, 8.0, 9.3, 9.9]
-            .map(|height: f64| {
+        // Closer together towards the ends, where it closes.
+        let list = (-10..=10)
+            .map(|i| {
+                let height = 9.9 * (f64::from(i) * core::f64::consts::PI / 20.0).sin();
                 let across = 2.0 * (100.0 - height * height).sqrt();
                 Section {
                     height,
@@ -269,13 +271,103 @@ impl Sections {
                     ..Section::default()
                 }
             })
-            .to_vec();
+            .collect();
         Self {
             list,
             square: 0.0,
             faceted: false,
             bottom: 0.0,
             top: 0.0,
+        }
+    }
+
+    /// How high its middle is, and from its middle to either end.
+    fn span(&self) -> Option<(f64, f64)> {
+        let (low, high) = (self.list.first()?.height, self.list.last()?.height);
+        Some(((low + high) / 2.0, (high - low) / 2.0))
+    }
+
+    /// Takes the whole of it somewhere else.
+    pub fn shift(&mut self, by: Vec3) {
+        for s in &mut self.list {
+            s.height += by.z;
+            s.right += by.x;
+            s.back += by.y;
+        }
+    }
+
+    /// Makes the whole of it this many times as large, about its middle.
+    pub fn scale(&mut self, by: f64) {
+        let Some((middle, _)) = self.span() else {
+            return;
+        };
+        let about = self.middle();
+        for s in &mut self.list {
+            s.height = middle + (s.height - middle) * by;
+            s.width *= by;
+            s.depth *= by;
+            s.right = about.x + (s.right - about.x) * by;
+            s.back = about.y + (s.back - about.y) * by;
+            for p in &mut s.pulled {
+                *p *= by;
+            }
+        }
+        self.top *= by;
+        self.bottom *= by;
+    }
+
+    /// The middle of what it is made of.
+    pub fn middle(&self) -> Vec3 {
+        let (mut low, mut high) = (Vec3::ZERO, Vec3::ZERO);
+        for (i, s) in self.list.iter().enumerate() {
+            let p = Vec3::new(s.right, s.back, s.height);
+            if i == 0 {
+                (low, high) = (p, p);
+            }
+            low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
+            high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
+        }
+        (low + high) * 0.5
+    }
+
+    /// Which end a place is at, if it is at one: the top is `true`.
+    /// `up` is how much the surface there faces upwards, of 1.
+    pub fn end_at(&self, height: f64, up: f64) -> Option<bool> {
+        let (middle, half) = self.span()?;
+        let top = height > middle;
+        let out = (height - middle).abs() / half;
+        // What faces up near the top is the top, and so is all of its rim.
+        let faces = if top { up } else { -up };
+        (out > 0.94 || out > 0.5 && faces > 0.8).then_some(top)
+    }
+
+    /// Takes a place on it up or down, and the nearer end with it: the whole of
+    /// it longer or shorter from the other end.
+    pub fn lengthen(&mut self, touch: Touch) {
+        let Some((middle, half)) = self.span().filter(|s| s.1 > 0.0) else {
+            return;
+        };
+        let top = touch.at.z > middle;
+        // How far from the end that stays, as a part of the length.
+        let along = 0.5 + ((touch.at.z - middle).abs() / half).min(1.0) / 2.0;
+        self.stretch(top, Vec3::new(0.0, 0.0, touch.by.z / along));
+    }
+
+    /// Takes one end somewhere else and leaves the other where it is, with
+    /// what is between them following: longer, shorter or leaning.
+    pub fn stretch(&mut self, top: bool, by: Vec3) {
+        let Some((middle, half)) = self.span().filter(|s| s.1 > 0.0) else {
+            return;
+        };
+        let up = if top { 1.0 } else { -1.0 };
+        // Never through the other end.
+        let longer = (up * by.z).max(-1.8 * half);
+        let fixed = middle - up * half;
+        for s in &mut self.list {
+            let t = (s.height - fixed) * up / (2.0 * half);
+            s.height = fixed + up * t * (2.0 * half + longer);
+            s.right += by.x * t;
+            s.back += by.y * t;
         }
     }
 
@@ -401,6 +493,89 @@ impl Sections {
                     .map(|(t, f)| f[i][k] * (t.by.x * x + t.by.y * y) / out)
                     .sum();
                 s.pulled[k] = (s.pulled[k] + by / all.max(1.0)).max(out * (LEAST - 1.0));
+            }
+        }
+    }
+
+    /// How far a side reaches at a height, `way` being 1 or -1.
+    fn edge(&self, height: f64, axis: usize, way: f64) -> f64 {
+        let reach = |s: &Section| match axis {
+            0 => s.right * way + s.width / 2.0,
+            _ => s.back * way + s.depth / 2.0,
+        };
+        let above = self.list.partition_point(|s| s.height < height);
+        let b = &self.list[above.min(self.list.len() - 1)];
+        let a = &self.list[above.saturating_sub(1)];
+        let apart = b.height - a.height;
+        let t = if apart > 0.0 {
+            ((height - a.height) / apart).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        reach(a) + (reach(b) - reach(a)) * t
+    }
+
+    /// Takes a side of the outline out or in where it is held. The side is one
+    /// curve through every place in `held`, so it has no more bends in it than
+    /// it was given places. The other side stays, or with `both` goes as far
+    /// the other way.
+    pub fn widen(&mut self, held: &mut Held, touch: Touch, both: bool) {
+        let Some((middle, half)) = self.span().filter(|s| s.1 > 0.0) else {
+            return;
+        };
+        self.refine(middle, half, half / 3.0);
+        let (first, last) = (&self.list[0], &self.list[self.list.len() - 1]);
+        let ends = *held
+            .along
+            .get_or_insert([[first.right, first.back], [last.right, last.back]]);
+        let part = |height: f64| ((height - middle) / half + 1.0) / 2.0;
+        let line = |t: f64, axis: usize| ends[0][axis] + (ends[1][axis] - ends[0][axis]) * t;
+        let at = part(touch.at.z).clamp(0.0, 1.0);
+        for (axis, from, by) in [(0, touch.at.x, touch.by.x), (1, touch.at.y, touch.by.y)] {
+            if by == 0.0 {
+                continue;
+            }
+            // It is the edge that goes that far, wherever on that side it was
+            // pressed: from near the middle a little would be a lot.
+            let right = from > line(at, axis);
+            let way = if right { 1.0 } else { -1.0 };
+            let out = self.edge(touch.at.z, axis, way) - line(at, axis) * way;
+            if out <= 0.0 {
+                continue;
+            }
+            let pressed = right;
+            let more = (1.0 + by * way / out).max(LEAST).ln();
+            // Only left and right are each other's reflection.
+            for right in [false, true] {
+                if right != pressed && !(both && axis == 0) {
+                    continue;
+                }
+                let places = &mut held.sides[axis * 2 + usize::from(right)];
+                // Held by a tip alone, the whole side would follow the tip.
+                if places.is_empty() && (at - 0.5).abs() > 0.25 {
+                    places.push((0.5, 0.0));
+                }
+                let was = Curve::through(places);
+                let here = was.at(at) + more;
+                // Taken hold of again, near enough to where it was.
+                places.retain(|p| (p.0 - at).abs() > 0.08);
+                places.push((at, here));
+                places.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let now = Curve::through(places);
+                let way = if right { 1.0 } else { -1.0 };
+                for s in &mut self.list {
+                    let t = part(s.height);
+                    let (across, middle) = if axis == 0 {
+                        (&mut s.width, &mut s.right)
+                    } else {
+                        (&mut s.depth, &mut s.back)
+                    };
+                    let out = (*middle - line(t, axis)) * way + *across / 2.0;
+                    let more = out * ((now.at(t) - was.at(t)).clamp(-3.0, 3.0).exp() - 1.0);
+                    let wide = (*across + more).max(*across * LEAST);
+                    *middle += way * (wide - *across) / 2.0;
+                    *across = wide;
+                }
             }
         }
     }
@@ -555,6 +730,80 @@ fn curve(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: f64) -> Vec3 {
         * 0.5
 }
 
+/// Where the outline of a shape has been held, for the next place to be on one
+/// curve with them.
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    /// The line the sides are measured from, by its two ends.
+    along: Option<[[f64; 2]; 2]>,
+    /// Left, right, front and back: how far up, of 1, and how many times as far
+    /// out as it was, as a logarithm.
+    sides: [Vec<(f64, f64)>; 4],
+}
+
+/// The smoothest curve through some places, level where there is only one.
+struct Curve {
+    places: Vec<(f64, f64)>,
+    bends: Vec<f64>,
+}
+
+impl Curve {
+    /// A natural cubic spline.
+    fn through(places: &[(f64, f64)]) -> Self {
+        let n = places.len();
+        let mut bends = vec![0.0; n];
+        let mut over = vec![0.0; n];
+        for i in 1..n.saturating_sub(1) {
+            let [a, b, c] = [places[i - 1], places[i], places[i + 1]];
+            let share = (b.0 - a.0) / (c.0 - a.0);
+            let under = share * over[i - 1] + 2.0;
+            let turn = (c.1 - b.1) / (c.0 - b.0) - (b.1 - a.1) / (b.0 - a.0);
+            over[i] = (share - 1.0) / under;
+            bends[i] = (6.0 * turn / (c.0 - a.0) - share * bends[i - 1]) / under;
+        }
+        for i in (1..n.saturating_sub(1)).rev() {
+            bends[i] += over[i] * bends[i + 1];
+        }
+        Self {
+            places: places.to_vec(),
+            bends,
+        }
+    }
+
+    fn at(&self, t: f64) -> f64 {
+        let (Some(first), Some(last)) = (self.places.first(), self.places.last()) else {
+            return 0.0;
+        };
+        let n = self.places.len();
+        if n == 1 {
+            return first.1;
+        }
+        // Past the outer ones it goes on the way it was going, less and less.
+        const GOES_ON: f64 = 0.12;
+        for (end, i, out) in [(first, 0, -1.0), (last, n - 2, 1.0)] {
+            let past = (t - end.0) * out;
+            if past > 0.0 {
+                let gone = GOES_ON * (1.0 - (-past / GOES_ON).exp());
+                return end.1 + self.slope(i, end.0) * gone * out;
+            }
+        }
+        let i = (1..n - 1).take_while(|&i| self.places[i].0 <= t).count();
+        let ((x0, y0), (x1, y1)) = (self.places[i], self.places[i + 1]);
+        let wide = x1 - x0;
+        let (a, b) = ((x1 - t) / wide, (t - x0) / wide);
+        let bend = (a.powi(3) - a) * self.bends[i] + (b.powi(3) - b) * self.bends[i + 1];
+        a * y0 + b * y1 + bend * wide * wide / 6.0
+    }
+
+    fn slope(&self, i: usize, t: f64) -> f64 {
+        let ((x0, y0), (x1, y1)) = (self.places[i], self.places[i + 1]);
+        let wide = x1 - x0;
+        let (a, b) = ((x1 - t) / wide, (t - x0) / wide);
+        let bend = (3.0 * b * b - 1.0) * self.bends[i + 1] - (3.0 * a * a - 1.0) * self.bends[i];
+        (y1 - y0) / wide + bend * wide / 6.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,7 +866,6 @@ mod tests {
         let mut made = Sections::clay();
         let at = Vec3::new(10.0, 0.0, 0.0);
         made.ready(at, 4.0);
-        assert!(made.list.len() > 9, "{}", made.list.len());
         made.pull(
             &[Touch {
                 at,
@@ -628,8 +876,8 @@ mod tests {
         let (left, right) = width_at(&made, 0.0);
         assert!((right - 13.0).abs() < 0.2, "{right}");
         assert!((left + 10.0).abs() < 0.05, "{left}");
-        let far = width_at(&made, 9.3).1;
-        assert!((far - 3.68).abs() < 0.2, "{far}");
+        let far = width_at(&made, 9.0).1;
+        assert!((far - 4.36).abs() < 0.2, "{far}");
         assert_eq!(made.trouble(), None);
     }
 
@@ -696,6 +944,60 @@ mod tests {
             let was = ring.iter().fold(0.0, |r: f64, p| r.max(p.x));
             assert!((now - was).abs() < 0.45, "{was} {now} at {}", ring[0].z);
         }
+    }
+
+    #[test]
+    fn an_outline_goes_through_where_it_is_held_and_has_no_other_bends() {
+        // How far out the right side is at a height.
+        let edge = |of: &Sections, z: f64| {
+            let near = |s: &&Section| (s.height - z).abs();
+            let s = of.list.iter().min_by(|a, b| near(a).total_cmp(&near(b)));
+            s.map(|s| s.right + s.width / 2.0).unwrap()
+        };
+        for both in [false, true] {
+            let mut made = Sections::clay();
+            made.stretch(true, Vec3::new(0.0, 0.0, 40.0));
+            let mut held = Held::default();
+            let list = |of: &Sections| of.list.iter().map(|s| s.height).collect::<Vec<_>>();
+            // A calf: out near the top, in near the ankle.
+            for (up, by) in [(10, 4.0), (3, -2.0), (7, 1.0)] {
+                let z = list(&made)[up];
+                let was = edge(&made, z);
+                let (at, by) = (Vec3::new(was, 0.0, z), Vec3::new(by, 0.0, 0.0));
+                made.widen(&mut held, Touch { at, by }, both);
+                assert!((edge(&made, z) - was - by.x).abs() < 1.0e-9);
+            }
+            assert_eq!(made.trouble(), None);
+            // Three places held: at most one hollow between two swellings.
+            let out: Vec<_> = made.list.iter().map(|s| s.right + s.width / 2.0).collect();
+            let turns = out
+                .windows(3)
+                .filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0)
+                .count();
+            assert!(turns <= 3, "{out:?}");
+            for (s, was) in made.list.iter().zip(&Sections::clay().list) {
+                assert!((s.depth - was.depth).abs() < 1.0e-9 && s.back == 0.0);
+                let left = s.right - s.width / 2.0;
+                if both {
+                    assert!(s.right.abs() < 1.0e-9);
+                } else {
+                    assert!((left + was.width / 2.0).abs() < 1.0e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn held_by_its_tip_a_shape_stays_as_wide_in_the_middle() {
+        let mut made = Sections::clay();
+        let tip = made.list.len() - 4;
+        let (z, was) = (made.list[tip].height, made.list[tip].width);
+        // Pressed on the front, near the middle: it is the side that goes.
+        let at = Vec3::new(0.2, -was / 2.0, z);
+        let by = Vec3::new(3.0, 0.0, 0.0);
+        made.widen(&mut Held::default(), Touch { at, by }, true);
+        assert!((made.list[tip].width - was - 6.0).abs() < 1.0e-9);
+        assert!((width_at(&made, 0.0).1 - 10.0).abs() < 1.0e-9);
     }
 
     #[test]

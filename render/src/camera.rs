@@ -89,7 +89,12 @@ impl Camera {
     /// every scale — which is the only zoom that works in a document whose
     /// contents span four orders of magnitude.
     pub fn dolly(&mut self, factor: f64) {
-        self.distance = (self.distance * factor).max(1.0e-6);
+        let was = self.distance;
+        self.distance = (was * factor).max(1.0e-6);
+        // The depth range follows, as `fit` would have it from here. Left where
+        // it was, what was framed went behind the far plane and out of sight.
+        self.near *= self.distance / was;
+        self.far += (self.distance - was) * 4.0;
     }
 
     /// Frames `bounds` with a little air, and sets the depth range *from the
@@ -265,6 +270,25 @@ mod tests {
         let before = c.target;
         c.pan(10.0, 10.0, 0.0);
         assert_eq!(c.target, before, "a zero-height viewport must be a no-op");
+    }
+
+    #[test]
+    fn what_was_framed_is_still_in_the_depth_range_however_far_the_wheel_goes() {
+        let bounds = Aabb::new(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0));
+        for notch in [1.25, 0.8] {
+            let mut c = Camera::default();
+            c.fit(&bounds);
+            let radius = bounds.size().length() * 0.5;
+            for _ in 0..30 {
+                c.dolly(notch);
+                assert!(c.near > 0.0 && c.near < c.distance, "{c:?}");
+                assert!(c.far > c.distance + radius, "{c:?}");
+                assert!(
+                    c.distance < radius * 1.1 || c.near < c.distance - radius,
+                    "{c:?}"
+                );
+            }
+        }
     }
 
     /// The scale-free property: a wheel notch is the same proportion of the

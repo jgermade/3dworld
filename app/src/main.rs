@@ -21,6 +21,7 @@ fn main() -> std::process::ExitCode {
             "--save-as" => options.save_as = args.next().map(Into::into),
             "--import-step" => options.import_step = args.next().map(Into::into),
             "--export-step" => options.export_step = args.next().map(Into::into),
+            "--export-3mf" => options.export_3mf = args.next().map(Into::into),
             "--ui-map" => options.ui_map = args.next().map(Into::into),
             "--test-pick-face" => options.test_pick_face = true,
             "--test-pick-edge" => options.test_pick_edge = true,
@@ -49,6 +50,7 @@ fn main() -> std::process::ExitCode {
                      --open FILE reads a .w3d · --save-as FILE writes one\n\
                      --import-step FILE adds the solids in a STEP file\n\
                      --export-step FILE writes the document as STEP\n\
+                     --export-3mf FILE writes it as 3MF, laid out to print\n\
                      \n\
                      STEP needs a kernel that does it: build with --features occt."
                 );

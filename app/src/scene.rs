@@ -93,6 +93,8 @@ impl Scene {
         let mut failures = Vec::new();
         let live: Vec<(NodeId, u32)> = doc
             .nodes()
+            // A group has nothing of its own to draw.
+            .filter(|(_, node)| node.body != w3d_core::document::GROUP_BODY)
             .map(|(id, node)| (id, node.body.raw()))
             .collect();
 

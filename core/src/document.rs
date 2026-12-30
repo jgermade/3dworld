@@ -519,7 +519,7 @@ impl<K: GeometryKernel> Document<K> {
         (id, node)
     }
 
-    fn track(&mut self, body: Body) -> Body {
+    pub(crate) fn track(&mut self, body: Body) -> Body {
         self.created.push(body);
         body
     }
@@ -1181,6 +1181,24 @@ impl<K: GeometryKernel> Document<K> {
         }
         self.history.commit();
         Ok(roots)
+    }
+
+    pub(crate) fn kernel_mut(&mut self) -> &mut K {
+        &mut self.kernel
+    }
+
+    /// Another solid in the place of a node's, which is then not the shape it
+    /// was made from.
+    pub(crate) fn remake(&mut self, id: NodeId, label: &'static str, body: Body) {
+        let Ok(before) = self.node(id).cloned() else {
+            return;
+        };
+        let after = Node {
+            body,
+            shape: None,
+            ..before.clone()
+        };
+        self.replace(id, label, before, after);
     }
 
     fn replace(&mut self, id: NodeId, label: &'static str, before: Node, after: Node) {

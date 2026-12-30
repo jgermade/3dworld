@@ -9,14 +9,22 @@
 use super::{Drag, Editor};
 use w3d_core::NodeId;
 use w3d_core::kernel::{Aabb, GeometryKernel, Mat4, Mesh, Vec3};
-use w3d_core::sections::{Sections, Shape, Touch};
+use w3d_core::sections::{Held, Sections, Shape, Touch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// Sideways, the shape gets wider or narrower there, its side one curve
+    /// through every place that was held; up or down, longer or shorter.
+    Outline,
     /// Adds a little wherever it passes; `Alt` takes away.
     Build,
     /// Takes hold where it is pressed, and what it holds follows the pointer.
+    /// By one end it makes the shape longer, shorter or leaning.
     Move,
+    /// Takes the whole shape somewhere else.
+    Place,
+    /// Up makes the whole of it larger, down smaller.
+    Scale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,7 +44,9 @@ pub(super) struct Shaping {
     pub place: Mat4,
     inwards: Mat4,
     /// The sections as they were before each stroke, to go back to.
-    pub before: Vec<Sections>,
+    pub before: Vec<(Sections, Held)>,
+    /// Where its outline has been held since something else changed it.
+    held: Held,
     stroke: Option<Stroke>,
     /// Where the pointer is on the surface, and which way that faces.
     pub under: Option<(Vec3, Vec3)>,
@@ -46,8 +56,11 @@ pub(super) struct Shaping {
 struct Stroke {
     /// Where the brush last touched, or took hold.
     at: Vec3,
-    /// For [`Kind::Move`]: the sections it took hold of.
-    held: Sections,
+    /// What the drags that are measured from their start began with.
+    held: (Sections, Held),
+    start: (f64, f64),
+    /// The end it took hold of, the top being `true`.
+    end: Option<bool>,
 }
 
 impl Shaping {
@@ -57,6 +70,7 @@ impl Shaping {
             place: Mat4::IDENTITY,
             inwards: Mat4::IDENTITY,
             before: Vec::new(),
+            held: Held::default(),
             stroke: None,
             under: None,
         }
@@ -85,6 +99,34 @@ impl<K: GeometryKernel> Editor<K> {
 
     pub fn brush(&self) -> Brush {
         self.brush
+    }
+
+    /// A ball beside what there is, of a size to be a part of it, and in sight.
+    pub(super) fn clay_to_hand(&mut self) -> Sections {
+        let mut sections = Sections::clay();
+        let all = self.doc.visible_bounds();
+        if all.is_empty() {
+            return sections;
+        }
+        let size = all.size();
+        let part = size.x.max(size.y).max(size.z) / 12.0;
+        sections.scale(part / 10.0);
+        self.brush.size = part / 2.0;
+        // The right hand of a figure that faces the front, which is the side
+        // that is named `_l`.
+        // Level with what is looked at, so that the view can stay and a foot
+        // that points forwards does not put a head in front of its neck.
+        let looked_at = self.camera.target;
+        let at = Vec3::new(all.max.x + part * 1.5, looked_at.y, looked_at.z);
+        sections.shift(at);
+        let depth = (looked_at - self.camera.eye()).length();
+        let half = depth * (self.camera.fov_y * 0.5).tan();
+        if (at - looked_at).length() + part > half {
+            let mut both = all;
+            both.expand(at + Vec3::new(part, part, part));
+            self.camera.fit(&both);
+        }
+        sections
     }
 
     pub fn numbers(&self) -> bool {
@@ -128,6 +170,22 @@ impl<K: GeometryKernel> Editor<K> {
     pub fn shape_mesh(&self) -> Option<Mesh> {
         let sections = self.sections.as_ref().filter(|s| s.trouble().is_none())?;
         Some(mesh_of(&sections.net(), &self.shaping.place))
+    }
+
+    /// What is drawn: the shape, and the one that will be opposite it.
+    pub fn shape_shown(&self) -> Option<Mesh> {
+        let mut mesh = self.shape_mesh()?;
+        let sections = self.sections.as_ref()?;
+        if self.symmetry && !crosses(sections, &self.shaping.place) {
+            let flip = Mat4::from_scale(FLIP);
+            let other = mesh_of(&sections.net(), &flip.mul(&self.shaping.place));
+            let first = mesh.positions.len() as u32;
+            mesh.positions.extend(other.positions);
+            mesh.normals.extend(other.normals);
+            mesh.indices.extend(other.indices.iter().map(|i| i + first));
+            mesh.face_of_triangle.extend(other.face_of_triangle);
+        }
+        Some(mesh)
     }
 
     /// Where the shape is under the pointer, or just beside it: an outline is
@@ -195,20 +253,41 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(sections) = &mut self.sections else {
             return false;
         };
-        self.shaping.before.push(sections.clone());
-        for at in across(self.symmetry, at) {
-            sections.ready(self.shaping.inwards.transform_point(at), self.brush.size);
+        let as_it_was = (sections.clone(), self.shaping.held.clone());
+        self.shaping.before.push(as_it_was);
+        let outline = self.brush.kind == Kind::Outline && !drag.additive;
+        if !outline {
+            self.shaping.held = Held::default();
+        }
+        let pulls = drag.additive || !matches!(self.brush.kind, Kind::Place | Kind::Scale);
+        let end = (self.brush.kind == Kind::Move && !drag.additive)
+            .then(|| {
+                let to = &self.shaping.inwards;
+                let up = to.transform_vector(facing).normalize(0.0)?.z;
+                sections.end_at(to.transform_point(at).z, up)
+            })
+            .flatten();
+        let both = self.symmetry && crosses(sections, &self.shaping.place);
+        if pulls && !outline && end.is_none() {
+            for at in across(both, at) {
+                sections.ready(self.shaping.inwards.transform_point(at), self.brush.size);
+            }
         }
         self.shaping.stroke = Some(Stroke {
             at,
-            held: sections.clone(),
+            held: (sections.clone(), self.shaping.held.clone()),
+            start: drag.start,
+            end,
         });
         if self.brush.kind == Kind::Build || drag.additive {
             self.dab(at, facing, drag.additive, drag.alt);
         }
         self.status = String::from(match (drag.additive, drag.alt, self.brush.kind) {
             (true, _, _) => "smoothing",
-            (_, _, Kind::Move) => "moving",
+            (_, _, Kind::Move) if end.is_some() => "stretching",
+            (_, _, Kind::Outline) => "sideways for wider, up or down for longer",
+            (_, _, Kind::Move | Kind::Place) => "moving",
+            (_, _, Kind::Scale) => "up is larger, down is smaller",
             (_, true, Kind::Build) => "pushing in",
             (_, false, Kind::Build) => "pulling out",
         });
@@ -219,15 +298,16 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(sections) = &mut self.sections else {
             return;
         };
+        let both = self.symmetry && crosses(sections, &self.shaping.place);
         let to = &self.shaping.inwards;
         let strength = self.brush.strength / 100.0;
         if smooth {
-            let places = across(self.symmetry, at).map(|p| to.transform_point(p));
+            let places = across(both, at).map(|p| to.transform_point(p));
             sections.smooth(&places.collect::<Vec<_>>(), self.brush.size, strength);
             return;
         }
         let by = facing * (self.brush.size * 0.25 * strength * if inwards { -1.0 } else { 1.0 });
-        let touches: Vec<_> = across(self.symmetry, at)
+        let touches: Vec<_> = across(both, at)
             .zip(across_way(by))
             .map(|(at, by)| Touch {
                 at: to.transform_point(at),
@@ -242,28 +322,70 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(stroke) = self.shaping.stroke.clone() else {
             return;
         };
-        if self.brush.kind == Kind::Move && !smooth {
-            // Across the view, at the depth it was taken hold of.
-            let Some((from, along)) = self.ray_at(x, y) else {
+        if self.brush.kind != Kind::Build && !smooth {
+            // From where it was pressed and not from where it met the shape,
+            // which is a little further in when it was pressed beside it.
+            let (Some(start), Some(now)) = (
+                self.across_view(stroke.start, stroke.at),
+                self.across_view((x, y), stroke.at),
+            ) else {
                 return;
             };
-            let Some(ahead) = (self.camera.target - self.camera.eye()).normalize(0.0) else {
-                return;
-            };
-            let far = (stroke.at - from).dot(ahead) / along.dot(ahead);
-            let by = from + along * far - stroke.at;
+            let mut by = now - start;
             let to = &self.shaping.inwards;
-            let touches: Vec<_> = across(self.symmetry, stroke.at)
+            let (mut sections, held) = stroke.held;
+            let both = self.symmetry && crosses(&sections, &self.shaping.place);
+            if self.brush.kind == Kind::Scale {
+                sections.scale(((stroke.start.1 - y) / 200.0).exp());
+                self.sections = Some(sections);
+                self.shaping.under = None;
+                return;
+            }
+            if self.brush.kind == Kind::Place {
+                sections.shift(to.transform_vector(by));
+                if self.symmetry {
+                    self.settle_in_the_middle(&mut sections);
+                }
+                self.sections = Some(sections);
+                self.shaping.under = None;
+                return;
+            }
+            if let Some(top) = stroke.end {
+                if both {
+                    by.x = 0.0;
+                }
+                sections.stretch(top, to.transform_vector(by));
+                self.sections = Some(sections);
+                self.shaping.under = None;
+                return;
+            }
+            if self.brush.kind == Kind::Outline {
+                let touch = Touch {
+                    at: to.transform_point(stroke.at),
+                    by: to.transform_vector(by),
+                };
+                if touch.by.z.abs() > touch.by.x.hypot(touch.by.y) {
+                    sections.lengthen(touch);
+                    self.shaping.held = held;
+                } else {
+                    self.shaping.held = held;
+                    sections.widen(&mut self.shaping.held, touch, both);
+                }
+                self.sections = Some(sections);
+                self.shaping.under = None;
+                return;
+            }
+            let touches: Vec<_> = across(both, stroke.at)
                 .zip(across_way(by))
                 .map(|(at, by)| Touch {
                     at: to.transform_point(at),
                     by: to.transform_vector(by),
                 })
                 .collect();
-            let mut sections = stroke.held;
             sections.pull(&touches, self.brush.size);
             self.sections = Some(sections);
-            self.shaping.under = Some((stroke.at + by, ahead * -1.0));
+            let back = (self.camera.eye() - self.camera.target).normalize(0.0);
+            self.shaping.under = back.map(|back| (stroke.at + by, back));
             return;
         }
         self.hover_shape(x, y);
@@ -289,6 +411,18 @@ impl<K: GeometryKernel> Editor<K> {
         }
     }
 
+    /// With symmetry on, a shape dropped nearly in the middle is meant to be in
+    /// it: a tenth of its width is nearly.
+    fn settle_in_the_middle(&self, sections: &mut Sections) {
+        let place = &self.shaping.place;
+        let (low, high) = sideways(sections, place);
+        let off = (low + high) / 2.0;
+        if off.abs() < (high - low) * 0.1 {
+            let by = Vec3::new(-off, 0.0, 0.0);
+            sections.shift(self.shaping.inwards.transform_vector(by));
+        }
+    }
+
     /// The button came up. `true` when it ended a stroke.
     pub(super) fn end_stroke(&mut self) -> bool {
         self.shaping.stroke.take().is_some()
@@ -297,10 +431,31 @@ impl<K: GeometryKernel> Editor<K> {
     /// Takes back the last stroke. `None` when there is none.
     pub(super) fn unstroke(&mut self) -> Option<()> {
         self.sections.as_ref()?;
-        self.sections = Some(self.shaping.before.pop()?);
+        let (sections, held) = self.shaping.before.pop()?;
+        self.sections = Some(sections);
+        self.shaping.held = held;
         self.shaping.stroke = None;
         Some(())
     }
+}
+
+/// How far left and right it reaches in the document.
+fn sideways(sections: &Sections, place: &Mat4) -> (f64, f64) {
+    sections
+        .net()
+        .iter()
+        .flatten()
+        .map(|&p| place.transform_point(p).x)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+            (a.min(x), b.max(x))
+        })
+}
+
+/// Whether it is in the middle, and so symmetrical in itself. One wholly to a
+/// side is followed by another opposite.
+fn crosses(sections: &Sections, place: &Mat4) -> bool {
+    let (low, high) = sideways(sections, place);
+    low < 0.0 && high > 0.0
 }
 
 /// A place, and with symmetry its reflection.

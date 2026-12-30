@@ -7,7 +7,7 @@
 //! never crashing, panicking, or corrupting memory.
 
 use w3d_core::Document;
-use w3d_core::kernel::{BooleanOp, Mat4, Vec3};
+use w3d_core::kernel::{BooleanOp, GeometryKernel, Mat4, Quality, Tolerance, Vec3};
 use w3d_kernel_occt::OcctKernel;
 
 #[test]
@@ -186,4 +186,18 @@ fn sweep_and_loft_degenerate_and_valid_inputs() {
     ];
     let lofted = d.add_loft("Lofted", &profiles, &planes).unwrap();
     assert!(d.bounds(lofted).unwrap().size().z > 0.0);
+}
+
+#[test]
+fn what_two_solids_apart_have_in_common_has_an_empty_mesh() {
+    let mut k = OcctKernel::new();
+    let one = k.create_box(Vec3::new(1.0, 1.0, 1.0)).unwrap();
+    let far = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0));
+    let other = k.transform(one, &far).unwrap();
+    let tolerance = Tolerance::new(1.0e-6, 1.0e-6);
+    // Refusing to make it is an answer as well. Reading from null is not.
+    if let Ok(both) = k.boolean(BooleanOp::Intersection, one, other, tolerance) {
+        let mesh = k.tessellate(both, Quality::new(0.1, 0.5)).unwrap();
+        assert!(mesh.indices.is_empty() && mesh.positions.is_empty());
+    }
 }

@@ -674,9 +674,10 @@ impl GeometryKernel for OcctKernel {
             body,
         )?;
 
-        // SAFETY: on OK the shim guarantees each pointer is non-null and valid
-        // for the length it reported, until `w3d_occt_mesh_free`. Everything is
-        // copied before that call, so no borrowed memory escapes this function.
+        // SAFETY: on OK each pointer is valid for the length the shim reported
+        // until `w3d_occt_mesh_free`, and may be null where that is zero: what
+        // two solids that only just miss have in common has no triangles.
+        // Everything is copied before that call.
         let mesh = unsafe {
             let verts = raw.vertex_count as usize;
             let tris = raw.triangle_count as usize;
@@ -685,19 +686,11 @@ impl GeometryKernel for OcctKernel {
             Mesh {
                 positions: chunks3(raw.positions, verts),
                 normals: chunks3(raw.normals, verts),
-                indices: core::slice::from_raw_parts(raw.indices, tris * 3).to_vec(),
-                face_of_triangle: core::slice::from_raw_parts(raw.face_of_triangle, tris).to_vec(),
+                indices: copied(raw.indices, tris * 3),
+                face_of_triangle: copied(raw.face_of_triangle, tris),
                 line_positions: chunks3(raw.line_positions, line_verts),
-                line_indices: if line_segs > 0 && !raw.line_indices.is_null() {
-                    core::slice::from_raw_parts(raw.line_indices, line_segs * 2).to_vec()
-                } else {
-                    Vec::new()
-                },
-                edge_of_line: if line_segs > 0 && !raw.edge_of_line.is_null() {
-                    core::slice::from_raw_parts(raw.edge_of_line, line_segs).to_vec()
-                } else {
-                    Vec::new()
-                },
+                line_indices: copied(raw.line_indices, line_segs * 2),
+                edge_of_line: copied(raw.edge_of_line, line_segs),
             }
         };
         unsafe { w3d_occt_mesh_free(&mut raw) };
@@ -872,6 +865,15 @@ unsafe fn indices(array: *const u32, count: u32) -> Vec<Option<usize>> {
             }
         })
         .collect()
+}
+
+/// SAFETY: `ptr` must be null, or valid for `count` of them.
+unsafe fn copied(ptr: *const u32, count: usize) -> Vec<u32> {
+    // A slice may not start at null, not even an empty one.
+    if ptr.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { core::slice::from_raw_parts(ptr, count) }.to_vec()
 }
 
 /// SAFETY: `ptr` must be valid for `count * 3` floats.

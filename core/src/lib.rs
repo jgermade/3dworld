@@ -6,6 +6,7 @@
 //! and no `.wasm` anywhere.
 
 pub mod arena;
+pub mod ball;
 pub mod document;
 pub mod face;
 pub mod history;
@@ -13,6 +14,7 @@ pub mod joint;
 pub mod sections;
 
 pub use arena::{Arena, Id};
+pub use ball::BallJoint;
 pub use document::{
     Document, DocumentError, Loaded, LoadedNode, Node, NodeId, PushPull, Uid, Unit,
 };

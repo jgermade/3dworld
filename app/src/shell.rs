@@ -50,6 +50,8 @@ pub struct Options {
     /// headless half of the export button, and what makes a STEP file
     /// something a test can produce and read back.
     pub export_step: Option<std::path::PathBuf>,
+    /// The same for 3MF, laid out to print.
+    pub export_3mf: Option<std::path::PathBuf>,
     /// Save here once the startup commands have run, then carry on. Exists so
     /// that a headless run can produce a file to check.
     pub save_as: Option<std::path::PathBuf>,
@@ -284,6 +286,18 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             }
         }
 
+        if let Some(path) = self.options.export_3mf.clone() {
+            match editor.export_3mf(true, Some(path)) {
+                Ok(message) => println!("{message}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    self.exit_code = 1;
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
         self.live = Some(Live {
             window,
             gpu,
@@ -501,6 +515,14 @@ pub(crate) fn execute_command<K: GeometryKernel + Default>(
                 editor.run(Command::ImportStepPath(path));
             }
         }
+        Command::Export3mf { plate } => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("3MF File (*.3mf)", &["3mf"])
+                .save_file()
+            {
+                editor.run(Command::Export3mfPath { plate, path });
+            }
+        }
         Command::ExportStep => {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("STEP File (*.step, *.stp)", &["step", "stp"])
@@ -548,6 +570,7 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("n", false, _) => Some(Command::StartSections),
             ("e", false, _) => Some(Command::Sculpt),
             ("x", false, _) => Some(Command::ToggleSymmetry),
+            ("j", false, _) => Some(Command::StartJoint),
             ("[", false, _) => Some(Command::ScaleBrush(0.8)),
             ("]", false, _) => Some(Command::ScaleBrush(1.25)),
             ("k", false, _) => Some(Command::SelectSameColor),
@@ -701,7 +724,7 @@ impl<K: GeometryKernel + Default> Live<K> {
         self.scene.update_shape(
             &self.gpu.device,
             self.gpu.capabilities.max_buffer_size,
-            self.editor.shape_mesh(),
+            self.editor.shape_shown(),
         );
         let hover = self.editor.hovered_edge();
         let hover_edge = hover.hit().map(|(_, _, p0, p1)| (p0, p1, hover.is_near()));
@@ -1117,7 +1140,9 @@ fn chrome<K: GeometryKernel + Default>(
         // Faint, because they are drawn over the shape and not on it.
         let stroke = egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.35));
         let place = editor.shape_place();
-        for wire in sections.wires() {
+        // They are what the table has. By hand they are only lines over the edge
+        // that is being looked at.
+        for wire in sections.wires().iter().filter(|_| editor.numbers()) {
             let on_screen: Vec<_> = wire
                 .iter()
                 .filter_map(|&p| project_3d(place.transform_point(p)))
@@ -1129,6 +1154,17 @@ fn chrome<K: GeometryKernel + Default>(
             root.painter()
                 .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
         }
+    }
+
+    // 4.7. The ball joint that is being placed, over the parts it is inside.
+    for (i, ring) in editor.joint_rings().iter().enumerate() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        let stroke = match i % 4 {
+            0 => egui::Stroke::new(2.5, ui::MARK),
+            3 => egui::Stroke::new(2.0, egui::Color32::WHITE),
+            _ => egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.6)),
+        };
+        root.painter().line(on_screen, stroke);
     }
 
     // ---- 5. The manipulators --------------------------------------------
@@ -1334,7 +1370,7 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
         }
-    } else if editor.sections().is_some() {
+    } else if editor.sections().is_some() || editor.jointing().is_some() {
         // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {
         let centre = bounds.center();

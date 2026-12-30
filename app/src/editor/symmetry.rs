@@ -26,7 +26,7 @@ impl<K: GeometryKernel> Editor<K> {
             .map(|(id, _)| id)
     }
 
-    fn twin(&self, id: NodeId) -> Option<NodeId> {
+    pub(super) fn twin(&self, id: NodeId) -> Option<NodeId> {
         let node = self.doc.node(id).ok()?;
         self.named(&other_side(&node.name), node.is_group(), id)
     }
