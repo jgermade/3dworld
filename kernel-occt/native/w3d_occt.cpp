@@ -1429,8 +1429,10 @@ Place place_of(const gp_Pnt &p) {
 }
 
 /// The points each loop of a face goes through, as its neighbours have them.
-/// Empty when they are not to be had.
-std::vector<std::vector<gp_Pnt>> loops_of(const TopoDS_Face &face) {
+/// Empty when they are not to be had. `beside` has the faces of this solid at
+/// each edge: a cut leaves edges that other solids have too, meshed otherwise.
+std::vector<std::vector<gp_Pnt>>
+loops_of(const TopoDS_Face &face, const TopTools_IndexedDataMapOfShapeListOfShape &beside) {
   std::vector<std::vector<gp_Pnt>> loops;
   const TopoDS_Face ahead = TopoDS::Face(face.Oriented(TopAbs_FORWARD));
   for (TopExp_Explorer w(ahead, TopAbs_WIRE); w.More(); w.Next()) {
@@ -1444,8 +1446,23 @@ std::vector<std::vector<gp_Pnt>> loops_of(const TopoDS_Face &face) {
       TopLoc_Location loc;
       Handle(Poly_Triangulation) tri;
       Handle(Poly_PolygonOnTriangulation) poly;
-      BRep_Tool::PolygonOnTriangulation(e.Current(), poly, tri, loc);
-      if (poly.IsNull() || tri.IsNull()) {
+      const auto look = [&](const TopoDS_Face &from) {
+        tri = BRep_Tool::Triangulation(from, loc);
+        if (!tri.IsNull()) {
+          poly = BRep_Tool::PolygonOnTriangulation(e.Current(), tri, loc);
+        }
+      };
+      if (const TopTools_ListOfShape *faces = beside.Seek(e.Current())) {
+        for (TopTools_ListIteratorOfListOfShape f(*faces); f.More() && poly.IsNull(); f.Next()) {
+          if (!f.Value().IsSame(face)) {
+            look(TopoDS::Face(f.Value()));
+          }
+        }
+      }
+      if (poly.IsNull()) {
+        look(face);
+      }
+      if (poly.IsNull()) {
         return {};
       }
       const int n = poly->NbNodes();
@@ -1680,6 +1697,8 @@ int32_t w3d_occt_tessellate(W3dOcctContext *ctx, uint32_t body, double sag,
       return fail("meshing did not complete");
     }
 
+    TopTools_IndexedDataMapOfShapeListOfShape beside;
+    TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, beside);
     auto *buf = new MeshBuffers();
     uint32_t face_index = 0;
     for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More();
@@ -1704,7 +1723,7 @@ int32_t w3d_occt_tessellate(W3dOcctContext *ctx, uint32_t body, double sag,
       // point, or the face, and says that it is done all the same.
       const BRepAdaptor_Surface surface(face);
       if (surface.GetType() == GeomAbs_Plane) {
-        const auto loops = loops_of(face);
+        const auto loops = loops_of(face, beside);
         gp_Ax3 plane = surface.Plane().Position();
         if (!plane.Direct()) {
           plane.YReverse();
