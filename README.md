@@ -11,6 +11,12 @@ box, a cylinder and a real OpenCASCADE difference between them: drag to orbit, m
 wheel to zoom, click to select. The viewport also runs in a browser, on WebGL2, where a click
 names a face.
 
+**It makes figures that move.** Shapes are pulled out of clay with a brush, with symmetry; parts are joined by balls
+in sockets and by hinges meant to print in place, covered with armour, and posed. *Work from a 3MF* copies the pieces of a model
+as exact solids and measures any part against them in millimetres, *Put together* drags each part to where it
+fits, and *Export 3MF* writes the result to print. All of it can be done with a pointer. It needs
+`--features occt`, and nothing made with it has been printed yet.
+
 Ctrl-S writes a `.w3d` — a zip you can open with `unzip`, specified in
 [FORMAT.md](FORMAT.md) — and `--open` reads one back. Version 2 of that file carries the assembly
 tree, an identity per node that survives the save, and the unit its numbers are in; a version-1
@@ -21,8 +27,7 @@ one back in, a body per solid **and the assembly tree they sat in**: an imported
 group in the Outliner, named after the product, and the whole import is one undo step. Since
 version 2 of the `.w3d` that tree **survives being saved** — a node has an identity a parent can
 name, a group is an entry with no geometry, and the file says what one of its numbers means. It
-needs a kernel that does STEP: OpenCASCADE does, the fake kernel says so and refuses. There is no
-file dialogue yet, so export writes beside the document and import is a command-line option.
+needs a kernel that does STEP: OpenCASCADE does, and in a build without it both are grey and say why.
 
 `make step-check` is what stops that from being OpenCASCADE agreeing with OpenCASCADE. A parser
 with no OCCT in it (`pip install steputils`) resolves every reference in a file we wrote and counts
@@ -39,15 +44,16 @@ import path — its XDE layer, its units, its document model — is a real thing
 thing still missing. A program built on Parasolid or ACIS saying the same would be, and none of
 them runs in CI.
 
-It is early. No edges drawn; no fillets; and the browser build has no real geometry behind it
-until OCCT is built for Emscripten.
+It is early. The browser draws and picks and does not have the modeller's interface; the default build
+has no fillets, no sections and no copying, which need OpenCASCADE; and WebGPU has never drawn anything.
+[What is not built yet](RECORD/2026-08-25_21h59.what-is-not-built-yet.md) is the roadmap.
 
 ```
 make test       # check, clippy -D warnings, licences, and the tests
 make wasm       # the same code, built for wasm32-unknown-unknown
 make test-occt  # real geometry, and a click that names a face (needs OCCT)
 make web        # the browser bundle, into web/dist/ (needs wasm-bindgen-cli)
-make web-threaded # the same, with threads: shared memory and a rayon pool (nightly)
+make web-threaded # the same, with threads: shared memory and a rayon pool (make nightly-toolchain)
 make web-serve  # serve it with COOP/COEP; --no-isolation to watch it degrade
 make web-test   # drive it in headless Chromium (needs npm install in web/test/)
 make app-test   # open the modeller in a real window under Xvfb, and check it drew

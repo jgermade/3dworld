@@ -103,6 +103,17 @@ impl ScreenAxis {
     }
 }
 
+/// Whether a point of a ring is on the far side of what it goes round.
+///
+/// A ring that is seen square on has no far side: all of it is as near as the
+/// middle, and it is the one a turn in the plane of the view is made with.
+#[must_use]
+pub fn is_behind(eye: Vec3, centre: Vec3, p: Vec3) -> bool {
+    const SQUARE_ON: f64 = 0.2;
+    let (to, out) = (eye - centre, p - centre);
+    to.dot(out) < -SQUARE_ON * to.length() * out.length()
+}
+
 /// Whether the cursor is on the segment from `a` to `b`, rather than in the box
 /// around it.
 ///
@@ -149,8 +160,9 @@ pub fn swept_angle(centre: Pos2, start: Pos2, now: Pos2, facing: f64, mods: Mods
 pub enum Handle {
     /// Move the selection along a world axis.
     Translate { axis: Vec3 },
-    /// Turn the selection about a world axis through its centre.
-    Rotate { axis: Vec3 },
+    /// Turn the selection about a direction: one of the room's axes, or for a
+    /// limb with a joint one of its own. `of` is which of the three it is.
+    Rotate { axis: Vec3, of: Vec3 },
     /// Pull the selected face along its normal — outward adds material,
     /// inward cuts.
     PushPull {
@@ -196,16 +208,16 @@ impl Handle {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Translate { .. } => "Mover",
-            Self::Rotate { .. } => "Girar",
-            Self::PushPull { outward: true, .. } => "Extruir",
-            Self::PushPull { outward: false, .. } => "Vaciar",
+            Self::Translate { .. } => "Move",
+            Self::Rotate { .. } => "Turn",
+            Self::PushPull { outward: true, .. } => "Pull",
+            Self::PushPull { outward: false, .. } => "Push",
             // The parenthesis said "todo el sólido" from 2026-09-16 until the
             // kernel trait grew a per-edge blend, because that was the truth and
             // a handle on one edge that rounded twelve is worse than one that
             // admits it. It names the edge now.
-            Self::Fillet => "Redondear arista",
-            Self::Chamfer => "Chaflán arista",
+            Self::Fillet => "Round edge",
+            Self::Chamfer => "Bevel edge",
         }
     }
 
@@ -277,6 +289,12 @@ impl Session {
         self.value
     }
 
+    /// Takes a value close to the one read, where something was caught.
+    pub fn catch(&mut self, value: f64) {
+        self.value = value;
+        self.text = format!("{value:.2}");
+    }
+
     /// What must be applied to the document to make it match `value`, and
     /// whether the previous application has to be undone first.
     #[must_use]
@@ -306,6 +324,27 @@ impl Session {
     }
 }
 
+const KEPT: &str = "w3d_gizmo_session";
+
+/// The drag that was in flight, or resting, in the last frame.
+#[must_use]
+pub fn recall(ctx: &egui::Context) -> Option<Session> {
+    ctx.data_mut(|d| d.get_temp(egui::Id::new(KEPT)))
+}
+
+/// Keeps it for the next. What egui keeps is found by its type as well as by
+/// its name, so an `Option` of one is not what [`recall`] looks for: kept so,
+/// every drag was forgotten in the frame it began.
+pub fn keep(ctx: &egui::Context, session: Option<Session>) {
+    let id = egui::Id::new(KEPT);
+    ctx.data_mut(|d| match session {
+        Some(session) => {
+            d.insert_temp(id, session);
+        }
+        None => d.remove::<Session>(id),
+    });
+}
+
 /// What a session still owes the document.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pending {
@@ -327,6 +366,30 @@ mod tests {
     fn axis() -> ScreenAxis {
         // Ten units of world along +x map to a hundred points of screen.
         ScreenAxis::new(pos2(100.0, 100.0), pos2(200.0, 100.0), 10.0).unwrap()
+    }
+
+    #[test]
+    fn a_drag_in_flight_is_still_there_in_the_next_frame() {
+        let ctx = egui::Context::default();
+        let handle = Handle::Translate { axis: Vec3::X };
+        let begun = Session::new(handle, Vec3::ZERO, Vec3::X, axis(), pos2(100.0, 100.0));
+        keep(&ctx, Some(begun));
+        assert!(recall(&ctx).is_some_and(|s| s.dragging && s.handle == handle));
+        keep(&ctx, None);
+        assert!(recall(&ctx).is_none());
+    }
+
+    #[test]
+    fn a_ring_seen_square_on_is_all_there_and_one_on_its_side_is_half() {
+        let eye = Vec3::new(3.0, -100.0, 2.0);
+        let ring = |u: Vec3, v: Vec3| {
+            let round = (0..64).map(|i| (f64::from(i) / 64.0 * std::f64::consts::TAU).sin_cos());
+            round
+                .filter(|&(s, c)| !is_behind(eye, Vec3::ZERO, u * (c * 8.0) + v * (s * 8.0)))
+                .count()
+        };
+        assert_eq!(ring(Vec3::X, Vec3::Z), 64);
+        assert!((32..40).contains(&ring(Vec3::X, Vec3::Y)));
     }
 
     #[test]

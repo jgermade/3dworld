@@ -25,8 +25,8 @@ pub(crate) enum Edit {
     },
     Replace {
         id: NodeId,
-        before: Node,
-        after: Node,
+        before: Box<Node>,
+        after: Box<Node>,
     },
 }
 
@@ -41,7 +41,7 @@ impl Edit {
             }
             Self::Replace { id, before, .. } => {
                 if let Some(slot) = nodes.get_mut(*id) {
-                    *slot = before.clone();
+                    slot.clone_from(before);
                 }
             }
         }
@@ -57,7 +57,7 @@ impl Edit {
             }
             Self::Replace { id, after, .. } => {
                 if let Some(slot) = nodes.get_mut(*id) {
-                    *slot = after.clone();
+                    slot.clone_from(after);
                 }
             }
         }
@@ -130,6 +130,18 @@ impl History {
                 edits: Vec::new(),
                 depth: 1,
             });
+        }
+    }
+
+    /// Goes on with the last step, so that what follows is taken back with it.
+    pub(crate) fn reopen(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.depth += 1;
+        } else if let Some(mut last) = self.done.pop() {
+            last.depth = 1;
+            self.open = Some(last);
+        } else {
+            self.begin("Edit");
         }
     }
 

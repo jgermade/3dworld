@@ -415,6 +415,10 @@ impl GeometryKernel for Assembling {
     ) -> w3d_core::kernel::Result<Body> {
         self.inner.loft(profiles, planes)
     }
+    fn polyhedron(&mut self, facets: &w3d_core::kernel::Facets) -> w3d_core::kernel::Result<Body> {
+        self.inner.polyhedron(facets)
+    }
+
     fn shell(
         &mut self,
         body: Body,
@@ -799,6 +803,9 @@ fn a_loaded_tree_is_built_with_its_children_lists() {
         name: String::from(name),
         body,
         visible: true,
+        color: None,
+        joint: None,
+        shape: None,
         parent: parent.map(Uid::from_raw),
     };
 
@@ -852,6 +859,9 @@ fn a_file_that_is_not_a_tree_is_refused_entry() {
         name: String::from("n"),
         body: None,
         visible: true,
+        color: None,
+        joint: None,
+        shape: None,
         parent: parent.map(Uid::from_raw),
     };
     let loaded = |next_uid: u64, nodes: Vec<LoadedNode>| Loaded {
@@ -1049,4 +1059,57 @@ fn the_tessellations_box_refuses_a_group_rather_than_inventing_one() {
     let mut d = doc();
     let group = d.add_group("Assembly");
     assert!(d.mesh_bounds(group).is_err());
+}
+
+#[test]
+fn a_duplicated_group_is_a_copy_of_everything_in_it_and_one_undo_step() {
+    let mut d = doc();
+    let hand = d.add_box("hand_l", Vec3::splat(1.0)).unwrap();
+    d.transform(hand, &Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+        .unwrap();
+    d.set_color(hand, Some([1, 2, 3])).unwrap();
+    let inner = d.add_group("low_l");
+    let arm = d.add_group("arm_l");
+    d.reparent(hand, Some(inner)).unwrap();
+    d.reparent(inner, Some(arm)).unwrap();
+    d.clear_history();
+
+    // Selecting something inside what is already selected copies it once.
+    let made = d
+        .duplicate(
+            &[arm, hand],
+            &Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
+            |n| n.replace("_l", "_r"),
+        )
+        .unwrap();
+
+    assert_eq!(made.len(), 1);
+    assert_eq!(d.len(), 6);
+    assert_eq!(d.node(made[0]).unwrap().name, "arm_r");
+    let bodies = d.bodies_under(&made);
+    assert_eq!(bodies.len(), 1);
+    let copy = d.node(bodies[0]).unwrap();
+    assert_eq!(
+        (copy.name.as_str(), copy.color),
+        ("hand_r", Some([1, 2, 3]))
+    );
+    assert_ne!(copy.uid, d.node(hand).unwrap().uid);
+    assert!((d.bounds(bodies[0]).unwrap().center().x + 5.0).abs() < 1.0e-6);
+    assert!((d.bounds(hand).unwrap().center().x - 5.0).abs() < 1.0e-6);
+
+    assert_eq!(d.undo(), Some("Duplicate"));
+    assert_eq!(d.len(), 3);
+    assert_eq!(d.undo(), None);
+}
+
+#[test]
+fn what_is_under_a_selection_is_each_solid_once() {
+    let mut d = doc();
+    let a = d.add_box("A", Vec3::splat(1.0)).unwrap();
+    let b = d.add_box("B", Vec3::splat(1.0)).unwrap();
+    let group = d.add_group("G");
+    d.reparent(a, Some(group)).unwrap();
+    assert_eq!(d.bodies_under(&[group, a]), [a]);
+    assert_eq!(d.bodies_under(&[b]), [b]);
+    assert!(d.bodies_under(&[]).is_empty());
 }

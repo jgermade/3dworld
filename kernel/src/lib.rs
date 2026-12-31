@@ -107,9 +107,22 @@ pub enum BooleanOp {
 /// say where it is, in the same plane.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Profile {
-    Rectangle { width: f64, height: f64 },
-    Circle { radius: f64 },
-    Polygon { vertices: Vec<(f64, f64)> },
+    Rectangle {
+        width: f64,
+        height: f64,
+    },
+    Circle {
+        radius: f64,
+    },
+    Polygon {
+        vertices: Vec<(f64, f64)>,
+    },
+    /// One closed curve with no corners, through these points in order. Its
+    /// side is a single face, where a polygon's is one for each edge. Needs
+    /// [`Capability::SmoothProfile`].
+    Smooth {
+        vertices: Vec<(f64, f64)>,
+    },
 }
 
 impl Profile {
@@ -142,7 +155,10 @@ impl Profile {
                     ));
                 }
             }
-            Self::Polygon { vertices } => {
+            // The points of a smooth one are held to what a polygon's are.
+            // The curve between them bulges a little further, and two sides
+            // nearly touching could cross; that is the backend's to refuse.
+            Self::Polygon { vertices } | Self::Smooth { vertices } => {
                 if vertices.len() < 3 {
                     return Err(KernelError::Degenerate(
                         "a polygon profile needs at least three vertices",
@@ -169,7 +185,7 @@ impl Profile {
     /// whichever direction the user's mouse went.
     pub fn signed_area(&self) -> f64 {
         match self {
-            Self::Polygon { vertices } => polygon_area(vertices) / 2.0,
+            Self::Polygon { vertices } | Self::Smooth { vertices } => polygon_area(vertices) / 2.0,
             _ => 0.0,
         }
     }
@@ -316,6 +332,20 @@ pub struct FaceMetrics {
 }
 
 impl Mesh {
+    /// The same after something only turned and moved it ([`Mat4::is_rigid`]).
+    #[must_use]
+    pub fn moved(&self, m: &Mat4) -> Self {
+        let big = |p: &[f32; 3]| Vec3::new(p[0].into(), p[1].into(), p[2].into());
+        let place = |p: &[f32; 3]| m.transform_point(big(p)).to_f32();
+        let way = |p: &[f32; 3]| m.transform_vector(big(p)).to_f32();
+        Self {
+            positions: self.positions.iter().map(place).collect(),
+            normals: self.normals.iter().map(way).collect(),
+            line_positions: self.line_positions.iter().map(place).collect(),
+            ..self.clone()
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
@@ -504,6 +534,11 @@ pub enum Capability {
     /// between two wires, three is that plus a stitch, and a backend can have
     /// the first without the second.
     MultiSectionLoft,
+    /// A solid said face by flat face: [`GeometryKernel::polyhedron`].
+    Polyhedron,
+    /// A profile that is one curve: [`Profile::Smooth`], in every operation
+    /// that takes a profile.
+    SmoothProfile,
     /// Reading a STEP file: [`GeometryKernel::import_step`].
     StepImport,
     /// Writing one: [`GeometryKernel::export_step`].
@@ -524,17 +559,58 @@ pub enum Capability {
     EdgeIdentity,
 }
 
+/// A closed surface of flat faces.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facets {
+    pub points: Vec<Vec3>,
+    /// Round each face the points it goes through, as places in `points`:
+    /// first the outside of it, against the clock for who looks from outside
+    /// the solid, and then each hole in it with the clock.
+    pub faces: Vec<Vec<Vec<u32>>>,
+}
+
+impl Facets {
+    /// Whether the faces close: each side is of one face one way, and of
+    /// another the other way.
+    pub fn validate(&self) -> Result<()> {
+        let mut sides = std::collections::HashMap::new();
+        for line in self.faces.iter().flatten() {
+            if line.len() < 3 {
+                return Err(KernelError::Degenerate("a face needs three corners"));
+            }
+            for (i, a) in line.iter().enumerate() {
+                let b = line[(i + 1) % line.len()];
+                if a.max(&b) >= &u32::try_from(self.points.len()).unwrap_or(u32::MAX) {
+                    return Err(KernelError::Degenerate("a face has a corner nowhere"));
+                }
+                if *a == b || sides.insert((*a, b), ()).is_some() {
+                    return Err(KernelError::Degenerate("two faces have the same side"));
+                }
+            }
+        }
+        if sides.is_empty() || !sides.keys().all(|(a, b)| sides.contains_key(&(*b, *a))) {
+            return Err(KernelError::Degenerate("the faces do not close"));
+        }
+        if self.faces.iter().any(Vec::is_empty) {
+            return Err(KernelError::Degenerate("a face has nothing round it"));
+        }
+        Ok(())
+    }
+}
+
 impl Capability {
     /// Every capability, for a caller that reports on all of them — the
     /// conformance probe, and a build's own "what can this do" line.
     ///
     /// An array rather than an iterator so that adding a variant without
     /// adding it here is a length mismatch at compile time.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 9] = [
         Capability::Blend,
         Capability::Shell,
         Capability::BentSweep,
         Capability::MultiSectionLoft,
+        Capability::Polyhedron,
+        Capability::SmoothProfile,
         Capability::StepImport,
         Capability::StepExport,
         Capability::EdgeIdentity,
@@ -552,6 +628,8 @@ impl Capability {
             Capability::Shell => "this build cannot hollow a solid",
             Capability::BentSweep => "this build sweeps along a straight path only",
             Capability::MultiSectionLoft => "this build lofts between two profiles only",
+            Capability::Polyhedron => "this build cannot make a solid out of flat faces",
+            Capability::SmoothProfile => "this build cannot draw a smooth outline",
             Capability::StepImport => "this build cannot read a STEP file",
             Capability::StepExport => "this build cannot write a STEP file",
             Capability::EdgeIdentity => "this build cannot say which edge a line belongs to",
@@ -566,6 +644,8 @@ impl fmt::Display for Capability {
             Capability::Shell => "shell",
             Capability::BentSweep => "bent sweep",
             Capability::MultiSectionLoft => "multi-section loft",
+            Capability::Polyhedron => "polyhedron",
+            Capability::SmoothProfile => "smooth profile",
             Capability::StepImport => "STEP import",
             Capability::StepExport => "STEP export",
             Capability::EdgeIdentity => "edge identity",
@@ -777,6 +857,13 @@ pub trait GeometryKernel {
     /// One plane per profile, and at least two of each. A backend that can only
     /// join two sections answers [`KernelError::Unsupported`] for more.
     fn loft(&mut self, profiles: &[Profile], planes: &[SketchPlane]) -> Result<Body>;
+
+    /// One solid of flat faces, as they are said: none is looked for, joined or
+    /// cut. A corner may be a little off the plane of its face, as in a file
+    /// that rounds, and the solid is no nearer than that where it is.
+    ///
+    /// [`KernelError::Degenerate`] for what [`Facets::validate`] refuses.
+    fn polyhedron(&mut self, facets: &Facets) -> Result<Body>;
 
     /// Creates a hollow/thin-walled solid by removing `face_id` with `thickness`.
     ///

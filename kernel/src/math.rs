@@ -182,6 +182,17 @@ impl Mat4 {
         Vec3::new(f(0), f(1), f(2))
     }
 
+    /// Whether it only turns and moves, and neither turns anything inside out nor
+    /// changes a length by more than `tol` of it.
+    pub fn is_rigid(&self, tol: f64) -> bool {
+        let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| self.transform_vector(a));
+        let square = [x.dot(y), y.dot(z), z.dot(x)]
+            .iter()
+            .all(|d| d.abs() <= tol);
+        let long = [x, y, z].iter().all(|a| (a.length() - 1.0).abs() <= tol);
+        square && long && x.cross(y).dot(z) > 0.0
+    }
+
     pub fn transform_vector(&self, v: Vec3) -> Vec3 {
         let f = |i: usize| (0..3).map(|k| self.0[i][k] * v.axis(k)).sum::<f64>();
         Vec3::new(f(0), f(1), f(2))

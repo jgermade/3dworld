@@ -27,13 +27,15 @@
 //! version-1 file still loads — flat, with fresh identities, and stating no
 //! unit, which is exactly what it is.
 
+mod read_3mf;
+pub mod three_mf;
 pub mod zip;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use w3d_core::Document;
-use w3d_core::kernel::{GeometryKernel, Quality, Tolerance};
+use w3d_core::kernel::{GeometryKernel, Quality, Tolerance, Vec3};
 
 /// Bumped when a reader that understands version *n* could not read a file.
 /// Adding an optional field does not bump it; changing what an existing field
@@ -179,6 +181,15 @@ struct NodeEntry {
     uid: Option<u64>,
     name: String,
     visible: bool,
+    /// Optional in version 2: `#rrggbb`, sRGB. Absent means the default material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    /// Optional in version 2, and on a group only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joint: Option<JointEntry>,
+    /// Optional in version 2, and on a solid only: what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<ShapeEntry>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -189,6 +200,111 @@ struct NodeEntry {
     /// in it to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     geometry: Option<String>,
+}
+
+/// The sections a solid was made through, and where it has been taken since.
+#[derive(Serialize, Deserialize)]
+struct ShapeEntry {
+    /// The first three rows of the matrix from the sections to the document.
+    place: [[f64; 4]; 3],
+    corners: f64,
+    faceted: bool,
+    round_top: f64,
+    round_bottom: f64,
+    sections: Vec<SectionEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SectionEntry {
+    height: f64,
+    width: f64,
+    depth: f64,
+    right: f64,
+    back: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pulled: Vec<f64>,
+}
+
+impl ShapeEntry {
+    fn new(shape: &w3d_core::Shape) -> Self {
+        let [a, b, c, _] = shape.place.0;
+        let made = &shape.sections;
+        Self {
+            place: [a, b, c],
+            corners: made.square,
+            faceted: made.faceted,
+            round_top: made.top,
+            round_bottom: made.bottom,
+            sections: made
+                .list
+                .iter()
+                .map(|s| SectionEntry {
+                    height: s.height,
+                    width: s.width,
+                    depth: s.depth,
+                    right: s.right,
+                    back: s.back,
+                    pulled: s.pulled.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// `None` for sections no solid could be made through.
+    fn read(&self) -> Option<w3d_core::Shape> {
+        let [a, b, c] = self.place;
+        let shape = w3d_core::Shape {
+            place: w3d_core::kernel::Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]),
+            sections: w3d_core::Sections {
+                list: self
+                    .sections
+                    .iter()
+                    .map(|s| w3d_core::Section {
+                        height: s.height,
+                        width: s.width,
+                        depth: s.depth,
+                        right: s.right,
+                        back: s.back,
+                        pulled: s.pulled.clone(),
+                    })
+                    .collect(),
+                square: self.corners,
+                faceted: self.faceted,
+                top: self.round_top,
+                bottom: self.round_bottom,
+            },
+        };
+        (shape.sections.trouble().is_none() && shape.inwards().is_some()).then_some(shape)
+    }
+}
+
+/// Where a group turns: a point, two of its axes at rest, and its angles.
+#[derive(Serialize, Deserialize)]
+struct JointEntry {
+    at: [f64; 3],
+    x: [f64; 3],
+    z: [f64; 3],
+    pose: [f64; 3],
+    /// Of a hinge: how far it closes, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folds: Option<f64>,
+    /// And how far the other way.
+    #[serde(default, skip_serializing_if = "is_nought")]
+    back: f64,
+}
+
+fn is_nought(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// `#rrggbb` and nothing else.
+fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 /// Writes a document with default options.
@@ -265,6 +381,21 @@ pub fn save_with_options<K: GeometryKernel>(
             uid: Some(node.uid.raw()),
             name: node.name.clone(),
             visible: node.visible,
+            color: node
+                .color
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+            joint: node.joint.map(|j| {
+                let [at, x, z, pose] = [j.at, j.x, j.z, j.pose].map(|v| [v.x, v.y, v.z]);
+                JointEntry {
+                    at,
+                    x,
+                    z,
+                    pose,
+                    folds: j.folds,
+                    back: j.back,
+                }
+            }),
+            shape: node.shape.as_deref().map(ShapeEntry::new),
             parent,
             geometry,
         });
@@ -427,6 +558,47 @@ pub fn load_with_metadata<K: GeometryKernel>(
             name: entry.name.clone(),
             body,
             visible: entry.visible,
+            color: match &entry.color {
+                Some(text) => Some(parse_color(text).ok_or_else(|| {
+                    FormatError::Malformed(format!(
+                        "node {i} has a colour that is not #rrggbb: {text}"
+                    ))
+                })?),
+                None => None,
+            },
+            joint: match &entry.joint {
+                Some(j) => {
+                    let [at, x, z, pose] =
+                        [j.at, j.x, j.z, j.pose].map(|[x, y, z]| Vec3::new(x, y, z));
+                    let joint = w3d_core::Joint {
+                        at,
+                        x,
+                        z,
+                        pose,
+                        folds: j.folds,
+                        back: j.back,
+                    };
+                    if entry.geometry.is_some() || !joint.is_sound() {
+                        return Err(FormatError::Malformed(format!(
+                            "node {i} has a joint that is not one: a group has it, and it needs a \
+                             place and two directions"
+                        )));
+                    }
+                    Some(joint)
+                }
+                None => None,
+            },
+            shape: match &entry.shape {
+                Some(s) => {
+                    let shape = s.read().filter(|_| entry.geometry.is_some());
+                    Some(Box::new(shape.ok_or_else(|| {
+                        FormatError::Malformed(format!(
+                            "node {i} has a shape that no solid could have been made from"
+                        ))
+                    })?))
+                }
+                None => None,
+            },
             parent: if version_two {
                 entry.parent.map(w3d_core::Uid::from_raw)
             } else {

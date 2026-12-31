@@ -17,8 +17,8 @@ use truck_modeling::*;
 use truck_polymesh::PolygonMesh;
 use truck_topology::compress::{CompressedEdgeIndex, CompressedShell, CompressedSolid};
 use w3d_kernel::{
-    Aabb, Body, BooleanOp, Capability, GeometryKernel, Import, KernelError, Mat4, Mesh, Profile,
-    Quality, Result, SketchPlane, Tolerance, Topology, Vec3,
+    Aabb, Body, BooleanOp, Capability, Facets, GeometryKernel, Import, KernelError, Mat4, Mesh,
+    Profile, Quality, Result, SketchPlane, Tolerance, Topology, Vec3,
 };
 
 pub struct TruckKernel {
@@ -604,6 +604,11 @@ fn profile_wire(profile: &Profile, plane: &SketchPlane) -> Result<Wire> {
             }
             corners(&points)
         }
+        Profile::Smooth { .. } => {
+            return Err(KernelError::Unsupported(
+                "this backend draws a profile out of lines and circles only",
+            ));
+        }
     };
     Ok(wire)
 }
@@ -717,6 +722,8 @@ impl GeometryKernel for TruckKernel {
             | Capability::Shell
             | Capability::BentSweep
             | Capability::MultiSectionLoft
+            | Capability::Polyhedron
+            | Capability::SmoothProfile
             | Capability::StepImport
             | Capability::StepExport => false,
             Capability::EdgeIdentity => true,
@@ -889,7 +896,18 @@ impl GeometryKernel for TruckKernel {
             m.0[0][0], m.0[1][0], m.0[2][0], m.0[3][0], m.0[0][1], m.0[1][1], m.0[2][1], m.0[3][1],
             m.0[0][2], m.0[1][2], m.0[2][2], m.0[3][2], m.0[0][3], m.0[1][3], m.0[2][3], m.0[3][3],
         );
-        let transformed = builder::transformed(&solid, mat);
+        let mut transformed = builder::transformed(&solid, mat);
+        // A reflection turns every face inside out, and what comes back is a
+        // solid whose volume is negative. Inverting it is the other half of
+        // reflecting it.
+        let (x, y, z) = (
+            m.transform_vector(Vec3::X),
+            m.transform_vector(Vec3::Y),
+            m.transform_vector(Vec3::Z),
+        );
+        if x.cross(y).dot(z) < 0.0 {
+            transformed.not();
+        }
         let moved = self.alloc(transformed);
         // A pole survives being moved, and a body that forgot it had one is a
         // body that panics the next time somebody cuts with it.
@@ -1098,6 +1116,10 @@ impl GeometryKernel for TruckKernel {
         let solid = Solid::try_new(vec![shell])
             .map_err(|e| KernelError::Failed(format!("the loft did not close: {e:?}")))?;
         Ok(self.alloc(solid))
+    }
+
+    fn polyhedron(&mut self, _facets: &Facets) -> Result<Body> {
+        Err(KernelError::Unsupported(Capability::Polyhedron.absence()))
     }
 
     /// Refused, because this backend has no offset surface to build a wall out

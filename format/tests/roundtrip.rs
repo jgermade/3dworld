@@ -528,3 +528,103 @@ fn a_file_says_whose_geometry_it_holds_before_it_is_opened() {
     );
     assert!(w3d_format::geometry_of(b"not a zip").is_err());
 }
+
+#[test]
+fn a_colour_survives_and_one_that_is_not_a_colour_is_refused() {
+    let mut doc = drilled_plate();
+    let ids: Vec<_> = doc.nodes().map(|(id, _)| id).collect();
+    doc.set_color(ids[0], Some([0xd6, 0x1f, 0x06])).unwrap();
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    let colors: Vec<_> = after.nodes().map(|(_, n)| n.color).collect();
+    assert_eq!(colors[0], Some([0xd6, 0x1f, 0x06]));
+    assert!(colors[1..].iter().all(Option::is_none));
+
+    for wrong in [
+        "#d61f0",
+        "d61f06",
+        "#d61f0g",
+        "#d61f061",
+        "#\u{e9}\u{e9}\u{e9}",
+    ] {
+        let broken = with_manifest(&bytes, |m| m.replace("#d61f06", wrong));
+        assert!(
+            matches!(
+                load(FakeKernel::default(), &broken),
+                Err(FormatError::Malformed(_))
+            ),
+            "{wrong} was taken for a colour"
+        );
+    }
+}
+
+/// `bytes` with its manifest passed through `change`.
+fn with_manifest(bytes: &[u8], change: impl FnOnce(&str) -> String) -> Vec<u8> {
+    let mut entries = w3d_format::zip::read(bytes).unwrap();
+    let manifest = change(core::str::from_utf8(&entries["manifest.json"]).unwrap());
+    entries.insert(String::from("manifest.json"), manifest.into_bytes());
+    w3d_format::zip::write(&entries).unwrap()
+}
+
+#[test]
+fn a_joint_survives_and_one_that_is_not_a_joint_is_refused() {
+    let mut doc = drilled_plate();
+    let arm = doc.add_group("arm");
+    let joint = w3d_core::Joint {
+        pose: Vec3::new(-30.5, 0.0, 12.25),
+        folds: Some(95.0),
+        back: 20.0,
+        ..w3d_core::Joint::new(Vec3::new(1.0, 2.0, 3.0))
+    };
+    doc.set_joint(arm, Some(joint)).unwrap();
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    let joints: Vec<_> = after.nodes().filter_map(|(_, n)| n.joint).collect();
+    assert_eq!(joints, [joint]);
+
+    // Two directions that are one are not axes to turn about.
+    let mut flat: serde_json::Value = {
+        let entries = w3d_format::zip::read(&bytes).unwrap();
+        serde_json::from_slice(&entries["manifest.json"]).unwrap()
+    };
+    let nodes = flat["nodes"].as_array_mut().unwrap();
+    let node = nodes.iter_mut().find(|n| n.get("joint").is_some()).unwrap();
+    node["joint"]["x"] = node["joint"]["z"].clone();
+    let broken = with_manifest(&bytes, |_| flat.to_string());
+    assert!(matches!(
+        load(FakeKernel::default(), &broken),
+        Err(FormatError::Malformed(_))
+    ));
+}
+
+#[test]
+fn what_a_solid_was_shaped_from_survives_and_is_dropped_when_it_is_cut() {
+    use w3d_core::sections::{Sections, Touch};
+    let mut doc = Document::new(FakeKernel::default());
+    let mut sections = Sections::clay();
+    let at = Vec3::new(10.0, 0.0, 0.0);
+    sections.ready(at, 4.0);
+    sections.pull(&[Touch { at, by: at }], 4.0);
+    let id = doc.add_shape("calf", sections).unwrap();
+    doc.transform(id, &Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0)))
+        .unwrap();
+    let shape = doc.node(id).unwrap().shape.clone();
+    assert!(shape.is_some());
+    let bytes = save(&doc).unwrap();
+    let after = load(FakeKernel::default(), &bytes).unwrap();
+    assert_eq!(after.nodes().next().unwrap().1.shape, shape);
+
+    let mut broken: serde_json::Value = {
+        let entries = w3d_format::zip::read(&bytes).unwrap();
+        serde_json::from_slice(&entries["manifest.json"]).unwrap()
+    };
+    broken["nodes"][0]["shape"]["sections"][1]["height"] = (-900.0).into();
+    let broken = with_manifest(&bytes, |_| broken.to_string());
+    assert!(matches!(
+        load(FakeKernel::default(), &broken),
+        Err(FormatError::Malformed(_))
+    ));
+
+    doc.fillet(id, 0.5).unwrap();
+    assert!(doc.node(id).unwrap().shape.is_none());
+}

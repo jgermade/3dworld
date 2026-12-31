@@ -357,13 +357,41 @@ export async function boot(
   };
 }
 
+/** How often a graphics context is asked for before the refusal is believed. */
+const OPEN_ATTEMPTS = 3;
+
+/**
+ * A canvas in `container` and a viewer on it.
+ *
+ * Asked more than once, because a refusal can be about the moment and not the
+ * machine: straight after WebGPU has drawn nothing, Chromium refuses the
+ * WebGL2 context that replaces it ("BindToCurrentSequence failed") and grants
+ * the next one. Believing the first answer left exactly the visitors this
+ * fallback is for with an error instead of a picture. Each attempt is a new
+ * canvas, since one that was refused, or given another context, is spent.
+ */
 async function open(container, module, forceWebgl) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await openOnce(container, module, forceWebgl);
+    } catch (e) {
+      if (attempt >= OPEN_ATTEMPTS) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+async function openOnce(container, module, forceWebgl) {
   const canvas = document.createElement('canvas');
   canvas.width = container.clientWidth || 960;
   canvas.height = container.clientHeight || 600;
   container.appendChild(canvas);
-  const viewer = await module.start(canvas, forceWebgl);
-  return { canvas, viewer };
+  try {
+    return { canvas, viewer: await module.start(canvas, forceWebgl) };
+  } catch (e) {
+    canvas.remove();
+    throw e;
+  }
 }
 
 /**

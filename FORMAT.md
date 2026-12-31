@@ -87,6 +87,9 @@ Required. UTF-8 JSON.
 | `nodes[].uid` | This node's identity. Required in version 2. |
 | `nodes[].name` | A label. **Not an identifier**; two nodes may share one. |
 | `nodes[].visible` | Whether it is drawn. |
+| `nodes[].color` | Optional. `"#rrggbb"`, sRGB. Absent means the reader's default material. Added on 2026-12-29 without a new version: a reader that does not know it draws the same solids unpainted. A reader that does must refuse a value of another shape. |
+| `nodes[].joint` | Optional, **on a group only**: where the group turns. `{ "at": [x,y,z], "x": [x,y,z], "z": [x,y,z], "pose": [a,b,c], "folds": d, "back": e }`. `x` and `z` are two of the joint's axes with the group at rest, of length one and square to each other; the third is `z` × `x`. `pose` is how far the group is turned from there, in degrees: about `x`, then `y`, then `z` of the axes at rest. `folds` is there on a hinge only, which turns about its `x` and nothing else: how far it closes, in degrees. `back`, also in degrees, is how far it goes the other way, and is left out when it is 0. The solids are stored **as posed**, so a reader that ignores this draws the right thing. Added on 2026-12-29 without a new version, for that reason. A reader that knows it must refuse one on a solid, or one whose two directions are parallel. |
+| `nodes[].shape` | Optional, **on a solid only**: the sections it was made through, so that it can be shaped again. `{ "place": [[…4],[…4],[…4]], "corners", "faceted", "round_top", "round_bottom", "sections": [{ "height", "width", "depth", "right", "back", "pulled" }] }`, lowest section first. `place` is the first three rows of the matrix that takes the sections to where the solid is. `pulled` is absent, or how far each point of the outline is from where the numbers put it, 16 of them, or 8 when `faceted`. **The geometry is the solid**; this is only how it came about, so a reader may ignore it, and a writer that changes the geometry must drop it. Added on 2026-12-30 without a new version. A reader that knows it must refuse sections that are not in order of height or have no size. |
 | `nodes[].parent` | The `uid` of the node this one sits inside. Absent at the document's root. |
 | `nodes[].geometry` | The path of its blob inside the archive. **Absent for a group** — a node that is structure and carries no solid. |
 
@@ -189,7 +192,8 @@ Named so that their absence is a decision and not an oversight:
 - **The selection**, and anything else about a view except the optional
   `camera` above. A document is what was modelled, not how it was being looked
   at.
-- **Materials and colour.** There is one material.
+- **Materials.** A node may have a colour and nothing else: no roughness, no
+  texture, and nothing per face.
 - **Instancing.** Eighteen placements of five parts are eighteen nodes with
   eighteen blobs. The tree says how bodies are arranged, not that two of them
   are the same part; sharing a blob between two nodes is the only thing here

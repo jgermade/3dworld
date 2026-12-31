@@ -502,6 +502,49 @@ pub(super) unsafe fn w3d_occt_loft(
     unsafe { with_out_u32(out, |o| js_call("loft", &args(o))) }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn w3d_occt_polyhedron(
+    ctx: *mut Context,
+    points: *const f64,
+    point_count: u32,
+    loops: *const u32,
+    face_count: u32,
+    lengths: *const u32,
+    corners: *const u32,
+    out: *mut u32,
+) -> i32 {
+    // SAFETY: the header's contract — each list is as long as the one before it
+    // says, and there are three doubles to a point.
+    let (points, loops, lengths, corners) = unsafe {
+        let loops = core::slice::from_raw_parts(loops, face_count as usize);
+        let lines = loops.iter().sum::<u32>() as usize;
+        let lengths = core::slice::from_raw_parts(lengths, lines);
+        let all = lengths.iter().sum::<u32>() as usize;
+        (
+            core::slice::from_raw_parts(points, point_count as usize * 3),
+            loops,
+            lengths,
+            core::slice::from_raw_parts(corners, all),
+        )
+    };
+    let points = Remote::of(points);
+    let (loops, lengths) = (Remote::of(loops), Remote::of(lengths));
+    let corners = Remote::of(corners);
+    let args = |o| {
+        [
+            ctx_arg(ctx),
+            points.arg(),
+            f64::from(point_count),
+            loops.arg(),
+            f64::from(face_count),
+            lengths.arg(),
+            corners.arg(),
+            o,
+        ]
+    };
+    unsafe { with_out_u32(out, |o| js_call("polyhedron", &args(o))) }
+}
+
 pub(super) unsafe fn w3d_occt_topology(ctx: *mut Context, body: u32, out4: *mut u32) -> i32 {
     let slot = Remote::alloc(16);
     let code = js_call("topology", &[ctx_arg(ctx), f64::from(body), slot.arg()]) as i32;

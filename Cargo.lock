@@ -3592,6 +3592,7 @@ dependencies = [
 name = "w3d-format"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "w3d-core",

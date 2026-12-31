@@ -186,6 +186,10 @@ impl GeometryKernel for Liar {
     fn loft(&mut self, profiles: &[Profile], planes: &[SketchPlane]) -> Result<Body> {
         self.inner.loft(profiles, planes)
     }
+    fn polyhedron(&mut self, facets: &w3d_kernel::Facets) -> Result<Body> {
+        self.inner.polyhedron(facets)
+    }
+
     fn shell(&mut self, body: Body, face_id: u32, thickness: f64) -> Result<Body> {
         self.inner.shell(body, face_id, thickness)
     }

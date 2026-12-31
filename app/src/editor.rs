@@ -7,11 +7,49 @@
 //! live here and are asserted here. The shell translates events into
 //! [`Input`] and [`Command`] and does what [`Reaction`] tells it.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Profile, SketchPlane, Vec3};
-use w3d_core::{Document, NodeId};
+use w3d_core::kernel::{
+    Aabb, Body, BooleanOp, Capability, GeometryKernel, Mat4, Profile, SketchPlane, Vec3,
+};
+use w3d_core::{Armour, BallJoint, Document, Fold, Joint, Node, NodeId};
 use w3d_render::{Camera, Pick};
+
+use w3d_core::sections::Sections;
+
+mod armouring;
+mod fitting;
+mod jointing;
+mod lining;
+mod referring;
+mod sculpt;
+mod snapping;
+mod symmetry;
+pub use armouring::Armouring;
+pub use fitting::{FitMark, Fitting};
+pub use jointing::{JointKind, Jointing};
+pub use lining::Lining;
+pub use referring::{FIRST_PIECE, Measured, Referred, Referring};
+use sculpt::Shaping;
+pub use sculpt::{Brush, Kind};
+use snapping::Snapping;
+pub use snapping::{Alignment, Marked};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// `turn` about this point and not about the origin.
+fn about(at: Vec3, turn: &Mat4) -> Mat4 {
+    Mat4::from_translation(at)
+        .mul(turn)
+        .mul(&Mat4::from_translation(-at))
+}
 
 /// A semantic action. The shell decides which key or button produces one; this
 /// crate decides what it means.
@@ -29,6 +67,51 @@ pub enum Command {
         node: NodeId,
         new_parent: Option<NodeId>,
     },
+    /// Start a solid made of sections, change it, make it, or give it up.
+    StartSections,
+    SetSections(Sections),
+    FinishSections,
+    CancelSections,
+    /// Start from a ball, to be pulled into shape.
+    StartClay,
+    /// Take the selected solid of sections back to its shape.
+    Sculpt,
+    SetBrush(Brush),
+    /// Make the brush this many times as large.
+    ScaleBrush(f64),
+    /// Show or put away the table of what is being shaped.
+    ToggleNumbers,
+    /// Whether what is done to one side is done to the other.
+    ToggleSymmetry,
+    /// Join two selected parts by a ball and a socket: see where it goes, set
+    /// it, change which part has the ball, make it, or give it up.
+    /// A frame and hollow armour from each shape that is chosen.
+    StartArmour,
+    SetArmour(Armour),
+    FinishArmour,
+    CancelArmour,
+    /// Lines drawn on a part and cut into it, until it is ended.
+    StartLine,
+    SetLineWidth(f64),
+    EndLine,
+    /// Parts put on one another where they fit, until it is ended.
+    StartFitting,
+    EndFitting,
+    /// What was put together last, the other way round.
+    TurnRound,
+    /// Every hinge at and under what is selected, from none of the way to all.
+    CloseLimb(f64),
+    StartJoint,
+    SetJoint(BallJoint),
+    SetJointKind(JointKind),
+    SetFold(Fold),
+    /// Folds a quarter further round.
+    TurnFold,
+    SwapJoint,
+    FinishJoint,
+    CancelJoint,
+    /// Every solid painted like the selected one.
+    SelectSameColor,
     EnterSketchMode,
     FinishSketch,
     CancelSketch,
@@ -52,6 +135,10 @@ pub enum Command {
     Escape,
     SelectAll,
     ZoomToFit,
+    /// The view as close as what is selected fills it.
+    ZoomToSelection,
+    /// Whether parts catch on the points of others.
+    ToggleSnap,
     SetView(ViewDirection),
     SetSelectionMode(SelectionMode),
     TranslateSelection(Vec3),
@@ -59,14 +146,70 @@ pub enum Command {
         axis: Vec3,
         angle_deg: f64,
     },
+    /// Turn the selection as one thing: about X, then Y, then Z, in degrees,
+    /// about [`Editor::pivot`] or, without one, its own centre.
+    RotateBy(Vec3),
+    /// Put the selected group's joint at these angles, in degrees.
+    Pose(Vec3),
+    /// Select the limb the selection is part of: the nearest group round it
+    /// that has a joint.
+    SelectLimb,
+    /// Put the centre of the selection's bounds here.
+    MoveTo(Vec3),
+    /// Scale the selection about its centre until its bounds have this size.
+    Resize(Vec3),
+    Rename(String),
+    SetColor(Option<[u8; 3]>),
+    Duplicate,
+    /// A copy this far away, which is then what is selected.
+    DuplicateBy(Vec3),
+    /// A copy on the other side of the plane through the origin across this
+    /// axis.
+    MirrorCopy(Axis),
+    /// Put the selection inside a new group.
+    GroupSelection,
+    /// Take the selected groups apart, leaving what was in them.
+    Ungroup,
+    /// Hide everything but this, or show everything when this is already alone.
+    ShowOnly(NodeId),
+    DeleteOthers,
+    /// Make the centre of the selection the point later rotations turn about.
+    SetPivotHere,
+    /// Make the centre of this part the point later rotations turn about.
+    PivotOn(NodeId),
+    ClearPivot,
+    SetVisible(NodeId, bool),
     Save,
     SaveAs,
     Open,
     ImportStep,
     ExportStep,
+    /// Write 3MF: as the parts are, or laid out beside each other to print.
+    Export3mf {
+        plate: bool,
+    },
+    Export3mfPath {
+        plate: bool,
+        path: PathBuf,
+    },
     OpenPath(PathBuf),
     SaveAsPath(PathBuf),
     ImportStepPath(PathBuf),
+    /// Open a model to work from: beside the document, and never part of it.
+    OpenReference,
+    OpenReferencePath(PathBuf),
+    CloseReference,
+    ChoosePiece(usize),
+    SeePiece(usize, bool),
+    SeePieces(bool),
+    /// Make a solid like the chosen piece, or like every one with none yet.
+    CopyPiece,
+    CopyPieces,
+    StopCopying,
+    /// How far the selected solid is from the piece it is in the place of.
+    MeasureSelected,
+    /// Whether what has been measured is coloured by how far off it is.
+    ColorDeviation,
     ExportStepPath(PathBuf),
 }
 
@@ -75,6 +218,9 @@ pub enum ViewDirection {
     Top,
     Front,
     Right,
+    Bottom,
+    Back,
+    Left,
     Iso,
 }
 
@@ -205,6 +351,23 @@ pub struct OutlineRow {
     pub children: usize,
 }
 
+/// The name of a part's counterpart: `arm_l` for `arm_r` and back, and a plain
+/// "mirrored" for a name that does not say which side it is on.
+fn other_side(name: &str) -> String {
+    for (a, b) in [("_l", "_r"), (" L", " R"), (".l", ".r")] {
+        if let Some(stem) = name.strip_suffix(a) {
+            return format!("{stem}{b}");
+        }
+        if let Some(stem) = name.strip_suffix(b) {
+            return format!("{stem}{a}");
+        }
+    }
+    match name.strip_suffix(" mirrored") {
+        Some(stem) => stem.to_owned(),
+        None => format!("{name} mirrored"),
+    }
+}
+
 pub struct Editor<K: GeometryKernel> {
     doc: Document<K>,
     /// Where this document came from and where `Save` writes. `None` for one
@@ -223,6 +386,28 @@ pub struct Editor<K: GeometryKernel> {
     selected_edge: Option<(NodeId, u32, [f32; 3], [f32; 3])>,
     hovered_edge: EdgeHover,
     sketch_state: SketchState,
+    sections: Option<Sections>,
+    shaping: Shaping,
+    brush: Brush,
+    /// Whether the table is open: it is for sections, and away for clay.
+    numbers: bool,
+    jointing: Option<Jointing>,
+    joint_kind: JointKind,
+    armouring: Option<Armouring>,
+    lining: Option<Lining>,
+    fitting: Option<Fitting>,
+    referring: Option<Referring>,
+    snapping: Snapping,
+    symmetry: bool,
+    /// The last ones made, for how their corners and ends were.
+    finish: Sections,
+    /// The point rotations turn about: a joint. It outlives the selection it was
+    /// taken from, because the use of it is to select something else and turn
+    /// that.
+    pivot: Option<(Vec3, String)>,
+    /// Bounds by body. A panel asks every frame, an exact kernel takes a while
+    /// to answer for a curved solid, and a body never changes once it exists.
+    measured: RefCell<HashMap<Body, Aabb>>,
     /// A face being dragged in the viewport, and how far it has been dragged so
     /// far. The geometry is not touched until the button comes up: push/pull is
     /// a boolean now, and one boolean per mouse-move is a frame budget spent
@@ -247,8 +432,32 @@ impl<K: GeometryKernel> Editor<K> {
             selected_edge: None,
             hovered_edge: EdgeHover::None,
             sketch_state: SketchState::default(),
+            sections: None,
+            shaping: Shaping::new(),
+            brush: Brush {
+                kind: Kind::Outline,
+                size: 5.0,
+                strength: 50.0,
+            },
+            numbers: true,
+            jointing: None,
+            joint_kind: JointKind::default(),
+            armouring: None,
+            lining: None,
+            fitting: None,
+            referring: None,
+            snapping: Snapping::default(),
+            symmetry: false,
+            finish: Sections::default(),
+            pivot: None,
+            measured: RefCell::default(),
             pending_pull: None,
         }
+    }
+
+    /// The solid being made out of sections, while one is.
+    pub fn sections(&self) -> Option<&Sections> {
+        self.sections.as_ref()
     }
 
     pub fn sketch_state(&self) -> &SketchState {
@@ -293,11 +502,16 @@ impl<K: GeometryKernel> Editor<K> {
     pub fn clear_hovered_face(&mut self) {
         self.hovered_face = None;
         self.hovered_body = None;
+        if let Some(r) = &mut self.referring {
+            r.hovered = None;
+        }
     }
 
     pub fn cancel_drag(&mut self) {
         self.drag = None;
+        self.end_stroke();
         self.pending_pull = None;
+        self.let_go();
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -305,7 +519,20 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     pub fn hover_picked(&mut self, pick: Pick) {
-        let Some((object, face)) = pick.hit() else {
+        // It was asked for a frame ago, and what has begun since is not about
+        // what was under the pointer then.
+        let busy = self.sections.is_some()
+            || self.sketch_state.active
+            || self.lining.is_some()
+            || self.fitting.is_some()
+            || self.jointing.is_some()
+            || self.armouring.is_some();
+        let hit = pick.hit().filter(|_| !busy);
+        if let Some(r) = &mut self.referring {
+            let piece = hit.and_then(|(object, _)| object.checked_sub(FIRST_PIECE));
+            r.hovered = piece.map(|p| p as usize).filter(|p| *p < r.pieces.len());
+        }
+        let Some((object, face)) = hit else {
             self.hovered_body = None;
             self.hovered_face = None;
             return;
@@ -371,24 +598,43 @@ impl<K: GeometryKernel> Editor<K> {
 
     pub fn align_camera(&mut self, dir: ViewDirection) {
         match dir {
+            // The eye sits at (yaw, pitch) from the target with Z up, so a
+            // *positive* pitch looks down. Front is from -Y, as in every CAD
+            // package that puts Z up, which leaves +X on the right of the
+            // screen in both Front and Top.
             ViewDirection::Top => {
-                self.camera.yaw = 0.0;
-                self.camera.pitch = -std::f64::consts::FRAC_PI_2 + 1e-4;
+                self.camera.yaw = -std::f64::consts::FRAC_PI_2;
+                self.camera.pitch = std::f64::consts::FRAC_PI_2 - 1e-4;
                 self.status = String::from("view: top");
             }
             ViewDirection::Front => {
-                self.camera.yaw = 0.0;
+                self.camera.yaw = -std::f64::consts::FRAC_PI_2;
                 self.camera.pitch = 0.0;
                 self.status = String::from("view: front");
             }
             ViewDirection::Right => {
-                self.camera.yaw = std::f64::consts::FRAC_PI_2;
+                self.camera.yaw = 0.0;
                 self.camera.pitch = 0.0;
                 self.status = String::from("view: right");
             }
+            ViewDirection::Bottom => {
+                self.camera.yaw = -std::f64::consts::FRAC_PI_2;
+                self.camera.pitch = 1e-4 - std::f64::consts::FRAC_PI_2;
+                self.status = String::from("view: bottom");
+            }
+            ViewDirection::Back => {
+                self.camera.yaw = std::f64::consts::FRAC_PI_2;
+                self.camera.pitch = 0.0;
+                self.status = String::from("view: back");
+            }
+            ViewDirection::Left => {
+                self.camera.yaw = std::f64::consts::PI;
+                self.camera.pitch = 0.0;
+                self.status = String::from("view: left");
+            }
             ViewDirection::Iso => {
-                self.camera.yaw = std::f64::consts::FRAC_PI_4;
-                self.camera.pitch = -std::f64::consts::FRAC_PI_6;
+                self.camera.yaw = -std::f64::consts::FRAC_PI_4;
+                self.camera.pitch = std::f64::consts::FRAC_PI_6;
                 self.status = String::from("view: isometric");
             }
         }
@@ -481,7 +727,7 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
-                self.drag = Some(Drag {
+                let drag = Drag {
                     button,
                     start: (x, y),
                     last: (x, y),
@@ -489,12 +735,55 @@ impl<K: GeometryKernel> Editor<K> {
                     additive,
                     ctrl,
                     alt,
-                });
+                };
+                if self.sections.is_some() && button == Button::Left && self.start_stroke(&drag) {
+                    self.drag = Some(drag);
+                    return Reaction::Redraw;
+                }
+                if button == Button::Left
+                    && (self.grab_fit(&drag)
+                        || self.grab_ball(&drag)
+                        || self.start_line(&drag)
+                        || self.grab_point(&drag))
+                {
+                    self.drag = Some(drag);
+                    return Reaction::Redraw;
+                }
+                self.drag = Some(drag);
                 Reaction::Nothing
             }
             Input::Move { x, y } => {
                 let height = f64::from(self.viewport.1);
                 let Some(drag) = &mut self.drag else {
+                    // A sketch is drawn over whatever is there, and none of it
+                    // is what the pointer is about.
+                    if self.sections.is_some() {
+                        self.clear_hovered_face();
+                        self.hover_shape(x, y);
+                        return Reaction::Redraw;
+                    }
+                    self.hover_fit(x, y);
+                    if self.lining.is_some() || self.jointing.is_some() {
+                        self.hover_line(x, y);
+                        self.hover_ball(x, y);
+                    }
+                    if self.sketch_state.active
+                        || self.lining.is_some()
+                        || self.fitting.is_some()
+                        || self.jointing.is_some()
+                        || self.armouring.is_some()
+                    {
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_body = None;
+                        self.hovered_face = None;
+                        return Reaction::Redraw;
+                    }
+                    if self.hover_point(x, y) {
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_body = None;
+                        self.hovered_face = None;
+                        return Reaction::Redraw;
+                    }
                     // 1. Edge Mask (Priority 1: highest) on selected bodies
                     let closest_edge = self.find_closest_edge(x, y);
                     if let Some((_dist, hit)) = closest_edge.filter(|(dist, _)| *dist <= 14.0) {
@@ -535,9 +824,25 @@ impl<K: GeometryKernel> Editor<K> {
                 if (x - drag.start.0).hypot(y - drag.start.1) > DRAG_SLOP {
                     drag.moved = true;
                 }
-                if !drag.moved {
+                if self.shaping.stroke_is_on() {
+                    let (smooth, inwards) = (drag.additive, drag.alt);
+                    self.stroke_to(x, y, smooth, inwards);
+                    return Reaction::Redraw;
+                }
+                let (start, moved, now) = (drag.start, drag.moved, (x, y));
+                if self.drag_fit(x, y)
+                    || self.drag_ball(start, now)
+                    || self.draw_line(x, y)
+                    || self.carry_to(x, y)
+                {
+                    return Reaction::Redraw;
+                }
+                if !moved {
                     return Reaction::Nothing;
                 }
+                let Some(drag) = &self.drag else {
+                    return Reaction::Nothing;
+                };
                 match drag.button {
                     Button::Left => {
                         if drag.alt
@@ -565,7 +870,12 @@ impl<K: GeometryKernel> Editor<K> {
             Input::Up { button } => {
                 // A face dragged in the viewport is applied here, once, however
                 // many frames the drag took.
-                let pulled = self.commit_pending_pull();
+                let stroked = self.end_stroke()
+                    | self.drop_fit()
+                    | self.drop_ball()
+                    | self.end_line()
+                    | self.drop_point();
+                let pulled = self.on_both_sides(Self::commit_pending_pull);
                 let Some(drag) = self.drag.take() else {
                     return if pulled {
                         Reaction::Redraw
@@ -573,11 +883,35 @@ impl<K: GeometryKernel> Editor<K> {
                         Reaction::Nothing
                     };
                 };
-                if pulled {
+                if pulled || stroked {
                     return Reaction::Redraw;
+                }
+                // A click beside the shape chooses nothing while there is one.
+                if self.sections.is_some()
+                    || self.jointing.is_some()
+                    || self.lining.is_some()
+                    || self.fitting.is_some()
+                    || self.armouring.is_some()
+                {
+                    return Reaction::Nothing;
                 }
                 if drag.button != button || drag.moved || button != Button::Left {
                     return Reaction::Nothing;
+                }
+                // While sketching, a click is a point on the plane and not a
+                // question about which solid is under the cursor.
+                if self.sketch_state.active {
+                    match self.sketch_point_at(drag.start.0, drag.start.1) {
+                        Some((u, v)) => {
+                            self.sketch_state.points.push((u, v));
+                            self.status = format!("added sketch point ({u:.1}, {v:.1})");
+                        }
+                        None => {
+                            self.status =
+                                String::from("the sketch plane is edge-on here; turn the view");
+                        }
+                    }
+                    return Reaction::Redraw;
                 }
                 Reaction::Pick {
                     x: drag.start.0.max(0.0) as u32,
@@ -590,11 +924,16 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
+                let stroking = self.shaping.stroke_is_on();
+                let carrying = self.carrying();
                 if let Some(drag) = &mut self.drag {
                     drag.additive = additive;
                     drag.ctrl = ctrl;
                     drag.alt = alt;
-                    if drag.moved {
+                    let last = drag.last;
+                    if carrying {
+                        self.carry_to(last.0, last.1);
+                    } else if drag.moved && !stroking {
                         if drag.additive {
                             self.status = String::from("Camera: Pan (Shift)");
                         } else if drag.ctrl {
@@ -641,7 +980,12 @@ impl<K: GeometryKernel> Editor<K> {
         }
 
         if let Some((object, face)) = pick.hit() {
-            if let Some(id) = self.node_at(object) {
+            if object >= FIRST_PIECE && self.referring.is_some() {
+                let piece = (object - FIRST_PIECE) as usize;
+                self.status = match self.choose_piece(piece) {
+                    Ok(message) | Err(message) => message,
+                };
+            } else if let Some(id) = self.node_at(object) {
                 self.picked_with_hit(Some((id, face)), additive);
             } else {
                 self.status = String::from("clicked a body that is no longer there");
@@ -673,6 +1017,7 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     fn picked_with_hit(&mut self, hit: Option<(NodeId, u32)>, additive: bool) {
+        self.put_down_piece();
         // Priority 1 fallback for active edge hover
         if let Some((id, edge_idx, p0, p1)) = self
             .hovered_edge
@@ -694,7 +1039,7 @@ impl<K: GeometryKernel> Editor<K> {
                 self.doc.clear_selection();
                 self.selected_face = None;
                 self.selected_edge = None;
-                self.status = String::from("nothing");
+                self.status = String::from("nothing selected");
             }
             return;
         };
@@ -750,7 +1095,7 @@ impl<K: GeometryKernel> Editor<K> {
             .find(|id| id.index() == index)
     }
 
-    fn name_of(&self, id: NodeId) -> String {
+    pub fn name_of(&self, id: NodeId) -> String {
         self.doc
             .node(id)
             .map(|n| n.name.clone())
@@ -782,6 +1127,22 @@ impl<K: GeometryKernel> Editor<K> {
     /// is "an operation this build denies is one that *fails*", and matching on
     /// prose would make it a test of the wording.
     pub fn try_run(&mut self, command: Command) -> Result<String, String>
+    where
+        K: Default,
+    {
+        match command {
+            // These put a document back or bring one in, and are not work on it.
+            Command::Undo
+            | Command::Redo
+            | Command::Open
+            | Command::ImportStep
+            | Command::OpenReferencePath(_)
+            | Command::MirrorCopy(_) => self.carry_out(command),
+            _ => self.on_both_sides(|editor| editor.carry_out(command)),
+        }
+    }
+
+    fn carry_out(&mut self, command: Command) -> Result<String, String>
     where
         K: Default,
     {
@@ -846,6 +1207,209 @@ impl<K: GeometryKernel> Editor<K> {
                     Ok(()) => Ok(format!("reparented node #{node:?}")),
                     Err(e) => Err(e.to_string()),
                 }
+            }
+            Command::StartSections => {
+                for cap in [Capability::MultiSectionLoft, Capability::SmoothProfile] {
+                    if !self.supports(cap) {
+                        return Err(cap.absence().to_owned());
+                    }
+                }
+                // Finished as the last one was: plates come in families.
+                self.shaping = Shaping::new();
+                self.numbers = true;
+                self.sections = Some(Sections {
+                    list: Sections::default().list,
+                    ..self.finish.clone()
+                });
+                Ok(String::from("give each section its height and its size"))
+            }
+            Command::StartClay => {
+                for cap in [Capability::MultiSectionLoft, Capability::SmoothProfile] {
+                    if !self.supports(cap) {
+                        return Err(cap.absence().to_owned());
+                    }
+                }
+                self.shaping = Shaping::new();
+                self.numbers = false;
+                self.brush.size = 5.0;
+                self.sections = Some(self.clay_to_hand());
+                Ok(String::from(
+                    "drag on it to pull, beside it to turn the view",
+                ))
+            }
+            Command::Sculpt => {
+                let [id] = self.selection()[..] else {
+                    return Err(String::from("sculpting needs one shape selected"));
+                };
+                let shape = self.doc.node(id).ok().and_then(|n| n.shape.clone());
+                let shaping = shape.and_then(|s| Some((Shaping::of(id, &s)?, s.sections)));
+                match shaping {
+                    Some((shaping, sections)) => {
+                        self.numbers = false;
+                        // A quarter of what there is to work on.
+                        if let Ok(bounds) = self.selection_bounds() {
+                            let size = bounds.size();
+                            let least = size.x.min(size.y).min(size.z);
+                            self.brush.size = (least * 25.0).round().max(1.0) / 100.0;
+                        }
+                        self.shaping = shaping;
+                        self.sections = Some(sections);
+                        self.selected_face = None;
+                        self.selected_edge = None;
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_face = None;
+                        self.hovered_body = None;
+                        Ok(String::from(
+                            "drag on it to pull, beside it to turn the view",
+                        ))
+                    }
+                    None => Err(String::from(
+                        "only a solid made as sections or clay, and not cut since, can be sculpted",
+                    )),
+                }
+            }
+            Command::SetBrush(brush) => {
+                self.brush = Brush {
+                    size: brush.size.max(0.01),
+                    strength: brush.strength.clamp(1.0, 100.0),
+                    ..brush
+                };
+                Ok(format!("brush of {:.1}", self.brush.size))
+            }
+            Command::ScaleBrush(by) => {
+                if self.sections.is_none() {
+                    return Err(String::from("there is no shape being made"));
+                }
+                self.brush.size = (self.brush.size * by).clamp(0.01, 1.0e6);
+                Ok(String::from("brush size"))
+            }
+            Command::ToggleNumbers => {
+                self.numbers = !self.numbers;
+                Ok(String::from(if self.numbers {
+                    "every section, to be typed"
+                } else {
+                    "by hand"
+                }))
+            }
+            Command::ToggleSymmetry => {
+                self.symmetry = !self.symmetry;
+                Ok(String::from(if self.symmetry {
+                    "both sides at once"
+                } else {
+                    "one side at a time"
+                }))
+            }
+            Command::StartArmour => self.start_armouring(),
+            Command::SetArmour(armour) => self.set_armour(armour),
+            Command::FinishArmour => self.finish_armouring(),
+            Command::CancelArmour => {
+                self.armouring = None;
+                Ok(String::from("armour given up"))
+            }
+            Command::StartLine => self.start_lining(),
+            Command::SetLineWidth(width) => self.set_line_width(width),
+            Command::EndLine => {
+                self.lining = None;
+                Ok(String::from("done drawing"))
+            }
+            Command::StartFitting => self.start_fitting(),
+            Command::TurnRound => self.turn_round(),
+            Command::EndFitting => {
+                self.fitting = None;
+                Ok(String::from("done putting together"))
+            }
+            Command::CloseLimb(share) => {
+                let ids = self.selection();
+                let share = share.clamp(0.0, 1.0);
+                self.doc
+                    .close(&ids, share)
+                    .map(|()| format!("closed {:.0} %", share * 100.0))
+                    .map_err(|e| e.to_string())
+            }
+            Command::StartJoint => self.start_jointing(),
+            Command::SetJoint(joint) => match &mut self.jointing {
+                Some(made) => {
+                    made.joint = joint;
+                    Ok(String::from("ball joint"))
+                }
+                None => Err(String::from("there is no joint being made")),
+            },
+            Command::SetJointKind(kind) => self.set_joint_kind(kind),
+            Command::SetFold(fold) => match &mut self.jointing {
+                Some(made) => {
+                    made.fold = fold;
+                    Ok(format!("folds {:.0}°", fold.most))
+                }
+                None => Err(String::from("there is no joint being made")),
+            },
+            Command::TurnFold => self.turn_fold(),
+            Command::SwapJoint => self.swap_joint(),
+            Command::FinishJoint => self.finish_jointing(),
+            Command::CancelJoint => {
+                self.jointing = None;
+                Ok(String::from("joint given up"))
+            }
+            Command::SelectSameColor => {
+                let ids = self.doc.bodies_under(&self.selection());
+                let Some(color) = ids
+                    .first()
+                    .and_then(|id| self.doc.node(*id).ok())
+                    .map(|n| n.color)
+                else {
+                    return Err(String::from("select a part of the colour you want"));
+                };
+                let same: Vec<_> = self
+                    .doc
+                    .nodes()
+                    .filter(|(_, n)| !n.is_group() && n.color == color)
+                    .map(|(id, _)| id)
+                    .collect();
+                self.doc.clear_selection();
+                for id in &same {
+                    let _ = self.doc.select(*id);
+                }
+                Ok(format!("selected {}", same.len()))
+            }
+            Command::SetSections(sections) => {
+                let said = sections.trouble().unwrap_or("sections changed").to_owned();
+                self.sections = Some(sections);
+                Ok(said)
+            }
+            Command::FinishSections => match self.sections.take() {
+                None => Err(String::from("no sections to make a solid of")),
+                Some(sections) => {
+                    let made = match sections.trouble() {
+                        Some(why) => Err(why.to_owned()),
+                        None => {
+                            if let Some(id) = self.shaping.of {
+                                self.doc
+                                    .reshape(id, sections.clone())
+                                    .map(|()| format!("shaped {}", self.name_of(id)))
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                // Clay was worked on in this view, which has
+                                // nothing to find in it.
+                                let view = (!self.numbers).then_some(self.camera);
+                                let made = self.add("Shape", |doc, name| {
+                                    doc.add_shape(name, sections.clone())
+                                });
+                                self.camera = view.unwrap_or(self.camera);
+                                made
+                            }
+                        }
+                    };
+                    if made.is_err() {
+                        // Still there to be put right.
+                        self.sections = Some(sections);
+                    } else {
+                        self.finish = sections;
+                    }
+                    made
+                }
+            },
+            Command::CancelSections => {
+                self.sections = None;
+                Ok(String::from("sections given up"))
             }
             Command::EnterSketchMode => {
                 let plane = if let Some((id, face_id)) = self.selected_face {
@@ -918,6 +1482,7 @@ impl<K: GeometryKernel> Editor<K> {
             Command::MeasureDistance => self.measure_distance(),
             Command::Boolean(op) => self.boolean(op),
             Command::DeleteSelected => self.delete_selected(),
+            Command::Undo if self.unstroke().is_some() => Ok(String::from("took back a stroke")),
             Command::Undo => Ok(match self.doc.undo() {
                 Some(label) => format!("undid {label}"),
                 None => String::from("nothing to undo"),
@@ -933,7 +1498,22 @@ impl<K: GeometryKernel> Editor<K> {
                 Ok(String::from("selection cleared"))
             }
             Command::Escape => {
-                if self.sketch_state.active {
+                if self.let_go() {
+                    self.drag = None;
+                    Ok(String::from("put back"))
+                } else if self.jointing.take().is_some() {
+                    Ok(String::from("joint given up"))
+                } else if self.armouring.take().is_some() {
+                    Ok(String::from("armour given up"))
+                } else if self.fitting.as_ref().is_some_and(Fitting::has_first) {
+                    self.start_fitting()
+                } else if self.fitting.take().is_some() {
+                    Ok(String::from("done putting together"))
+                } else if self.lining.take().is_some() {
+                    Ok(String::from("done drawing"))
+                } else if self.sections.take().is_some() {
+                    Ok(String::from("sections given up"))
+                } else if self.sketch_state.active {
                     self.sketch_state.active = false;
                     self.sketch_state.points.clear();
                     Ok(String::from("sketch cancelled"))
@@ -964,6 +1544,7 @@ impl<K: GeometryKernel> Editor<K> {
                     self.selected_edge = None;
                     Ok(format!("deselected {name}"))
                 } else {
+                    self.put_down_piece();
                     Ok(String::from("nothing selected"))
                 }
             }
@@ -982,15 +1563,56 @@ impl<K: GeometryKernel> Editor<K> {
             Command::OpenPath(path) => self.open(path, K::default()),
             Command::SaveAsPath(path) => self.save(Some(path)),
             Command::ImportStepPath(path) => self.import_step(path),
+            Command::OpenReference => Ok(String::from("open requested")),
+            Command::OpenReferencePath(path) => self.open_reference(path),
+            Command::CloseReference => {
+                self.referring = None;
+                Ok(String::from("the model to work from is closed"))
+            }
+            Command::ChoosePiece(piece) => self.choose_piece(piece),
+            Command::SeePiece(piece, seen) => self.see_piece(piece, seen),
+            Command::SeePieces(seen) => self.see_pieces(seen),
+            Command::CopyPiece => self.copy_piece(),
+            Command::CopyPieces => self.copy_pieces(),
+            Command::StopCopying => self.stop_copying(),
+            Command::MeasureSelected => self.measure_selected(),
+            Command::ColorDeviation => self.color_deviation(),
             Command::ExportStepPath(path) => self.export_step(Some(path)),
+            Command::Export3mf { plate } => self.export_3mf(plate, None),
+            Command::Export3mfPath { plate, path } => self.export_3mf(plate, Some(path)),
             Command::ZoomToFit => {
-                let bounds = self.doc.visible_bounds();
+                let mut bounds = self.doc.visible_bounds();
+                bounds = bounds.union(&self.reference_bounds());
+                if let Some(sections) = &self.sections {
+                    // What is being made, and not everything round it.
+                    bounds = Aabb::EMPTY;
+                    for p in sections.wires().into_iter().flatten() {
+                        bounds.expand(self.shaping.place.transform_point(p));
+                    }
+                }
                 if bounds.is_empty() {
                     Ok(String::from("nothing to frame"))
                 } else {
                     self.camera.fit(&bounds);
                     Ok(String::from("framed"))
                 }
+            }
+            Command::ZoomToSelection => {
+                let piece = self.chosen_piece().filter(|_| self.selection().is_empty());
+                let bounds = match piece {
+                    Some((_, piece)) => piece.piece.bounds(),
+                    None => self.selection_bounds()?,
+                };
+                self.camera.fit(&bounds);
+                Ok(String::from("framed what is selected"))
+            }
+            Command::ToggleSnap => {
+                self.snapping.on = !self.snapping.on;
+                Ok(String::from(if self.snapping.on {
+                    "parts catch on the points of others"
+                } else {
+                    "parts do not catch on anything"
+                }))
             }
             Command::SetView(dir) => {
                 self.align_camera(dir);
@@ -1000,48 +1622,577 @@ impl<K: GeometryKernel> Editor<K> {
                 self.set_selection_mode(mode);
                 Ok(self.status.clone())
             }
-            Command::TranslateSelection(t) => {
-                let selected = self.selection();
-                if selected.is_empty() {
-                    Err(String::from("nothing selected to translate"))
-                } else {
-                    self.doc.begin_transaction("Translate");
-                    let m = w3d_core::kernel::Mat4::from_translation(t);
-                    for id in &selected {
-                        let _ = self.doc.transform(*id, &m);
-                    }
-                    self.doc.commit_transaction();
-                    Ok(format!("translated {} object(s)", selected.len()))
-                }
-            }
+            Command::TranslateSelection(t) => self.move_selection(t),
             Command::RotateSelection { axis, angle_deg } => {
                 let selected = self.selection();
                 if selected.is_empty() {
                     Err(String::from("nothing selected to rotate"))
                 } else {
-                    self.doc.begin_transaction("Rotate");
-                    let radians = angle_deg.to_radians();
-                    for &id in &selected {
-                        let center = self
-                            .doc
-                            .bounds(id)
-                            .map(|b| b.center())
-                            .unwrap_or(Vec3::ZERO);
-                        let m = w3d_core::kernel::Mat4::from_translation(center)
-                            .mul(&w3d_core::kernel::Mat4::from_axis_angle(
-                                axis, radians, 1.0e-12,
-                            ))
-                            .mul(&w3d_core::kernel::Mat4::from_translation(-center));
-                        let _ = self.doc.transform(id, &m);
-                    }
-                    self.doc.commit_transaction();
+                    let turn = Mat4::from_axis_angle(axis, angle_deg.to_radians(), 1.0e-12);
+                    let _ = self.turn_selection(&turn);
                     Ok(format!(
                         "rotated {} object(s) by {angle_deg:.1}°",
                         selected.len()
                     ))
                 }
             }
+            Command::RotateBy(degrees) => {
+                let turn = Mat4::from_axis_angle(Vec3::Z, degrees.z.to_radians(), 1.0e-12)
+                    .mul(&Mat4::from_axis_angle(
+                        Vec3::Y,
+                        degrees.y.to_radians(),
+                        1.0e-12,
+                    ))
+                    .mul(&Mat4::from_axis_angle(
+                        Vec3::X,
+                        degrees.x.to_radians(),
+                        1.0e-12,
+                    ));
+                self.turn_selection(&turn).map(|n| {
+                    let about = if self.selected_joint().is_some() {
+                        "its joint"
+                    } else if self.pivot.is_some() {
+                        "the pivot"
+                    } else {
+                        "its centre"
+                    };
+                    format!("turned {n} object(s) about {about}")
+                })
+            }
+            Command::Pose(degrees) => match self.selected_joint() {
+                Some((id, joint)) => {
+                    let (joint, turn) = joint.posed(degrees);
+                    self.turn_limb(id, joint, &turn).map(|_| {
+                        format!(
+                            "{} at {:.1}, {:.1}, {:.1}°",
+                            self.name_of(id),
+                            degrees.x,
+                            degrees.y,
+                            degrees.z
+                        )
+                    })
+                }
+                None => Err(String::from("posing needs one group that has a joint")),
+            },
+            Command::SelectLimb => match self.limb_above() {
+                Some(id) => {
+                    self.select_row(id, false);
+                    Ok(self.status.clone())
+                }
+                None => Err(String::from("this is not part of a limb with a joint")),
+            },
+            Command::MoveTo(to) => self.selection_bounds().and_then(|b| {
+                self.transform_selection("Move", &Mat4::from_translation(to - b.center()))
+                    .map(|n| format!("moved {n} object(s)"))
+            }),
+            Command::Resize(size) => self.resize(size),
+            Command::Rename(name) => match self.selection()[..] {
+                [id] => {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        Err(String::from("a name cannot be empty"))
+                    } else {
+                        self.doc
+                            .rename(id, name)
+                            .map(|()| format!("renamed to {name}"))
+                            .map_err(|e| e.to_string())
+                    }
+                }
+                _ => Err(String::from("renaming needs exactly one object selected")),
+            },
+            Command::SetColor(color) => {
+                let ids = self.doc.bodies_under(&self.selection());
+                if ids.is_empty() {
+                    Err(String::from("nothing selected to paint"))
+                } else {
+                    self.doc.begin_transaction("Colour");
+                    for id in &ids {
+                        let _ = self.doc.set_color(*id, color);
+                    }
+                    self.doc.commit_transaction();
+                    Ok(format!("painted {} object(s)", ids.len()))
+                }
+            }
+            Command::Duplicate => {
+                let name = self.another();
+                self.copy_selection(&Mat4::IDENTITY, name)
+            }
+            Command::DuplicateBy(by) => {
+                let name = self.another();
+                self.copy_selection(&Mat4::from_translation(by), name)
+            }
+            Command::MirrorCopy(axis) => {
+                let flip = match axis {
+                    Axis::X => Vec3::new(-1.0, 1.0, 1.0),
+                    Axis::Y => Vec3::new(1.0, -1.0, 1.0),
+                    Axis::Z => Vec3::new(1.0, 1.0, -1.0),
+                };
+                self.copy_selection(&Mat4::from_scale(flip), |n| match axis {
+                    // Left and right are across X, and only across X.
+                    Axis::X => other_side(n),
+                    _ => format!("{n} mirrored"),
+                })
+            }
+            Command::GroupSelection => self.group_selection(),
+            Command::Ungroup => self.ungroup(),
+            Command::ShowOnly(id) => {
+                let keep = self.doc.bodies_under(&[id]);
+                let all = self.all_solids();
+                let alone = all
+                    .iter()
+                    .all(|&b| self.doc.node(b).is_ok_and(|n| n.visible) == keep.contains(&b));
+                self.doc.begin_transaction("Visibility");
+                for body in all {
+                    let _ = self.doc.set_visible(body, alone || keep.contains(&body));
+                }
+                self.doc.commit_transaction();
+                Ok(if alone {
+                    String::from("showing everything")
+                } else {
+                    format!("showing only {}", self.name_of(id))
+                })
+            }
+            Command::DeleteOthers => {
+                let keep = self.doc.bodies_under(&self.selection());
+                if keep.is_empty() {
+                    return Err(String::from("nothing solid is selected"));
+                }
+                let gone: Vec<_> = self
+                    .all_solids()
+                    .into_iter()
+                    .filter(|id| !keep.contains(id))
+                    .collect();
+                self.doc.begin_transaction("Delete others");
+                for &id in &gone {
+                    let _ = self.doc.remove(id);
+                }
+                self.doc.commit_transaction();
+                Ok(format!("deleted {} other part(s)", gone.len()))
+            }
+            Command::SetPivotHere if self.selected_group().is_some() => self
+                .selection_bounds()
+                .and_then(|b| self.joint_at(b.center(), "its centre")),
+            Command::PivotOn(part) if self.selected_group().is_some() => {
+                let name = self.name_of(part);
+                self.bounds_under(&[part])
+                    .and_then(|b| self.joint_at(b.center(), &name))
+            }
+            Command::ClearPivot if self.selected_joint().is_some() => {
+                let id = self.selection()[0];
+                self.doc
+                    .set_joint(id, None)
+                    .map(|()| format!("{} has no joint now", self.name_of(id)))
+                    .map_err(|e| e.to_string())
+            }
+            Command::SetPivotHere => self.selection_bounds().map(|b| {
+                let name = match self.selection()[..] {
+                    [id] => self.name_of(id),
+                    _ => String::from("the parts chosen"),
+                };
+                self.status_of_pivot(b.center(), name)
+            }),
+            Command::PivotOn(id) => self
+                .bounds_under(&[id])
+                .map(|b| self.status_of_pivot(b.center(), self.name_of(id))),
+            Command::SetVisible(id, visible) => {
+                // A group is hidden by hiding what is in it: the renderer draws
+                // solids, and a solid does not know what it is inside.
+                let inside = self.doc.bodies_under(&[id]);
+                self.doc.begin_transaction("Visibility");
+                let _ = self.doc.set_visible(id, visible);
+                for body in inside {
+                    let _ = self.doc.set_visible(body, visible);
+                }
+                self.doc.commit_transaction();
+                let verb = if visible { "showing" } else { "hid" };
+                Ok(format!("{verb} {}", self.name_of(id)))
+            }
+            Command::ClearPivot => {
+                self.pivot = None;
+                Ok(String::from("rotations turn about the selection's centre"))
+            }
         }
+    }
+
+    // ---- the selection as one thing -----------------------------------
+
+    /// The point rotations turn about, when one has been chosen.
+    pub fn pivot(&self) -> Option<Vec3> {
+        if let Some((_, joint)) = self.selected_joint() {
+            return Some(joint.at);
+        }
+        self.pivot.as_ref().map(|(at, _)| *at)
+    }
+
+    /// What that point was the centre of when it was chosen.
+    pub fn pivot_name(&self) -> Option<String> {
+        self.pivot.as_ref().map(|(_, name)| name.clone())
+    }
+
+    /// The one group selected, if that is what is selected.
+    fn selected_group(&self) -> Option<NodeId> {
+        match self.selection()[..] {
+            [id] => self.doc.node(id).ok()?.is_group().then_some(id),
+            _ => None,
+        }
+    }
+
+    /// The one group selected and its joint, if it has one.
+    pub fn selected_joint(&self) -> Option<(NodeId, Joint)> {
+        let id = self.selected_group()?;
+        Some((id, self.doc.node(id).ok()?.joint?))
+    }
+
+    /// The nearest group above the one thing selected that has a joint.
+    pub fn limb_above(&self) -> Option<NodeId> {
+        let [id] = self.selection()[..] else {
+            return None;
+        };
+        core::iter::successors(self.doc.parent_of(id), |&up| self.doc.parent_of(up))
+            .find(|&up| self.doc.node(up).is_ok_and(|n| n.joint.is_some()))
+    }
+
+    /// Gives the selected group a joint here. A new one takes its axes from the
+    /// limb it hangs from, as that is now; one that only moves keeps its own.
+    fn joint_at(&mut self, at: Vec3, name: &str) -> Result<String, String> {
+        let Some(id) = self.selected_group() else {
+            return Err(String::from("only a group has a joint"));
+        };
+        let joint = match self.selected_joint() {
+            Some((_, joint)) => Joint { at, ..joint },
+            None => {
+                let above = self
+                    .limb_above()
+                    .and_then(|up| self.doc.node(up).ok()?.joint);
+                match above.map(|j| j.axes()) {
+                    Some([x, _, z]) => Joint {
+                        x,
+                        z,
+                        ..Joint::new(at)
+                    },
+                    None => Joint::new(at),
+                }
+            }
+        };
+        self.doc
+            .set_joint(id, Some(joint))
+            .map(|()| format!("turning about {name}"))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Turns a limb about its joint, which ends up as `joint`.
+    fn turn_limb(&mut self, id: NodeId, joint: Joint, turn: &Mat4) -> Result<usize, String> {
+        let m = about(joint.at, turn);
+        self.transform_as("Pose", &m, Some((id, joint)))
+    }
+
+    fn status_of_pivot(&mut self, at: Vec3, name: String) -> String {
+        let said = format!("turning about {name}");
+        self.pivot = Some((at, name));
+        said
+    }
+
+    /// The solids a turn could be about, in the order of the tree: the ones inside what is
+    /// selected, or every one when a single solid is.
+    pub fn joints(&self) -> Vec<(NodeId, String)> {
+        let selected = self.selection();
+        let mut inside = self.doc.bodies_under(&selected);
+        if inside.len() <= 1 {
+            inside = self.all_solids();
+        }
+        inside
+            .into_iter()
+            .map(|id| (id, self.name_of(id)))
+            .collect()
+    }
+
+    fn all_solids(&self) -> Vec<NodeId> {
+        let every = self.doc.depth_first().into_iter().map(|(id, _)| id);
+        every
+            .filter(|&id| self.doc.node(id).is_ok_and(|n| !n.is_group()))
+            .collect()
+    }
+
+    /// Whether what is selected is groups and nothing else.
+    pub fn only_groups_selected(&self) -> bool {
+        let ids = self.selection();
+        let group = |id: &NodeId| self.doc.node(*id).is_ok_and(|n| n.is_group());
+        !ids.is_empty() && ids.iter().all(group)
+    }
+
+    /// How many solids the selection comes to, groups counted as what is in
+    /// them.
+    pub fn selected_solids(&self) -> usize {
+        self.doc.bodies_under(&self.selection()).len()
+    }
+
+    /// A click on a row of the outline. `add` keeps what was selected, and
+    /// takes the row out if it was among it.
+    pub fn select_row(&mut self, id: NodeId, add: bool) {
+        self.put_down_piece();
+        if add && self.doc.is_selected(id) {
+            self.doc.deselect(id);
+        } else {
+            if !add {
+                self.doc.clear_selection();
+            }
+            let _ = self.doc.select(id);
+        }
+        self.selected_face = None;
+        self.selected_edge = None;
+        self.status = match self.selection()[..] {
+            [] => String::from("nothing selected"),
+            [id] => format!("selected {}", self.name_of(id)),
+            ref many => format!("selected {} parts", many.len()),
+        };
+    }
+
+    /// What the selection measures, groups included as what is inside them.
+    pub fn selection_bounds(&self) -> Result<Aabb, String> {
+        self.bounds_under(&self.selection())
+    }
+
+    fn bounds_under(&self, ids: &[NodeId]) -> Result<Aabb, String> {
+        let ids = self.doc.bodies_under(ids);
+        let mut all = Aabb::EMPTY;
+        for id in ids {
+            let body = self.doc.node(id).map_err(|e| e.to_string())?.body;
+            let known = self.measured.borrow().get(&body).copied();
+            let bounds = match known {
+                Some(bounds) => bounds,
+                None => {
+                    let bounds = self.doc.bounds(id).map_err(|e| e.to_string())?;
+                    self.measured.borrow_mut().insert(body, bounds);
+                    bounds
+                }
+            };
+            all = all.union(&bounds);
+        }
+        if all.is_empty() {
+            Err(String::from("nothing solid is selected"))
+        } else {
+            Ok(all)
+        }
+    }
+
+    /// The colour of the selection, when all of it has the same one.
+    pub fn selection_color(&self) -> Option<[u8; 3]> {
+        let mut colors = self
+            .doc
+            .bodies_under(&self.selection())
+            .into_iter()
+            .map(|id| self.doc.node(id).ok().and_then(|n| n.color));
+        let first = colors.next()??;
+        colors.all(|c| c == Some(first)).then_some(first)
+    }
+
+    /// One undo step for however many solids. A refusal part way takes back
+    /// what had already moved: half an arm is not a pose.
+    fn transform_selection(&mut self, label: &'static str, m: &Mat4) -> Result<usize, String> {
+        self.transform_as(label, m, None)
+    }
+
+    /// `own` is a limb turned about its own joint, and what that joint is
+    /// afterwards. Every other joint in the selection is carried along.
+    fn transform_as(
+        &mut self,
+        label: &'static str,
+        m: &Mat4,
+        own: Option<(NodeId, Joint)>,
+    ) -> Result<usize, String> {
+        let selected = self.selection();
+        let ids = self.doc.bodies_under(&selected);
+        if ids.is_empty() {
+            return Err(String::from("nothing solid is selected"));
+        }
+        self.doc.begin_transaction(label);
+        let mut moved = 0;
+        let mut refused = None;
+        for &id in &ids {
+            match self.doc.transform(id, m) {
+                Ok(()) => moved += 1,
+                Err(e) => {
+                    refused = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if refused.is_none() {
+            let _ = self.doc.carry_joints(&selected, m);
+            if let Some((id, joint)) = own {
+                let _ = self.doc.set_joint(id, Some(joint));
+            }
+        }
+        self.doc.commit_transaction();
+        if let Some(why) = refused {
+            // With nothing moved there is no step to take back, and undoing
+            // would eat whatever the user did before.
+            if moved > 0 {
+                self.doc.undo();
+            }
+            return Err(why);
+        }
+        self.selected_face = None;
+        self.selected_edge = None;
+        Ok(ids.len())
+    }
+
+    fn turn_selection(&mut self, turn: &Mat4) -> Result<usize, String> {
+        if let Some((id, joint)) = self.selected_joint() {
+            // A hinge goes as near to it as it can.
+            let turned = joint.turned(turn);
+            let (joint, turn) = match joint.folds {
+                Some(_) => joint.posed(turned.pose),
+                None => (turned, *turn),
+            };
+            return self.turn_limb(id, joint, &turn);
+        }
+        let at = match self.pivot() {
+            Some(p) => p,
+            None => self.selection_bounds()?.center(),
+        };
+        self.transform_selection("Rotate", &about(at, turn))
+    }
+
+    fn resize(&mut self, size: Vec3) -> Result<String, String> {
+        let bounds = self.selection_bounds()?;
+        let (now, smallest) = (bounds.size(), self.doc.tolerance().linear);
+        for (new, old) in [(size.x, now.x), (size.y, now.y), (size.z, now.z)] {
+            if !new.is_finite() || new <= smallest || old <= smallest {
+                return Err(String::from("a size has to be greater than zero"));
+            }
+        }
+        let c = bounds.center();
+        let m = Mat4::from_translation(c)
+            .mul(&Mat4::from_scale(Vec3::new(
+                size.x / now.x,
+                size.y / now.y,
+                size.z / now.z,
+            )))
+            .mul(&Mat4::from_translation(-c));
+        self.transform_selection("Resize", &m)?;
+        Ok(format!(
+            "resized to {:.2} × {:.2} × {:.2}",
+            size.x, size.y, size.z
+        ))
+    }
+
+    fn move_selection(&mut self, by: Vec3) -> Result<String, String> {
+        let selected = self.selection();
+        if selected.is_empty() {
+            return Err(String::from("nothing selected to translate"));
+        }
+        self.doc.begin_transaction("Translate");
+        let m = Mat4::from_translation(by);
+        for id in self.doc.bodies_under(&selected) {
+            let _ = self.doc.transform(id, &m);
+        }
+        let _ = self.doc.carry_joints(&selected, &m);
+        self.doc.commit_transaction();
+        Ok(format!("translated {} object(s)", selected.len()))
+    }
+
+    /// Names a copy as no other part is. Which side it is on stays at the end,
+    /// where it is looked for: a copy of `finger_l` is `finger copy_l`, and has
+    /// one opposite.
+    fn another(&self) -> impl Fn(&str) -> String + use<K> {
+        let taken: HashSet<String> = self.doc.nodes().map(|(_, n)| n.name.clone()).collect();
+        let taken = RefCell::new(taken);
+        move |name| {
+            let sides = ["_l", "_r", " L", " R", ".l", ".r"];
+            let side = sides.into_iter().find(|s| name.ends_with(s)).unwrap_or("");
+            let stem = &name[..name.len() - side.len()];
+            // A copy of a copy is one more of the first.
+            let stem = stem.split(" copy").next().unwrap_or(stem);
+            let mut taken = taken.borrow_mut();
+            let free = (1..).map(|n| match n {
+                1 => format!("{stem} copy{side}"),
+                n => format!("{stem} copy {n}{side}"),
+            });
+            let name = free.into_iter().find(|n| !taken.contains(n));
+            let name = name.unwrap_or_default();
+            taken.insert(name.clone());
+            name
+        }
+    }
+
+    fn copy_selection(
+        &mut self,
+        m: &Mat4,
+        rename: impl Fn(&str) -> String,
+    ) -> Result<String, String> {
+        let selected = self.selection();
+        if selected.is_empty() {
+            return Err(String::from("nothing selected to copy"));
+        }
+        let made = self
+            .doc
+            .duplicate(&selected, m, rename)
+            .map_err(|e| e.to_string())?;
+        self.doc.clear_selection();
+        for &id in &made {
+            let _ = self.doc.select(id);
+        }
+        self.selected_face = None;
+        self.selected_edge = None;
+        Ok(format!("copied {} object(s)", made.len()))
+    }
+
+    fn ungroup(&mut self) -> Result<String, String> {
+        if !self.only_groups_selected() {
+            return Err(String::from("only a group can be taken apart"));
+        }
+        let groups = self.selection();
+        let mut freed = Vec::new();
+        self.doc.begin_transaction("Ungroup");
+        for &group in &groups {
+            let parent = self.doc.parent_of(group);
+            for child in self.doc.children_of(group).to_vec() {
+                let _ = self.doc.reparent(child, parent);
+                freed.push(child);
+            }
+            let _ = self.doc.remove(group);
+        }
+        self.doc.commit_transaction();
+        self.doc.clear_selection();
+        for id in freed {
+            // Not one that was itself among the groups just taken apart.
+            let _ = self.doc.select(id);
+        }
+        Ok(format!("took {} group(s) apart", groups.len()))
+    }
+
+    fn group_selection(&mut self) -> Result<String, String> {
+        let selected = self.selection();
+        // Something inside a selected group goes with it, and stays inside it.
+        let tops: Vec<NodeId> = selected
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let mut up = self.doc.parent_of(id);
+                while let Some(p) = up {
+                    if selected.contains(&p) {
+                        return false;
+                    }
+                    up = self.doc.parent_of(p);
+                }
+                true
+            })
+            .collect();
+        let Some(&first) = tops.first() else {
+            return Err(String::from("nothing selected to group"));
+        };
+        let parent = self.doc.parent_of(first);
+        self.doc.begin_transaction("Group");
+        let group = self.doc.add_group("Group");
+        let _ = self.doc.reparent(group, parent);
+        for &id in &tops {
+            let _ = self.doc.reparent(id, Some(group));
+        }
+        self.doc.commit_transaction();
+        self.doc.clear_selection();
+        let _ = self.doc.select(group);
+        Ok(format!("grouped {} object(s)", tops.len()))
     }
 
     // ---- files --------------------------------------------------------
@@ -1079,6 +2230,8 @@ impl<K: GeometryKernel> Editor<K> {
             std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let doc = w3d_format::load(kernel, &bytes).map_err(|e| e.to_string())?;
         self.doc = doc;
+        self.forget_copies();
+        self.measured.borrow_mut().clear();
         self.drag = None;
         self.camera = Camera::default();
         self.camera.fit(&self.doc.visible_bounds());
@@ -1148,12 +2301,12 @@ impl<K: GeometryKernel> Editor<K> {
     /// blending "whatever edge that segment might be" is how a user loses a
     /// corner they did not choose.
     fn blend_selected_edge(&mut self, size: f64, round: bool) -> Result<String, String> {
-        let verb = if round { "redondear" } else { "chaflanar" };
+        let verb = if round { "rounding" } else { "bevelling" };
         let Some((id, segment, _, _)) = self.selected_edge else {
-            return Err(format!("{verb} necesita una arista seleccionada"));
+            return Err(format!("{verb} needs a selected edge"));
         };
         if size <= 0.0 {
-            return Err(format!("{verb} necesita un tamaño positivo"));
+            return Err(format!("{verb} needs a positive size"));
         }
 
         // Asked before the solid is meshed, because a tessellation is the
@@ -1171,7 +2324,7 @@ impl<K: GeometryKernel> Editor<K> {
             let mesh = self
                 .doc
                 .mesh(id)
-                .map_err(|e| format!("no se pudo mallar el sólido: {e}"))?;
+                .map_err(|e| format!("the solid could not be meshed: {e}"))?;
             mesh.edge_of_line(segment as usize)
         };
         // Still handled, and it is not the same question the capability
@@ -1182,7 +2335,7 @@ impl<K: GeometryKernel> Editor<K> {
         // build, this is about the mesh in hand.
         let Some(edge) = edge else {
             return Err(format!(
-                "{verb}: esta malla no dice a qué arista pertenece el segmento",
+                "{verb}: this mesh does not say which edge the segment belongs to",
             ));
         };
 
@@ -1203,8 +2356,8 @@ impl<K: GeometryKernel> Editor<K> {
             Ok(()) => {
                 self.selected_edge = None;
                 Ok(format!(
-                    "{} arista #{edge} de {} a {size:.2} mm",
-                    if round { "redondeada" } else { "chaflanada" },
+                    "{} edge #{edge} of {} to {size:.2} mm",
+                    if round { "rounded" } else { "bevelled" },
                     self.name_of(id)
                 ))
             }
@@ -1411,6 +2564,49 @@ impl<K: GeometryKernel> Editor<K> {
         }
 
         closest
+    }
+
+    /// The ray under a pixel: where it starts and which way it goes.
+    /// Across the view, to the right.
+    pub fn camera_right(&self) -> Option<Vec3> {
+        let forward = (self.camera.target - self.camera.eye()).normalize(0.0)?;
+        forward.cross(Vec3::Z).normalize(0.0)
+    }
+
+    fn ray_at(&self, x: f64, y: f64) -> Option<(Vec3, Vec3)> {
+        let (width, height) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let eye = self.camera.eye();
+        let forward = (self.camera.target - eye).normalize(1.0e-12)?;
+        let right = forward.cross(Vec3::Z).normalize(1.0e-12)?;
+        let up = right.cross(forward);
+        let h_tan = (self.camera.fov_y * 0.5).tan();
+        let across = (2.0 * x / width - 1.0) * h_tan * width / height;
+        let upward = (1.0 - 2.0 * y / height) * h_tan;
+        let dir = (forward + right * across + up * upward).normalize(1.0e-12)?;
+        Some((eye, dir))
+    }
+
+    /// Where a pixel falls on the plane being sketched on, to the nearest whole
+    /// unit, or `None` where the plane is edge-on or behind the eye.
+    pub fn sketch_point_at(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let plane = self.sketch_state.plane;
+        let u = plane.x_axis.normalize(1.0e-12)?;
+        let v = plane.y_axis.normalize(1.0e-12)?;
+        let normal = u.cross(v);
+        let (eye, dir) = self.ray_at(x, y)?;
+        let facing = dir.dot(normal);
+        if facing.abs() < 1.0e-6 {
+            return None;
+        }
+        let t = (plane.origin - eye).dot(normal) / facing;
+        if t <= 0.0 {
+            return None;
+        }
+        let at = eye + dir * t - plane.origin;
+        Some((at.dot(u).round(), at.dot(v).round()))
     }
 
     pub fn find_closest_face(&mut self, cursor_x: f64, cursor_y: f64) -> Option<(NodeId, u32)> {
@@ -1730,6 +2926,52 @@ impl<K: GeometryKernel> Editor<K> {
         Ok(message)
     }
 
+    /// Writes 3MF: what is selected, groups with what is in them, or everything
+    /// that is seen. As with STEP, the path is not remembered.
+    pub fn export_3mf(&mut self, plate: bool, path: Option<PathBuf>) -> Result<String, String> {
+        let selected = self.selection();
+        let ids = if selected.is_empty() {
+            self.all_solids()
+                .into_iter()
+                .filter(|id| self.doc.node(*id).is_ok_and(|n| n.visible))
+                .collect()
+        } else {
+            self.doc.bodies_under(&selected)
+        };
+        if ids.is_empty() {
+            return Err(String::from("nothing to export"));
+        }
+        let mut parts = Vec::new();
+        for id in &ids {
+            let node = self.doc.node(*id).map_err(|e| e.to_string())?;
+            // As it is drawn: finer than any nozzle.
+            let mesh = self
+                .doc
+                .kernel()
+                .tessellate(node.body, self.doc.quality())
+                .map_err(|e| format!("could not export {}: {e}", node.name))?;
+            parts.push(w3d_format::three_mf::Part {
+                name: node.name.clone(),
+                color: node.color,
+                mesh,
+            });
+        }
+        let packed = w3d_format::three_mf::write(&parts, self.doc.unit(), plate)
+            .map_err(|e| format!("could not export 3MF: {e}"))?;
+        let target = path.unwrap_or_else(|| match &self.path {
+            Some(path) => path.with_extension("3mf"),
+            None => PathBuf::from("untitled.3mf"),
+        });
+        std::fs::write(&target, packed.bytes)
+            .map_err(|e| format!("could not write {}: {e}", target.display()))?;
+        let mut message = format!("exported {} part(s) to {}", ids.len(), target.display());
+        if !packed.open.is_empty() {
+            message += &format!("; not closed: {}", packed.open.join(", "));
+        }
+        self.status = message.clone();
+        Ok(message)
+    }
+
     /// Adds the solids in a STEP file to this document.
     ///
     /// Unlike [`Editor::open`], which replaces the document around a kernel,
@@ -1791,6 +3033,9 @@ impl<K: GeometryKernel> Editor<K> {
 
     fn boolean(&mut self, op: BooleanOp) -> Result<String, String> {
         let selected = self.selection();
+        if op == BooleanOp::Union && selected.len() > 2 {
+            return self.unite(&selected);
+        }
         let [a, b] = selected[..] else {
             return Err(format!(
                 "a boolean needs exactly two bodies selected, not {}",
@@ -1809,16 +3054,51 @@ impl<K: GeometryKernel> Editor<K> {
         }
     }
 
+    /// All of them as one solid, which keeps the name of the first. All or
+    /// none: with one that cannot be joined, everything is as it was.
+    fn unite(&mut self, parts: &[NodeId]) -> Result<String, String> {
+        if parts
+            .iter()
+            .any(|&id| self.doc.node(id).is_ok_and(Node::is_group))
+        {
+            return Err(String::from("only solids can be united, and not groups"));
+        }
+        let name = self.name_of(parts[0]);
+        self.doc.begin_transaction("Union");
+        let mut made = Ok(parts[0]);
+        for &next in &parts[1..] {
+            made = made.and_then(|whole| self.doc.boolean(BooleanOp::Union, whole, next));
+        }
+        if let Ok(id) = made {
+            let _ = self.doc.rename(id, name.clone());
+        }
+        self.doc.commit_transaction();
+        match made {
+            Ok(id) => {
+                self.doc.clear_selection();
+                let _ = self.doc.select(id);
+                Ok(format!("{} parts are one: {name}", parts.len()))
+            }
+            Err(e) => {
+                self.doc.undo();
+                Err(format!("these do not join: {e}"))
+            }
+        }
+    }
+
     fn delete_selected(&mut self) -> Result<String, String> {
         let selected = self.selection();
         if selected.is_empty() {
             return Err(String::from("nothing selected"));
         }
-        for id in &selected {
-            if let Err(e) = self.doc.remove(*id) {
-                return Err(format!("could not delete: {e}"));
-            }
+        // A group goes with what is in it. Taking only the group away is
+        // `Ungroup`, and says so.
+        let all = self.doc.nodes_under(&selected);
+        self.doc.begin_transaction("Delete");
+        for id in all {
+            let _ = self.doc.remove(id);
         }
+        self.doc.commit_transaction();
         self.doc.clear_selection();
         Ok(format!("deleted {}", selected.len()))
     }
@@ -2180,7 +3460,7 @@ mod tests {
         let before = e.document().len();
         e.run(Command::FilletSelectedEdge(1.0));
         assert!(
-            e.status().contains("arista"),
+            e.status().contains("edge"),
             "the refusal should name what is missing, got {}",
             e.status()
         );
@@ -2197,7 +3477,7 @@ mod tests {
         e.run(Command::AddBox);
         e.run(Command::ChamferSelectedEdge(0.0));
         assert!(
-            e.status().contains("positivo") || e.status().contains("arista"),
+            e.status().contains("positive") || e.status().contains("edge"),
             "got {}",
             e.status()
         );
@@ -2244,6 +3524,257 @@ mod tests {
 
         e.run(Command::SetView(ViewDirection::Iso));
         assert!(e.status().contains("isometric"));
+
+        // Where the eye is, and not only what the status says: until
+        // 2026-12-29 Top and Iso looked up from underneath, Front was the right
+        // side and Right was the back, each with the right word beside it.
+        let mut from = |view| {
+            e.run(Command::SetView(view));
+            (e.camera().eye() - e.camera().target) * (1.0 / e.camera().distance)
+        };
+        assert!(from(ViewDirection::Top).z > 0.99);
+        assert!(from(ViewDirection::Bottom).z < -0.99);
+        assert!(from(ViewDirection::Back).y > 0.99);
+        assert!(from(ViewDirection::Left).x < -0.99);
+        assert!(from(ViewDirection::Front).y < -0.99);
+        assert!(from(ViewDirection::Right).x > 0.99);
+        let iso = from(ViewDirection::Iso);
+        assert!(iso.x > 0.0 && iso.y < 0.0 && iso.z > 0.0, "{iso:?}");
+    }
+
+    fn click(e: &mut Editor<FakeKernel>, x: f64, y: f64) -> Reaction {
+        e.input(Input::Down {
+            x,
+            y,
+            button: Button::Left,
+            additive: false,
+            ctrl: false,
+            alt: false,
+        });
+        e.input(Input::Up {
+            button: Button::Left,
+        })
+    }
+
+    #[test]
+    fn clicking_while_sketching_places_corners_and_selects_nothing() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.set_viewport(1000, 1000);
+        e.run(Command::SetView(ViewDirection::Top));
+        e.run(Command::EnterSketchMode);
+        for (x, y) in [(300.0, 700.0), (700.0, 700.0), (500.0, 300.0)] {
+            assert_eq!(click(&mut e, x, y), Reaction::Redraw, "not a pick");
+        }
+        let points = e.sketch_state().points.clone();
+        // Seen from above, right is +X and up is +Y.
+        assert!(points[0].0 < 0.0 && points[1].0 > 0.0, "{points:?}");
+        assert!(points[0].1 < 0.0 && points[2].1 > 0.0, "{points:?}");
+        e.run(Command::FinishSketch);
+        assert_eq!(e.document().len(), 2);
+
+        // From the side the plane is a line, and there is nothing to click.
+        e.run(Command::SetView(ViewDirection::Front));
+        e.camera.target = Vec3::ZERO;
+        e.run(Command::EnterSketchMode);
+        click(&mut e, 500.0, 500.0);
+        assert!(e.sketch_state().points.is_empty());
+        assert!(e.status().contains("edge-on"), "{}", e.status());
+    }
+
+    #[test]
+    fn a_group_turns_about_its_joint_as_one_thing() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.run(Command::Rename(String::from("joint")));
+        let joint = e.selection()[0];
+        e.run(Command::AddBox);
+        e.run(Command::MoveTo(Vec3::new(0.0, 0.0, -40.0)));
+        let arm = e.selection()[0];
+        e.select_row(joint, true);
+        e.run(Command::GroupSelection);
+        e.run(Command::PivotOn(joint));
+        e.document_mut().clear_history();
+
+        e.run(Command::RotateBy(Vec3::new(-90.0, 0.0, 0.0)));
+
+        // Hanging down, a quarter turn forwards: out in front, towards -Y.
+        let at = e.document().bounds(arm).unwrap().center();
+        assert!(
+            (at - Vec3::new(0.0, -40.0, 0.0)).length() < 1.0e-6,
+            "{at:?}"
+        );
+        assert_eq!(e.document().bounds(joint).unwrap().center(), Vec3::ZERO);
+        assert_eq!(e.document_mut().undo(), Some("Pose"));
+        assert_eq!(e.document_mut().undo(), None);
+    }
+
+    /// An upper arm hanging from a shoulder, with a forearm hanging from an
+    /// elbow inside it: `(editor, arm, forearm, hand)`.
+    fn arm() -> (Editor<FakeKernel>, NodeId, NodeId, NodeId) {
+        let mut e = editor();
+        let mut part = |z: f64| {
+            e.run(Command::AddBox);
+            e.run(Command::MoveTo(Vec3::new(0.0, 0.0, z)));
+            e.selection()[0]
+        };
+        let (shoulder, elbow, hand) = (part(0.0), part(-40.0), part(-80.0));
+        e.select_row(elbow, false);
+        e.select_row(hand, true);
+        e.run(Command::GroupSelection);
+        let forearm = e.selection()[0];
+        e.run(Command::PivotOn(elbow));
+        e.select_row(shoulder, false);
+        e.select_row(forearm, true);
+        e.run(Command::GroupSelection);
+        let arm = e.selection()[0];
+        e.run(Command::PivotOn(shoulder));
+        (e, arm, forearm, hand)
+    }
+
+    fn at(e: &Editor<FakeKernel>, id: NodeId) -> Vec3 {
+        e.document().bounds(id).unwrap().center()
+    }
+
+    #[test]
+    fn a_bent_elbow_goes_on_bending_about_itself_wherever_the_arm_is() {
+        let (mut e, arm, forearm, hand) = arm();
+        // The arm out to the side, then the elbow bent, then bent further.
+        e.run(Command::Pose(Vec3::new(0.0, -90.0, 0.0)));
+        assert!((at(&e, hand) - Vec3::new(80.0, 0.0, 0.0)).length() < 1.0e-6);
+        e.select_row(forearm, false);
+        assert_eq!(e.pivot().map(|p| (p.x - 40.0).abs() < 1.0e-6), Some(true));
+        e.run(Command::Pose(Vec3::new(-90.0, 0.0, 0.0)));
+        assert!((at(&e, hand) - Vec3::new(40.0, -40.0, 0.0)).length() < 1.0e-6);
+        // The arm goes back down, and the elbow is as bent as it was.
+        e.select_row(arm, false);
+        e.run(Command::Pose(Vec3::ZERO));
+        assert!((at(&e, hand) - Vec3::new(0.0, -40.0, -40.0)).length() < 1.0e-6);
+        let elbow = e.document().node(forearm).unwrap().joint.unwrap();
+        assert_eq!(elbow.pose, Vec3::new(-90.0, 0.0, 0.0));
+
+        // And one step back is one step: the solids and the joint together.
+        e.run(Command::Undo);
+        assert!((at(&e, hand) - Vec3::new(40.0, -40.0, 0.0)).length() < 1.0e-6);
+        let shoulder = e.document().node(arm).unwrap().joint.unwrap();
+        assert_eq!(shoulder.pose, Vec3::new(0.0, -90.0, 0.0));
+    }
+
+    #[test]
+    fn a_joint_goes_where_its_limb_is_moved_and_is_mirrored_with_it() {
+        let (mut e, _, forearm, _) = arm();
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, -40.0)));
+        let joint = |e: &Editor<FakeKernel>, id| e.document().node(id).unwrap().joint.unwrap();
+        assert!((joint(&e, forearm).at - Vec3::new(30.0, 0.0, -40.0)).length() < 1.0e-6);
+        e.run(Command::MirrorCopy(Axis::X));
+        let twin = e.selected_joint().unwrap().1;
+        assert!((twin.at - Vec3::new(-30.0, 0.0, 0.0)).length() < 1.0e-6);
+        // Both arms raised by the same number go up on their own side of one
+        // plane: X is the same way on both.
+        assert_eq!(twin.x, Vec3::X);
+    }
+
+    #[test]
+    fn a_part_leads_to_its_limb_and_that_to_the_one_above() {
+        let (mut e, arm, forearm, hand) = arm();
+        e.select_row(hand, false);
+        assert!(e.selected_joint().is_none());
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [forearm]);
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [arm]);
+        e.run(Command::SelectLimb);
+        assert_eq!(e.selection(), [arm]);
+        e.run(Command::ClearPivot);
+        assert!(e.selected_joint().is_none());
+    }
+
+    #[test]
+    fn sections_that_are_not_a_solid_yet_are_kept_to_be_put_right() {
+        let mut e = editor();
+        e.run(Command::StartSections);
+        let mut sections = e.sections().unwrap().clone();
+        sections.list[1].height = -5.0;
+        e.run(Command::SetSections(sections.clone()));
+        assert!(e.try_run(Command::FinishSections).is_err());
+        assert_eq!(e.sections(), Some(&sections));
+        assert!(e.document().is_empty());
+
+        sections.list[1].height = 30.0;
+        sections.list[1].width = 14.0;
+        e.run(Command::SetSections(sections));
+        e.run(Command::FinishSections);
+        assert!(e.sections().is_none());
+        let size = e.selection_bounds().unwrap().size();
+        assert!(
+            (size - Vec3::new(14.0, 10.0, 30.0)).length() < 1.0e-6,
+            "{size:?}"
+        );
+        e.run(Command::StartSections);
+        e.run(Command::Escape);
+        assert!(e.sections().is_none());
+    }
+
+    #[test]
+    fn a_size_is_what_was_asked_for_and_nonsense_changes_nothing() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.run(Command::MoveTo(Vec3::new(3.0, 4.0, 5.0)));
+        e.run(Command::Resize(Vec3::new(2.0, 30.0, 7.0)));
+        let bounds = e.selection_bounds().unwrap();
+        assert!((bounds.size() - Vec3::new(2.0, 30.0, 7.0)).length() < 1.0e-6);
+        assert!((bounds.center() - Vec3::new(3.0, 4.0, 5.0)).length() < 1.0e-6);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            e.run(Command::Resize(Vec3::new(bad, 1.0, 1.0)));
+            assert_eq!(e.selection_bounds().unwrap(), bounds, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_group_taken_apart_leaves_its_parts_and_comes_back_in_one_step() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        let part = e.selection()[0];
+        e.run(Command::GroupSelection);
+        e.run(Command::Ungroup);
+        assert_eq!(e.document().len(), 1);
+        assert_eq!(e.document().parent_of(part), None);
+        assert_eq!(e.selection(), [part]);
+        e.run(Command::Undo);
+        assert_eq!(e.document().len(), 2);
+        assert!(e.document().parent_of(part).is_some());
+
+        e.run(Command::ClearSelection);
+        e.document_mut().select(part).unwrap();
+        e.run(Command::Ungroup);
+        assert_eq!(e.document().len(), 2, "a solid is not a group");
+    }
+
+    #[test]
+    fn showing_one_part_alone_twice_shows_everything() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.run(Command::AddSphere);
+        let ball = e.selection()[0];
+        let seen = |e: &Editor<FakeKernel>| e.document().nodes().filter(|(_, n)| n.visible).count();
+        e.run(Command::ShowOnly(ball));
+        assert_eq!(seen(&e), 1);
+        assert!(e.document().node(ball).unwrap().visible);
+        e.run(Command::ShowOnly(ball));
+        assert_eq!(seen(&e), 2);
+
+        e.run(Command::DeleteOthers);
+        assert_eq!(e.document().len(), 1);
+        e.run(Command::DuplicateBy(Vec3::new(50.0, 0.0, 0.0)));
+        assert_eq!(e.selection_bounds().unwrap().center().x, 50.0);
+        assert_eq!(e.document().bounds(ball).unwrap().center().x, 0.0);
+    }
+
+    #[test]
+    fn a_mirrored_part_is_named_for_the_other_side() {
+        assert_eq!(other_side("arm_l"), "arm_r");
+        assert_eq!(other_side("Arm R"), "Arm L");
+        assert_eq!(other_side("chest"), "chest mirrored");
     }
 
     #[test]
@@ -2645,6 +4176,15 @@ mod tests {
         // Clearing hover
         e.clear_hovered_face();
         assert_eq!(e.hovered_face(), None);
+
+        // What was under the pointer is known a frame late, and is not lit if a
+        // shape has been begun since.
+        e.run(Command::StartClay);
+        e.hover_picked(Pick {
+            object: id.index(),
+            face: 2,
+        });
+        assert_eq!((e.hovered_face(), e.hovered_body()), (None, None));
     }
 
     #[test]
@@ -2886,5 +4426,444 @@ mod tests {
         let undone_bounds = e.document().bounds(id).unwrap();
         assert!((undone_bounds.min - initial_bounds.min).length() < 1e-6);
         assert!((undone_bounds.max - initial_bounds.max).length() < 1e-6);
+    }
+
+    fn looking_from_the_front() -> Editor<FakeKernel> {
+        let mut e = editor();
+        e.set_viewport(1000, 800);
+        e
+    }
+
+    fn drag_shape(e: &mut Editor<FakeKernel>, from: (f64, f64), to: (f64, f64), alt: bool) {
+        e.input(Input::Down {
+            x: from.0,
+            y: from.1,
+            button: Button::Left,
+            additive: false,
+            ctrl: false,
+            alt,
+        });
+        for i in 1..=10 {
+            let t = f64::from(i) / 10.0;
+            e.input(Input::Move {
+                x: from.0 + (to.0 - from.0) * t,
+                y: from.1 + (to.1 - from.1) * t,
+            });
+        }
+        e.input(Input::Up {
+            button: Button::Left,
+        });
+    }
+
+    fn extent(e: &Editor<FakeKernel>) -> Aabb {
+        let mut all = Aabb::EMPTY;
+        for ring in e.sections().unwrap().net() {
+            for p in ring {
+                all.expand(p);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_drag_on_the_shape_pulls_it_and_one_beside_it_turns_the_view() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        in_front(&mut e, Kind::Build);
+        let (whole, eye) = (extent(&e).size(), e.camera().eye());
+        drag_shape(&mut e, (500.0, 400.0), (520.0, 400.0), false);
+        assert!(extent(&e).size().y > whole.y + 0.1, "{:?}", extent(&e));
+        assert_eq!(e.camera().eye(), eye);
+        e.run(Command::Undo);
+        assert_eq!(extent(&e).size(), whole);
+        drag_shape(&mut e, (500.0, 400.0), (520.0, 400.0), true);
+        assert!(extent(&e).min.y > -whole.y / 2.0 + 0.05, "{:?}", extent(&e));
+        drag_shape(&mut e, (10.0, 10.0), (60.0, 10.0), false);
+        assert!((e.camera().eye() - eye).length() > 0.1);
+    }
+
+    #[test]
+    fn with_symmetry_a_shape_taken_hold_of_grows_on_both_sides() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::SetBrush(Brush {
+            kind: Kind::Move,
+            ..e.brush()
+        }));
+        // The right-hand edge of it, found from the middle outwards.
+        let edge = (500..1000)
+            .rev()
+            .map(f64::from)
+            .find(|&x| {
+                e.input(Input::Move { x, y: 400.0 });
+                e.brush_ring().is_some()
+            })
+            .unwrap();
+        for (symmetry, both) in [(false, false), (true, true)] {
+            if symmetry {
+                e.run(Command::Undo);
+                e.run(Command::ToggleSymmetry);
+            }
+            // `edge` is already a little beside the shape.
+            drag_shape(&mut e, (edge, 400.0), (edge + 60.0, 400.0), false);
+            let all = extent(&e);
+            assert!(all.max.x > 11.0, "{all:?}");
+            assert_eq!(all.min.x < -11.0, both, "{all:?}");
+        }
+    }
+
+    #[test]
+    fn a_shape_taken_up_again_stays_the_same_part_where_it_was() {
+        let mut e = editor();
+        e.run(Command::StartClay);
+        e.run(Command::FinishSections);
+        e.run(Command::Rename(String::from("head")));
+        e.run(Command::MoveTo(Vec3::new(0.0, 0.0, 50.0)));
+        assert!(e.can_sculpt());
+        e.run(Command::Sculpt);
+        let mut sections = e.sections().unwrap().clone();
+        for s in &mut sections.list {
+            s.width *= 2.0;
+        }
+        e.run(Command::SetSections(sections));
+        e.run(Command::FinishSections);
+        assert_eq!(e.document().len(), 1);
+        let bounds = e.selection_bounds().unwrap();
+        assert!((bounds.size().x - 40.0).abs() < 0.1, "{bounds:?}");
+        assert!((bounds.center().z - 50.0).abs() < 0.1, "{bounds:?}");
+        assert_eq!(e.name_of(e.selection()[0]), "head");
+        // A solid that has been cut is not its sections any more.
+        e.run(Command::Fillet);
+        assert!(!e.can_sculpt());
+    }
+
+    #[test]
+    fn with_symmetry_the_other_side_follows_in_one_step() {
+        let mut e = editor();
+        e.run(Command::ToggleSymmetry);
+        e.run(Command::AddSphere);
+        assert_eq!(e.document().len(), 1, "it crosses the middle");
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, 0.0)));
+        e.run(Command::Rename(String::from("ball_l")));
+        e.run(Command::SetColor(Some([1, 2, 3])));
+        let opposite = |e: &Editor<FakeKernel>, name: &str| {
+            let found = e.document().nodes().find(|(_, n)| n.name == name);
+            found.map(|(id, n)| (id, n.color, n.is_group()))
+        };
+        let (twin, color, _) = opposite(&e, "ball_r").unwrap();
+        assert_eq!(color, Some([1, 2, 3]));
+        assert!((e.document().bounds(twin).unwrap().center().x + 30.0).abs() < 0.1);
+
+        let ball = e.selection()[0];
+        e.run(Command::AddBox);
+        e.run(Command::MoveTo(Vec3::new(30.0, 0.0, 40.0)));
+        e.run(Command::Rename(String::from("box_l")));
+        let _ = e.document_mut().select(ball);
+        e.run(Command::GroupSelection);
+        e.run(Command::Rename(String::from("arm_l")));
+        let (arm, _, group) = opposite(&e, "arm_r").unwrap();
+        assert!(group);
+        assert_eq!(e.document().children_of(arm).len(), 2);
+        assert_eq!(e.document().len(), 6);
+
+        // What one step did, one step takes back.
+        e.run(Command::Undo);
+        assert!(opposite(&e, "arm_r").is_none());
+        e.run(Command::Redo);
+        e.run(Command::DeleteSelected);
+        assert!(opposite(&e, "arm_r").is_none());
+        assert_eq!(e.document().len(), 0, "with what was in them");
+    }
+
+    #[test]
+    fn a_part_cut_from_another_keeps_its_colour_and_a_colour_can_be_chosen_whole() {
+        let mut e = editor();
+        e.run(Command::AddBox);
+        e.run(Command::SetColor(Some([9, 9, 9])));
+        let a = e.selection()[0];
+        e.run(Command::AddSphere);
+        let b = e.selection()[0];
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(a);
+        let _ = e.document_mut().select(b);
+        e.run(Command::Boolean(BooleanOp::Difference));
+        assert_eq!(e.selection_color(), Some([9, 9, 9]));
+        e.run(Command::AddBox);
+        e.run(Command::SetColor(Some([9, 9, 9])));
+        e.run(Command::AddSphere);
+        e.run(Command::SetColor(Some([1, 1, 1])));
+        let first = e.document().nodes().next().unwrap().0;
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(first);
+        e.run(Command::SelectSameColor);
+        assert_eq!(e.selection().len(), 2);
+    }
+
+    fn in_front(e: &mut Editor<FakeKernel>, kind: Kind) {
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::SetBrush(Brush { kind, ..e.brush() }));
+    }
+
+    #[test]
+    fn a_shape_is_made_longer_by_its_end_and_taken_somewhere_else_whole() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        in_front(&mut e, Kind::Move);
+        let was = extent(&e);
+        // The top of it, from the middle of the view upwards.
+        let top = (0..400)
+            .map(f64::from)
+            .find(|&y| {
+                e.input(Input::Move { x: 500.0, y });
+                e.brush_ring().is_some()
+            })
+            .unwrap();
+        drag_shape(&mut e, (500.0, top + 20.0), (500.0, top - 80.0), false);
+        let longer = extent(&e);
+        assert!(longer.max.z > was.max.z + 3.0, "{longer:?}");
+        assert!((longer.min.z - was.min.z).abs() < 1.0e-9);
+        assert!((longer.size().x - was.size().x).abs() < 1.0e-6);
+
+        in_front(&mut e, Kind::Place);
+        drag_shape(&mut e, (500.0, 400.0), (700.0, 400.0), false);
+        let moved = extent(&e);
+        assert!(moved.min.x > was.min.x + 3.0);
+        assert!((moved.size() - longer.size()).length() < 1.0e-6);
+
+        in_front(&mut e, Kind::Scale);
+        drag_shape(&mut e, (500.0, 400.0), (500.0, 300.0), false);
+        let larger = extent(&e).size();
+        assert!(larger.x > 1.5 * moved.size().x && larger.z > 1.5 * moved.size().z);
+        for _ in 0..3 {
+            e.run(Command::Undo);
+        }
+        assert_eq!(extent(&e), was);
+    }
+
+    #[test]
+    fn an_outline_goes_the_way_it_is_dragged_and_the_view_stays() {
+        let mut e = looking_from_the_front();
+        e.run(Command::StartClay);
+        in_front(&mut e, Kind::Outline);
+        let was = extent(&e);
+        drag_shape(&mut e, (560.0, 300.0), (560.0, 250.0), false);
+        let longer = extent(&e);
+        assert!(longer.max.z > was.max.z + 1.0 && longer.min.z == was.min.z);
+        assert!((longer.size().x - was.size().x).abs() < 1.0e-6);
+        drag_shape(&mut e, (560.0, 400.0), (600.0, 400.0), false);
+        let wider = extent(&e);
+        assert!(wider.max.x > longer.max.x + 1.0);
+        assert!((wider.max.z - longer.max.z).abs() < 1.0e-9);
+        let eye = e.camera().eye();
+        e.run(Command::FinishSections);
+        assert_eq!(e.camera().eye(), eye);
+    }
+
+    #[test]
+    fn with_symmetry_a_shape_to_one_side_is_shown_opposite_and_settles_in_the_middle() {
+        let mut e = looking_from_the_front();
+        e.run(Command::ToggleSymmetry);
+        e.run(Command::StartClay);
+        in_front(&mut e, Kind::Place);
+        let one = e.shape_shown().unwrap().triangle_count();
+        drag_shape(&mut e, (500.0, 400.0), (508.0, 400.0), false);
+        assert!(extent(&e).center().x.abs() < 1.0e-9, "{:?}", extent(&e));
+        drag_shape(&mut e, (500.0, 400.0), (950.0, 400.0), false);
+        assert!(extent(&e).min.x > 0.0, "{:?}", extent(&e));
+        assert_eq!(e.shape_shown().unwrap().triangle_count(), 2 * one);
+        e.run(Command::FinishSections);
+        assert_eq!(e.document().len(), 2);
+    }
+
+    #[test]
+    fn a_ball_joint_is_placed_by_dragging_and_its_limb_bends_there() {
+        let mut e = looking_from_the_front();
+        e.run(Command::AddBox);
+        e.run(Command::Rename(String::from("thigh")));
+        let thigh = e.selection()[0];
+        e.run(Command::AddBox);
+        e.run(Command::MoveTo(Vec3::new(0.0, 0.0, -22.0)));
+        let shin = e.selection()[0];
+        e.run(Command::GroupSelection);
+        e.run(Command::Rename(String::from("lower leg")));
+        let lower = e.selection()[0];
+        e.document_mut().clear_selection();
+        assert!(e.try_run(Command::StartJoint).is_err());
+        let _ = e.document_mut().select(thigh);
+        let _ = e.document_mut().select(shin);
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::StartJoint);
+        let made = *e.jointing().unwrap();
+        assert!((made.joint.at - Vec3::new(0.0, 0.0, -11.0)).length() < 1.0e-6);
+        assert!(made.joint.fit < 0.0);
+
+        // By the ball, which is in the middle of the view here.
+        drag_shape(&mut e, (500.0, 400.0), (530.0, 400.0), false);
+        let at = e.jointing().unwrap().joint.at;
+        assert!(at.x > 1.0 && (at.z + 11.0).abs() < 1.0e-6, "{at:?}");
+        let eye = e.camera().eye();
+        drag_shape(&mut e, (20.0, 20.0), (60.0, 20.0), false);
+        assert!((e.camera().eye() - eye).length() > 0.1, "beside it");
+        assert_eq!(e.jointing().unwrap().joint.at, at);
+
+        e.run(Command::SwapJoint);
+        assert_eq!(e.jointing().unwrap().on, shin);
+        e.run(Command::FinishJoint);
+        assert!(e.jointing().is_none(), "{}", e.status());
+        assert_eq!(e.document().node(lower).unwrap().joint.unwrap().at, at);
+        assert_eq!(e.document().len(), 3);
+        // All of it, in one step.
+        e.run(Command::Undo);
+        assert!(e.document().node(lower).unwrap().joint.is_none());
+
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(thigh);
+        let _ = e.document_mut().select(shin);
+        e.run(Command::StartJoint);
+        e.run(Command::Escape);
+        assert!(e.jointing().is_none());
+        assert_eq!(e.selection().len(), 2, "only the joint was given up");
+    }
+
+    #[test]
+    fn one_part_is_folded_where_it_is_pressed_and_goes_no_further_than_it_folds() {
+        let mut e = looking_from_the_front();
+        e.run(Command::AddBox);
+        e.run(Command::Rename(String::from("finger")));
+        e.run(Command::Resize(Vec3::new(14.0, 14.0, 60.0)));
+        e.run(Command::MoveTo(Vec3::ZERO));
+        e.run(Command::SetView(ViewDirection::Front));
+        e.run(Command::ZoomToFit);
+        e.run(Command::StartJoint);
+        let made = *e.jointing().unwrap();
+        assert!(made.is_cut() && made.kind == JointKind::Hinge);
+        assert!((made.fold.way.z.abs() - 1.0).abs() < 1.0e-9, "{made:?}");
+        assert!((made.fold.towards - -Vec3::Y).length() < 1.0e-9);
+        assert!((made.joint.radius - 6.3).abs() < 1.0e-6);
+
+        // To one side of the middle and above it: it is on the line all the same.
+        drag_shape(&mut e, (505.0, 320.0), (505.0, 320.0), false);
+        let at = e.jointing().unwrap().joint.at;
+        assert!(
+            at.z > 5.0 && at.x.abs() < 1.0e-6 && at.y.abs() < 1.0e-6,
+            "{at:?}"
+        );
+        drag_shape(&mut e, (500.0, 320.0), (540.0, 360.0), false);
+        let lower = e.jointing().unwrap().joint.at;
+        assert!(lower.z < at.z - 2.0 && lower.x.abs() < 1.0e-6, "{lower:?}");
+
+        let way = e.jointing().unwrap().fold.way;
+        e.run(Command::SwapJoint);
+        assert_eq!(e.jointing().unwrap().fold.way, -way);
+        e.run(Command::TurnFold);
+        assert!(e.jointing().unwrap().fold.towards.y.abs() < 1.0e-9);
+        assert_eq!(e.fold_path().len(), 3);
+        let one_part = e.try_run(Command::SetJointKind(JointKind::Ball));
+        assert!(one_part.is_err());
+        e.run(Command::Escape);
+        assert!(e.jointing().is_none());
+    }
+
+    #[test]
+    fn a_hinge_between_two_parts_bends_its_limb_one_way() {
+        let mut e = looking_from_the_front();
+        for (name, up) in [("thigh", 0.0), ("shin", -22.0)] {
+            e.run(Command::AddBox);
+            e.run(Command::Rename(String::from(name)));
+            e.run(Command::MoveTo(Vec3::new(0.0, 0.0, up)));
+        }
+        let shin = e.selection()[0];
+        e.run(Command::GroupSelection);
+        let lower = e.selection()[0];
+        let thigh = e.document().nodes().find(|(_, n)| n.name == "thigh");
+        let thigh = thigh.unwrap().0;
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(thigh);
+        let _ = e.document_mut().select(shin);
+        e.run(Command::StartJoint);
+        assert_eq!(e.jointing().unwrap().kind, JointKind::Ball);
+        assert!(e.fold_path().is_empty());
+        e.run(Command::SetJointKind(JointKind::Hinge));
+        // A knee closes to the back.
+        e.run(Command::TurnFold);
+        e.run(Command::TurnFold);
+        assert!((e.jointing().unwrap().fold.towards - Vec3::Y).length() < 1.0e-9);
+        e.run(Command::FinishJoint);
+        assert!(e.jointing().is_none(), "{}", e.status());
+        let joint = e.document().node(lower).unwrap().joint.unwrap();
+        assert_eq!(joint.folds, Some(100.0));
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(lower);
+        e.run(Command::Pose(Vec3::new(400.0, 20.0, 0.0)));
+        let bent = e.selected_joint().unwrap().1;
+        assert_eq!(bent.pose, Vec3::new(100.0, 0.0, 0.0));
+        let at = e.document().bounds(shin).unwrap().center();
+        assert!(at.y > 3.0, "behind the thigh: {at:?}");
+        // By its ring as well: it is shut already.
+        e.run(Command::RotateBy(Vec3::new(0.0, 0.0, 30.0)));
+        let pose = e.selected_joint().unwrap().1.pose;
+        assert!(pose.y == 0.0 && pose.z == 0.0, "{pose:?}");
+        // The kind that was used last is the one offered next.
+        assert_eq!(e.joint_kind, JointKind::Hinge);
+    }
+
+    #[test]
+    fn a_limb_joined_to_the_middle_is_joined_on_both_sides() {
+        let mut e = editor();
+        e.run(Command::ToggleSymmetry);
+        e.run(Command::AddBox);
+        e.run(Command::Rename(String::from("chest")));
+        let chest = e.selection()[0];
+        e.run(Command::AddSphere);
+        e.run(Command::Rename(String::from("arm_l")));
+        e.run(Command::MoveTo(Vec3::new(24.0, 0.0, 0.0)));
+        let arm = e.selection()[0];
+        let body = |e: &Editor<FakeKernel>, name: &str| {
+            let found = e.document().nodes().find(|(_, n)| n.name == name);
+            found.map(|(_, n)| n.body).unwrap()
+        };
+        let before = body(&e, "arm_r");
+        e.document_mut().clear_selection();
+        let _ = e.document_mut().select(chest);
+        let _ = e.document_mut().select(arm);
+        e.run(Command::StartJoint);
+        assert_eq!(e.joint_rings().len(), 8);
+        e.run(Command::FinishJoint);
+        assert_ne!(body(&e, "arm_r"), before, "{}", e.status());
+        assert_eq!(e.document().len(), 3);
+        e.run(Command::Undo);
+        assert_eq!(body(&e, "arm_r"), before);
+    }
+
+    #[test]
+    fn what_is_seen_is_written_as_3mf() {
+        let mut e = editor();
+        let path = std::env::temp_dir().join(format!("w3d-{}.3mf", std::process::id()));
+        assert!(e.export_3mf(true, Some(path.clone())).is_err());
+        e.run(Command::AddBox);
+        e.run(Command::AddSphere);
+        let hidden = e.selection()[0];
+        e.run(Command::SetVisible(hidden, false));
+        e.run(Command::ClearSelection);
+        e.run(Command::Export3mfPath {
+            plate: true,
+            path: path.clone(),
+        });
+        assert!(
+            e.status().starts_with("exported 1 part(s)"),
+            "{}",
+            e.status()
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            w3d_format::zip::read(&bytes)
+                .unwrap()
+                .contains_key("3D/3dmodel.model")
+        );
     }
 }

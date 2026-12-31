@@ -41,8 +41,8 @@
 //! kernel that cannot subtract one box from another is not a kernel.
 
 use crate::{
-    Aabb, Body, BooleanOp, Capability, GeometryKernel, KernelError, Mat4, Mesh, Profile, Quality,
-    SketchPlane, Tolerance, Vec3,
+    Aabb, Body, BooleanOp, Capability, Facets, GeometryKernel, KernelError, Mat4, Mesh, Profile,
+    Quality, SketchPlane, Tolerance, Vec3,
 };
 
 pub struct Check {
@@ -1198,6 +1198,16 @@ fn probe_declines<K: GeometryKernel>(
                 Err(KernelError::Unsupported(_))
             ))
         }
+        Capability::Polyhedron => Ok(unsupported(&k.polyhedron(&holed()))),
+        Capability::SmoothProfile => Ok(matches!(
+            k.extrude(
+                &Profile::Smooth {
+                    vertices: ellipse(4.0, 3.0),
+                },
+                5.0
+            ),
+            Err(KernelError::Unsupported(_))
+        )),
         Capability::StepExport => Ok(matches!(
             k.export_step(&[b]),
             Err(KernelError::Unsupported(_))
@@ -1270,6 +1280,42 @@ fn corners<K: GeometryKernel>(k: &mut K) -> core::result::Result<Corners, String
 }
 
 /// What a body's mesh says its volume is, with the mesh checked first.
+/// Sixteen points of an ellipse, counter-clockwise.
+fn ellipse(a: f64, b: f64) -> Vec<(f64, f64)> {
+    (0..16)
+        .map(|i| (f64::from(i) / 16.0 * core::f64::consts::TAU).sin_cos())
+        .map(|(sin, cos)| (a * cos, b * sin))
+        .collect()
+}
+
+/// A block of 10 by 10 by 4 with a square of 4 by 4 through it, the ends of it
+/// one face each with a hole.
+fn holed() -> Facets {
+    let ring = |far: f64, z: f64| {
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(x, y)| Vec3::new(x * far, y * far, z))
+    };
+    let points = [
+        ring(5.0, 0.0),
+        ring(5.0, 4.0),
+        ring(2.0, 0.0),
+        ring(2.0, 4.0),
+    ];
+    let mut faces = vec![
+        vec![vec![3, 2, 1, 0], vec![8, 9, 10, 11]],
+        vec![vec![4, 5, 6, 7], vec![15, 14, 13, 12]],
+    ];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        faces.push(vec![vec![i, j, j + 4, i + 4]]);
+        faces.push(vec![vec![j + 8, i + 8, i + 12, j + 12]]);
+    }
+    Facets {
+        points: points.concat(),
+        faces,
+    }
+}
+
 fn volume_of<K: GeometryKernel>(
     k: &K,
     body: Body,
@@ -1328,6 +1374,109 @@ fn geometry_checks<K: GeometryKernel>(
             within(got, 48.0, 1.0e-3),
             format!("a 2x4x6 box tessellated to a volume of {got}, not 48"),
         )
+    });
+
+    check!(
+        checks,
+        "a smooth profile is the curve and not the polygon",
+        {
+            if k.supports(Capability::SmoothProfile) {
+                // The polygon through these points holds 2.6% less.
+                let smooth = Profile::Smooth {
+                    vertices: ellipse(6.0, 4.0),
+                };
+                let area = core::f64::consts::PI * 24.0;
+                let body = k.extrude(&smooth, 5.0).map_err(|e| e.to_string())?;
+                let volume = volume_of(k, body, quality)?;
+                require(
+                    within(volume, area * 5.0, 1.0e-2),
+                    format!("an ellipse of {area} by 5 weighs {volume}"),
+                )?;
+
+                // And three of them, thicker in the middle: through all three, and
+                // not a barrel between the first and the last.
+                if k.supports(Capability::MultiSectionLoft) {
+                    let sections = [(6.0, 4.0), (9.0, 6.0), (6.0, 4.0)];
+                    let profiles = sections.map(|(a, b)| Profile::Smooth {
+                        vertices: ellipse(a, b),
+                    });
+                    let planes = [0.0, 10.0, 20.0].map(|z| SketchPlane {
+                        origin: Vec3::new(0.0, 0.0, z),
+                        ..SketchPlane::default()
+                    });
+                    let body = k.loft(&profiles, &planes).map_err(|e| e.to_string())?;
+                    let size = k.bounds(body).map_err(|e| e.to_string())?.size();
+                    require(
+                        within(size.x, 18.0, 1.0e-2)
+                            && within(size.y, 12.0, 1.0e-2)
+                            && within(size.z, 20.0, 1.0e-2),
+                        format!("three ellipses, 18 by 12 at the widest, measure {size:?}"),
+                    )?;
+                    let volume = volume_of(k, body, quality)?;
+                    require(volume > area * 20.0, format!("it weighs {volume}"))?;
+                }
+            }
+            Ok(())
+        }
+    );
+
+    check!(checks, "a solid said face by face is that solid", {
+        if k.supports(Capability::Polyhedron) {
+            let holed = holed();
+            let body = k.polyhedron(&holed).map_err(|e| e.to_string())?;
+            let topology = k.topology(body).map_err(|e| e.to_string())?;
+            require(
+                topology.solids == 1,
+                format!("it is {} solids", topology.solids),
+            )?;
+            let volume = volume_of(k, body, quality)?;
+            require(
+                within(volume, 336.0, 1.0e-6),
+                format!("it weighs {volume} and not 336"),
+            )?;
+            let mut open = holed.clone();
+            open.faces.pop();
+            let mut turned = holed;
+            turned.faces[2][0].reverse();
+            for (what, facets) in [("a face short", open), ("one the wrong way", turned)] {
+                require(
+                    matches!(k.polyhedron(&facets), Err(KernelError::Degenerate(_))),
+                    format!("one with {what} is not refused"),
+                )?;
+            }
+        }
+        Ok(())
+    });
+
+    check!(checks, "a reflected solid is still the right way out", {
+        // A reflection turns every face over. A backend that maps the points
+        // and stops there hands back a solid whose inside is outside: it draws
+        // dark, and every boolean it is in is the wrong one. The sphere is here
+        // for its curved face, the wedge because its reflection is not itself.
+        let wedge = Profile::Polygon {
+            vertices: vec![(1.0, 0.0), (5.0, 0.0), (1.0, 3.0)],
+        };
+        for (name, body) in [
+            ("wedge", k.extrude(&wedge, 2.0).map_err(|e| e.to_string())?),
+            ("sphere", k.create_sphere(2.0).map_err(|e| e.to_string())?),
+        ] {
+            let before = volume_of(k, body, quality)?;
+            let there = k.bounds(body).map_err(|e| e.to_string())?;
+            let turned = k
+                .transform(body, &Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)))
+                .map_err(|e| e.to_string())?;
+            let after = volume_of(k, turned, quality)?;
+            let here = k.bounds(turned).map_err(|e| e.to_string())?;
+            require(
+                before > 0.0 && within(after, before, 1.0e-2),
+                format!("a {name} of volume {before} reflected to one of {after}"),
+            )?;
+            require(
+                close(here.min.x, -there.max.x, 1.0e-2) && close(here.max.x, -there.min.x, 1.0e-2),
+                format!("a {name} at {there:?} reflected in X to {here:?}"),
+            )?;
+        }
+        Ok(())
     });
 
     check!(checks, "a curved body is oriented outwards", {

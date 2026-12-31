@@ -13,9 +13,10 @@
 use std::sync::Arc;
 
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel};
+
 use w3d_render::{Gpu, PickPending, Renderer, Viewport};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -23,12 +24,16 @@ use winit::window::{Window, WindowId};
 use crate::editor::{Button, Command, Editor, Input, Reaction};
 use crate::gizmo;
 use crate::scene::Scene;
+use crate::touch::{Fingers, Held};
+use crate::ui;
 
 /// How the modeller was asked to run. A window that closes itself after a
 /// fixed number of frames is what makes this crate testable on a machine with
 /// no display but a virtual framebuffer.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Where to write what is on screen, each frame. See [`ui_map`].
+    pub ui_map: Option<std::path::PathBuf>,
     /// Quit after this many frames. `None` runs until closed.
     pub frames: Option<u32>,
     /// Write the last presented frame here, as a binary PPM.
@@ -41,10 +46,14 @@ pub struct Options {
     /// rather than a command because importing needs a file that exists and
     /// there is no file dialogue to name one with — see [`Command::ExportStep`].
     pub import_step: Option<std::path::PathBuf>,
+    /// A 3MF to work from, as if it had been opened from the File menu.
+    pub reference: Option<std::path::PathBuf>,
     /// Write the document as STEP once the startup commands have run. The
     /// headless half of the export button, and what makes a STEP file
     /// something a test can produce and read back.
     pub export_step: Option<std::path::PathBuf>,
+    /// The same for 3MF, laid out to print.
+    pub export_3mf: Option<std::path::PathBuf>,
     /// Save here once the startup commands have run, then carry on. Exists so
     /// that a headless run can produce a file to check.
     pub save_as: Option<std::path::PathBuf>,
@@ -63,15 +72,6 @@ pub struct Options {
 pub struct GizmoStatus {
     pub dragging: bool,
     pub open: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum RibbonTab {
-    #[default]
-    Create,
-    Modify,
-    View,
-    File,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +93,8 @@ struct Live<K: GeometryKernel + Default> {
     editor: Editor<K>,
     pending: Option<(PickPending, PendingKind)>,
     modifiers: ModifiersState,
+    fingers: Fingers,
     cursor: (f64, f64),
-    ribbon_tab: RibbonTab,
     gizmo: GizmoStatus,
     /// Where `--screenshot` copies the frame *before* it is presented. A
     /// presented surface texture is destroyed, so reading one back afterwards
@@ -125,7 +125,7 @@ impl<K: GeometryKernel + Default> Shell<K> {
 
 const INITIAL: (u32, u32) = (1100, 720);
 
-impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
+impl<K: GeometryKernel + Default + 'static> ApplicationHandler for Shell<K> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.live.is_some() {
             return;
@@ -209,6 +209,7 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             },
         );
         let context = egui::Context::default();
+        ui::style(&context);
         let egui = egui_winit::State::new(
             context,
             egui::ViewportId::ROOT,
@@ -239,6 +240,20 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
         if let Some(path) = self.options.import_step.clone() {
             match editor.import_step(path) {
                 Ok(message) => println!("{message}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    self.exit_code = 1;
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+        if let Some(path) = self.options.reference.clone() {
+            match editor.try_run(Command::OpenReferencePath(path)) {
+                Ok(message) => {
+                    println!("{message}");
+                    editor.set_status(message);
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     self.exit_code = 1;
@@ -287,6 +302,18 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             }
         }
 
+        if let Some(path) = self.options.export_3mf.clone() {
+            match editor.export_3mf(true, Some(path)) {
+                Ok(message) => println!("{message}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    self.exit_code = 1;
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
         self.live = Some(Live {
             window,
             gpu,
@@ -300,8 +327,8 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             editor,
             pending: None,
             modifiers: ModifiersState::empty(),
+            fingers: Fingers::default(),
             cursor: (0.0, 0.0),
-            ribbon_tab: RibbonTab::default(),
             gizmo: GizmoStatus::default(),
             capture,
             options: self.options.clone(),
@@ -317,6 +344,7 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
         // a click in the viewport, and getting that order wrong makes every
         // button also rotate the model.
         let response = live.egui.on_window_event(&live.window, &event);
+        let held = live.held();
         if response.repaint {
             live.window.request_redraw();
         }
@@ -344,10 +372,11 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             }
             WindowEvent::ModifiersChanged(m) => {
                 live.modifiers = m.state();
+                let held = live.held();
                 let reaction = live.editor.input(Input::ModifiersChanged {
-                    additive: live.modifiers.shift_key(),
-                    ctrl: live.modifiers.control_key() || live.modifiers.super_key(),
-                    alt: live.modifiers.alt_key(),
+                    additive: held.shift,
+                    ctrl: held.ctrl,
+                    alt: held.alt,
                 });
                 live.react(reaction);
                 live.window.request_redraw();
@@ -355,9 +384,9 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
             WindowEvent::CursorMoved { position, .. } => {
                 live.cursor = (position.x, position.y);
                 let _ = live.editor.input(Input::ModifiersChanged {
-                    additive: live.modifiers.shift_key(),
-                    ctrl: live.modifiers.control_key() || live.modifiers.super_key(),
-                    alt: live.modifiers.alt_key(),
+                    additive: held.shift,
+                    ctrl: held.ctrl,
+                    alt: held.alt,
                 });
                 // If a gizmo is actively dragging, cancel any editor drag and let gizmo handle movement
                 if live.gizmo.dragging {
@@ -365,8 +394,9 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
                     return;
                 }
                 // If egui widget consumed this cursor movement (e.g. over a ribbon button or outliner),
-                // do not orbit or hover-test 3D geometry.
+                // do not orbit or hover-test 3D geometry, and nothing stays lit behind it.
                 if response.consumed {
+                    live.editor.clear_hovered_face();
                     return;
                 }
                 let reaction = live.editor.input(Input::Move {
@@ -390,9 +420,9 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
                                 x,
                                 y,
                                 button,
-                                additive: live.modifiers.shift_key(),
-                                ctrl: live.modifiers.control_key() || live.modifiers.super_key(),
-                                alt: live.modifiers.alt_key(),
+                                additive: held.shift,
+                                ctrl: held.ctrl,
+                                alt: held.alt,
                             })
                         }
                     }
@@ -403,6 +433,25 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
                     }
                 };
                 live.react(reaction);
+            }
+            WindowEvent::Touch(touch) => {
+                let at = (touch.location.x, touch.location.y);
+                if live.gizmo.dragging && touch.phase == TouchPhase::Moved {
+                    live.editor.cancel_drag();
+                    return;
+                }
+                // Not `response.consumed`: that is about where the pointer was
+                // a frame ago, and a finger was nowhere.
+                let context = live.egui.egui_ctx();
+                let scale = context.pixels_per_point();
+                let on_card = context
+                    .layer_id_at(egui::pos2(at.0 as f32 / scale, at.1 as f32 / scale))
+                    .is_some_and(|layer| layer.order != egui::Order::Background);
+                let reaction =
+                    live.fingers
+                        .event(&mut live.editor, touch.phase, touch.id, at, held, on_card);
+                live.react(reaction);
+                live.window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if response.consumed {
@@ -432,9 +481,9 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
                     execute_command(&mut live.editor, command);
                 }
                 let reaction = live.editor.input(Input::ModifiersChanged {
-                    additive: live.modifiers.shift_key(),
-                    ctrl: live.modifiers.control_key() || live.modifiers.super_key(),
-                    alt: live.modifiers.alt_key(),
+                    additive: held.shift,
+                    ctrl: held.ctrl,
+                    alt: held.alt,
                 });
                 live.react(reaction);
                 live.window.request_redraw();
@@ -444,7 +493,10 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
     }
 }
 
-fn execute_command<K: GeometryKernel + Default>(editor: &mut Editor<K>, command: Command) {
+pub(crate) fn execute_command<K: GeometryKernel + Default>(
+    editor: &mut Editor<K>,
+    command: Command,
+) {
     match command {
         Command::Open => {
             if let Some(path) = rfd::FileDialog::new()
@@ -480,6 +532,22 @@ fn execute_command<K: GeometryKernel + Default>(editor: &mut Editor<K>, command:
                 editor.run(Command::ImportStepPath(path));
             }
         }
+        Command::OpenReference => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("3MF File (*.3mf)", &["3mf"])
+                .pick_file()
+            {
+                editor.run(Command::OpenReferencePath(path));
+            }
+        }
+        Command::Export3mf { plate } => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("3MF File (*.3mf)", &["3mf"])
+                .save_file()
+            {
+                editor.run(Command::Export3mfPath { plate, path });
+            }
+        }
         Command::ExportStep => {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("STEP File (*.step, *.stp)", &["step", "stp"])
@@ -512,15 +580,31 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("s", true, false) => Some(Command::Save),
             ("i", true, _) => Some(Command::ImportStep),
             ("e", true, _) => Some(Command::ExportStep),
+            ("d", true, _) => Some(Command::Duplicate),
+            ("g", true, false) => Some(Command::GroupSelection),
+            ("g", true, true) => Some(Command::Ungroup),
             ("b", false, _) => Some(Command::AddBox),
             ("s", false, _) => Some(Command::AddSphere),
             ("c", false, _) => Some(Command::AddCylinder),
-            ("f", false, _) => Some(Command::ZoomToFit),
+            ("f", false, false) => Some(Command::ZoomToFit),
+            ("f", false, true) => Some(Command::ZoomToSelection),
+            ("m", false, _) => Some(Command::ToggleSnap),
             ("a", true, _) => Some(Command::SelectAll),
             ("u", false, _) => Some(Command::Boolean(BooleanOp::Union)),
             ("d", false, _) => Some(Command::Boolean(BooleanOp::Difference)),
             ("i", false, _) => Some(Command::Boolean(BooleanOp::Intersection)),
             ("r", false, _) => Some(Command::Fillet),
+            ("n", false, _) => Some(Command::StartSections),
+            ("e", false, _) => Some(Command::Sculpt),
+            ("x", false, _) => Some(Command::ToggleSymmetry),
+            ("t", false, _) => Some(Command::StartFitting),
+            ("j", false, _) => Some(Command::StartJoint),
+            ("a", false, _) => Some(Command::StartArmour),
+            ("g", false, _) => Some(Command::StartLine),
+            ("[", false, _) => Some(Command::ScaleBrush(0.8)),
+            ("]", false, _) => Some(Command::ScaleBrush(1.25)),
+            ("k", false, _) => Some(Command::SelectSameColor),
+            ("l", false, _) => Some(Command::SelectLimb),
             ("p", false, _) => Some(Command::PushPullFace(5.0)),
             ("h", false, _) => Some(Command::Shell(1.5)),
             ("1", false, _) => Some(Command::SetSelectionMode(
@@ -542,7 +626,18 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
     }
 }
 
-impl<K: GeometryKernel + Default> Live<K> {
+impl<K: GeometryKernel + Default + 'static> Live<K> {
+    /// What is held on the keyboard or locked on the screen. A key press does
+    /// not ask this: a lock left on must not turn `d` into `Ctrl D`.
+    fn held(&self) -> Held {
+        let locked = ui::locked(self.egui.egui_ctx());
+        Held {
+            shift: self.modifiers.shift_key() || locked.shift,
+            ctrl: self.modifiers.control_key() || self.modifiers.super_key() || locked.command,
+            alt: self.modifiers.alt_key() || locked.alt,
+        }
+    }
+
     fn resize(&mut self, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
         if (width, height) == (self.config.width, self.config.height) {
@@ -568,17 +663,7 @@ impl<K: GeometryKernel + Default> Live<K> {
             Reaction::Nothing => {}
             Reaction::Redraw => self.window.request_redraw(),
             Reaction::Pick { x, y, additive } => {
-                let selected = self.editor.selection();
-                let hovered_body = self.editor.hovered_body();
-                let selected_face = self.editor.selected_face();
-                let hovered_face = self.editor.hovered_face();
-                let objects = self.scene.objects(
-                    self.editor.document(),
-                    &selected,
-                    hovered_body,
-                    selected_face,
-                    hovered_face,
-                );
+                let objects = self.scene.objects(&self.editor);
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
                     .renderer
@@ -588,17 +673,7 @@ impl<K: GeometryKernel + Default> Live<K> {
                 self.window.request_redraw();
             }
             Reaction::PickHover { x, y } => {
-                let selected = self.editor.selection();
-                let hovered_body = self.editor.hovered_body();
-                let selected_face = self.editor.selected_face();
-                let hovered_face = self.editor.hovered_face();
-                let objects = self.scene.objects(
-                    self.editor.document(),
-                    &selected,
-                    hovered_body,
-                    selected_face,
-                    hovered_face,
-                );
+                let objects = self.scene.objects(&self.editor);
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
                     .renderer
@@ -637,6 +712,10 @@ impl<K: GeometryKernel + Default> Live<K> {
 
     fn frame(&mut self) {
         self.collect_pick();
+        self.editor.attend();
+        if self.editor.attend_fitting() {
+            self.window.request_redraw();
+        }
 
         let failures = self.scene.sync(
             &self.gpu.device,
@@ -654,6 +733,16 @@ impl<K: GeometryKernel + Default> Live<K> {
             });
         }
 
+        self.scene.update_reference(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            &self.editor,
+        );
+        self.scene.update_shape(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            self.editor.shape_shown(),
+        );
         let hover = self.editor.hovered_edge();
         let hover_edge = hover.hit().map(|(_, _, p0, p1)| (p0, p1, hover.is_near()));
         let sel_pts = self.editor.selected_edge().map(|(_, _, p0, p1)| (p0, p1));
@@ -664,9 +753,15 @@ impl<K: GeometryKernel + Default> Live<K> {
             sel_pts,
         );
 
-        let cursor_icon = if hover.is_on() {
+        let over_ball = self.editor.jointing().filter(|j| j.over);
+        let cursor_icon = if over_ball.is_some() {
+            winit::window::CursorIcon::Grab
+        } else if hover.is_on() || self.editor.line_is_over() {
             winit::window::CursorIcon::Crosshair
-        } else if self.editor.hovered_face().is_some() || self.editor.hovered_body().is_some() {
+        } else if self.editor.hovered_face().is_some()
+            || self.editor.hovered_body().is_some()
+            || self.editor.referring().is_some_and(|r| r.hovered.is_some())
+        {
             winit::window::CursorIcon::Pointer
         } else {
             winit::window::CursorIcon::Default
@@ -675,6 +770,9 @@ impl<K: GeometryKernel + Default> Live<K> {
 
         let raw = self.egui.take_egui_input(&self.window);
         let context = self.egui.egui_ctx().clone();
+        if self.options.ui_map.is_some() {
+            context.enable_accesskit();
+        }
         let output = context.run_ui(raw, |ui| {
             chrome(
                 ui,
@@ -682,10 +780,20 @@ impl<K: GeometryKernel + Default> Live<K> {
                 &self.scene,
                 &mut self.renderer,
                 self.modifiers,
-                &mut self.ribbon_tab,
                 &mut self.gizmo,
             )
         });
+        if let (Some(path), Some(update)) = (
+            &self.options.ui_map,
+            &output.platform_output.accesskit_update,
+        ) {
+            // Through a rename, so that nobody reads half of one.
+            let map = ui_map(update, self.editor.status(), output.pixels_per_point);
+            let partial = path.with_extension("partial");
+            if std::fs::write(&partial, map).is_ok() {
+                let _ = std::fs::rename(&partial, path);
+            }
+        }
         self.egui
             .handle_platform_output(&self.window, output.platform_output);
         let jobs = context.tessellate(output.shapes, output.pixels_per_point);
@@ -720,17 +828,7 @@ impl<K: GeometryKernel + Default> Live<K> {
         let view = frame.texture.create_view(&Default::default());
         let depth_view = self.depth.create_view(&Default::default());
 
-        let selected = self.editor.selection();
-        let hovered_body = self.editor.hovered_body();
-        let selected_face = self.editor.selected_face();
-        let hovered_face = self.editor.hovered_face();
-        let objects = self.scene.objects(
-            self.editor.document(),
-            &selected,
-            hovered_body,
-            selected_face,
-            hovered_face,
-        );
+        let objects = self.scene.objects(&self.editor);
         let vp = viewport(&self.gpu, &self.config);
         self.renderer.prepare(&vp, self.editor.camera(), &objects);
 
@@ -869,338 +967,44 @@ impl<K: GeometryKernel + Default> Live<K> {
     }
 }
 
-/// The chrome. Redesigned with an Office Ribbon UI style layout: top tabbed ribbon,
-/// left outliner tree, and bottom status bar.
-/// A Ribbon button that the build behind it can actually serve.
+/// What is on screen, for a script that is going to press it: one line per
+/// widget, `role<TAB>name<TAB>value<TAB>x0 y0 x1 y1`, in pixels.
 ///
-/// Returns whether it was clicked, so it drops into the `if ui.button(..)`
-/// shape the rest of this file is written in.
-///
-/// Two reasons a control can be unavailable, and they are kept apart because
-/// they mean opposite things to a user. `enabled` is about the *document*:
-/// nothing is selected, no face is picked — press something else and the
-/// button comes back. A missing [`Capability`] is about the *build*: it will
-/// not come back today, and the only useful next step is a different build. So
-/// the capability is checked second and its sentence wins, because "select an
-/// object first" is actively misleading advice for an operation that is not
-/// there.
-///
-/// The sentence itself is [`Capability::absence`], which lives beside the enum
-/// rather than here: the same words belong in a status bar, a log and a
-/// tooltip, and a UI that writes its own wording is a UI where the three drift
-/// apart.
-fn capable<K: GeometryKernel + Default>(
-    ui: &mut egui::Ui,
-    editor: &Editor<K>,
-    cap: Capability,
-    enabled: bool,
-    label: &str,
-) -> bool {
-    let supported = editor.supports(cap);
-    let button = ui.add_enabled(enabled && supported, egui::Button::new(label));
-    if supported {
-        button.clicked()
-    } else {
-        // Hover text on a disabled widget, so the answer is one hover away
-        // rather than one press and a glance at the status bar.
-        button.on_disabled_hover_text(cap.absence());
-        false
+/// It is egui's own accessibility tree, so what a script finds is what a screen
+/// reader would. It says where things are and nothing else: a script still has
+/// to move a pointer and press.
+fn ui_map(update: &egui::accesskit::TreeUpdate, status: &str, scale: f32) -> String {
+    let names: std::collections::HashMap<_, _> =
+        update.nodes.iter().map(|(i, n)| (*i, n)).collect();
+    let mut out = format!("status\t{status}\t\t0 0 0 0\n");
+    for (_, node) in &update.nodes {
+        let Some(b) = node.bounds() else { continue };
+        let label = node.label().map(str::to_owned).unwrap_or_else(|| {
+            node.labelled_by()
+                .iter()
+                .filter_map(|id| names.get(id).and_then(|n| n.value().or(n.label())))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let value = node
+            .value()
+            .map(str::to_owned)
+            .or(node.numeric_value().map(|v| v.to_string()))
+            .unwrap_or_default();
+        let s = f64::from(scale);
+        out += &format!(
+            "{:?}{}\t{}\t{}\t{:.0} {:.0} {:.0} {:.0}\n",
+            node.role(),
+            if node.is_disabled() { "-off" } else { "" },
+            label.replace(['\t', '\n'], " "),
+            value.replace(['\t', '\n'], " "),
+            b.x0 * s,
+            b.y0 * s,
+            b.x1 * s,
+            b.y1 * s
+        );
     }
-}
-
-/// The Ribbon: the tab bar and the toolbar under it.
-///
-/// Its own function, with nothing from the GPU in its signature, so that a test
-/// can draw it. Every control on it is decided by the editor and a tab, and
-/// the one piece of renderer state it touches — the grid toggle — comes in as a
-/// `bool` rather than as the renderer. That is what lets `egui_kittest` read
-/// which buttons are enabled and what a disabled one says, which is the half of
-/// register item 8 that asserting on `Editor::supports` could not reach.
-fn ribbon<K: GeometryKernel + Default>(
-    root: &mut egui::Ui,
-    editor: &mut Editor<K>,
-    active_tab: &mut RibbonTab,
-    show_grid: &mut bool,
-) {
-    egui::Panel::top("ribbon_panel").show(root, |ui| {
-        // Tab Headers Bar
-        ui.horizontal(|ui| {
-            ui.heading("3dworld");
-            ui.separator();
-            ui.selectable_value(active_tab, RibbonTab::Create, "Create");
-            ui.selectable_value(active_tab, RibbonTab::Modify, "Modify");
-            ui.selectable_value(active_tab, RibbonTab::View, "View");
-            ui.selectable_value(active_tab, RibbonTab::File, "File");
-            ui.separator();
-            ui.label("Selection:");
-            let mode = editor.selection_mode();
-            if ui
-                .selectable_label(mode == crate::editor::SelectionMode::Body, "Body [1]")
-                .clicked()
-            {
-                execute_command(
-                    editor,
-                    Command::SetSelectionMode(crate::editor::SelectionMode::Body),
-                );
-            }
-            if ui
-                .selectable_label(mode == crate::editor::SelectionMode::Face, "Face [2]")
-                .clicked()
-            {
-                execute_command(
-                    editor,
-                    Command::SetSelectionMode(crate::editor::SelectionMode::Face),
-                );
-            }
-            if ui
-                .selectable_label(mode == crate::editor::SelectionMode::Edge, "Edge [3]")
-                .clicked()
-            {
-                execute_command(
-                    editor,
-                    Command::SetSelectionMode(crate::editor::SelectionMode::Edge),
-                );
-            }
-        });
-        ui.separator();
-
-        // Active Ribbon Toolbar Content
-        ui.horizontal(|ui| match active_tab {
-            RibbonTab::Create => {
-                ui.group(|ui| {
-                    ui.label("Primitives & Sketches");
-                    ui.horizontal(|ui| {
-                        if ui.button("Box [B]").clicked() {
-                            execute_command(editor, Command::AddBox);
-                        }
-                        if ui.button("Sphere [S]").clicked() {
-                            execute_command(editor, Command::AddSphere);
-                        }
-                        if ui.button("Cylinder [C]").clicked() {
-                            execute_command(editor, Command::AddCylinder);
-                        }
-                        if ui.button("Extrude [E]").clicked() {
-                            execute_command(editor, Command::AddExtrude);
-                        }
-                        if ui.button("Revolve").clicked() {
-                            execute_command(editor, Command::AddRevolve);
-                        }
-                        // Gated, because this button's path has three points
-                        // and so bends. A backend that sweeps only in a
-                        // straight line declines it — which is why the
-                        // capability is named for the bend and not for the
-                        // sweep.
-                        if capable(ui, editor, Capability::BentSweep, true, "Sweep") {
-                            execute_command(editor, Command::AddSweep);
-                        }
-                        // **Not** gated, and that is the same distinction read
-                        // the other way: this button lofts between *two*
-                        // profiles, which every backend does.
-                        // `MultiSectionLoft` is about a third section, so
-                        // guarding this with it would grey out a control that
-                        // works — the failure mode a capability query is
-                        // supposed to remove, arriving by way of the query.
-                        if ui.button("Loft").clicked() {
-                            execute_command(editor, Command::AddLoft);
-                        }
-                        if ui.button("Sketch 2D").clicked() {
-                            execute_command(editor, Command::EnterSketchMode);
-                        }
-                        if ui.button("New Group").clicked() {
-                            execute_command(editor, Command::AddGroup);
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("Quick Actions");
-                    ui.horizontal(|ui| {
-                        if ui.button("Fit View [F]").clicked() {
-                            execute_command(editor, Command::ZoomToFit);
-                        }
-                        if ui.button("Select All [A]").clicked() {
-                            execute_command(editor, Command::SelectAll);
-                        }
-                    });
-                });
-            }
-            RibbonTab::Modify => {
-                let two = editor.selection().len() == 2;
-                let one_or_more = !editor.selection().is_empty();
-                ui.group(|ui| {
-                    ui.label("Booleans");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(two, egui::Button::new("Unite [U]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::Boolean(BooleanOp::Union));
-                        }
-                        if ui
-                            .add_enabled(two, egui::Button::new("Subtract [D]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::Boolean(BooleanOp::Difference));
-                        }
-                        if ui
-                            .add_enabled(two, egui::Button::new("Intersect [I]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::Boolean(BooleanOp::Intersection));
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("Features");
-                    ui.horizontal(|ui| {
-                        let face_selected = editor.selected_face().is_some();
-                        // Three of these four were offered on every build until
-                        // 2026-09-18 and did nothing on the default one: the
-                        // browser and the desktop both run `truck`, which has
-                        // neither a rolling-ball surface nor an offset one, and
-                        // a user found that out by pressing the button and
-                        // reading the status bar. See register item 8.
-                        if capable(ui, editor, Capability::Blend, one_or_more, "Fillet [R]") {
-                            execute_command(editor, Command::Fillet);
-                        }
-                        if capable(ui, editor, Capability::Blend, one_or_more, "Chamfer [C]") {
-                            execute_command(editor, Command::Chamfer);
-                        }
-                        // No capability guards this one. Push/pull is built out
-                        // of an extrude and a boolean, which every backend has;
-                        // what it needs is a selected face, and that is a
-                        // property of the selection rather than of the build.
-                        if ui
-                            .add_enabled(face_selected, egui::Button::new("Push/Pull [P]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::PushPullFace(5.0));
-                        }
-                        if capable(ui, editor, Capability::Shell, one_or_more, "Shell [H]") {
-                            execute_command(editor, Command::Shell(1.5));
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("History");
-                    ui.horizontal(|ui| {
-                        if ui.button("Undo").clicked() {
-                            execute_command(editor, Command::Undo);
-                        }
-                        if ui.button("Redo").clicked() {
-                            execute_command(editor, Command::Redo);
-                        }
-                    });
-                });
-            }
-            RibbonTab::View => {
-                let two_or_more = editor.selection().len() >= 2;
-                ui.group(|ui| {
-                    ui.label("Selection Mode");
-                    ui.horizontal(|ui| {
-                        let mode = editor.selection_mode();
-                        if ui
-                            .selectable_label(mode == crate::editor::SelectionMode::Body, "Body")
-                            .clicked()
-                        {
-                            execute_command(
-                                editor,
-                                Command::SetSelectionMode(crate::editor::SelectionMode::Body),
-                            );
-                        }
-                        if ui
-                            .selectable_label(mode == crate::editor::SelectionMode::Face, "Face")
-                            .clicked()
-                        {
-                            execute_command(
-                                editor,
-                                Command::SetSelectionMode(crate::editor::SelectionMode::Face),
-                            );
-                        }
-                        if ui
-                            .selectable_label(mode == crate::editor::SelectionMode::Edge, "Edge")
-                            .clicked()
-                        {
-                            execute_command(
-                                editor,
-                                Command::SetSelectionMode(crate::editor::SelectionMode::Edge),
-                            );
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("Camera Alignment");
-                    ui.horizontal(|ui| {
-                        if ui.button("Top").clicked() {
-                            execute_command(
-                                editor,
-                                Command::SetView(crate::editor::ViewDirection::Top),
-                            );
-                        }
-                        if ui.button("Front").clicked() {
-                            execute_command(
-                                editor,
-                                Command::SetView(crate::editor::ViewDirection::Front),
-                            );
-                        }
-                        if ui.button("Right").clicked() {
-                            execute_command(
-                                editor,
-                                Command::SetView(crate::editor::ViewDirection::Right),
-                            );
-                        }
-                        if ui.button("Isometric").clicked() {
-                            execute_command(
-                                editor,
-                                Command::SetView(crate::editor::ViewDirection::Iso),
-                            );
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("Viewport & Inspection");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(show_grid, "Ground Grid");
-                        if ui.button("Zoom to Fit [F]").clicked() {
-                            execute_command(editor, Command::ZoomToFit);
-                        }
-                        if ui
-                            .add_enabled(two_or_more, egui::Button::new("Measure Distance [M]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::MeasureDistance);
-                        }
-                    });
-                });
-            }
-            RibbonTab::File => {
-                ui.group(|ui| {
-                    ui.label("Document");
-                    ui.horizontal(|ui| {
-                        if ui.button("Open...").clicked() {
-                            execute_command(editor, Command::Open);
-                        }
-                        if ui.button("Save").clicked() {
-                            execute_command(editor, Command::Save);
-                        }
-                        if ui.button("Save As...").clicked() {
-                            execute_command(editor, Command::SaveAs);
-                        }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.label("CAD Interchange");
-                    ui.horizontal(|ui| {
-                        if capable(ui, editor, Capability::StepImport, true, "Import STEP...") {
-                            execute_command(editor, Command::ImportStep);
-                        }
-                        if capable(ui, editor, Capability::StepExport, true, "Export STEP...") {
-                            execute_command(editor, Command::ExportStep);
-                        }
-                    });
-                });
-            }
-        });
-    });
+    out
 }
 
 fn chrome<K: GeometryKernel + Default>(
@@ -1209,157 +1013,17 @@ fn chrome<K: GeometryKernel + Default>(
     scene: &Scene,
     renderer: &mut Renderer,
     modifiers: ModifiersState,
-    active_tab: &mut RibbonTab,
     gizmo: &mut GizmoStatus,
 ) {
-    // 1. Top Ribbon Bar Panel
-    ribbon(root, editor, active_tab, &mut renderer.show_grid);
-
-    // 2. Left Outliner Tree Panel
-    egui::Panel::left("tree")
-        .default_size(220.0)
-        .show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Outliner");
-                if ui.button("+ Group").clicked() {
-                    execute_command(editor, Command::AddGroup);
-                }
-            });
-            ui.separator();
-
-            let sketch_active = editor.sketch_state().active;
-            if sketch_active {
-                ui.group(|ui| {
-                    ui.label("✏️ 2D Sketch Mode Active");
-                    let pt_count = editor.sketch_state().points.len();
-                    ui.label(format!("Points: {pt_count}"));
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(pt_count >= 3, egui::Button::new("Finish [Extrude]"))
-                            .clicked()
-                        {
-                            execute_command(editor, Command::FinishSketch);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            execute_command(editor, Command::CancelSketch);
-                        }
-                    });
-                });
-                ui.separator();
-            }
-
-            // Depth first from the roots, with the depth in hand — an imported
-            // assembly is three levels deep and the arena's own order says
-            // nothing about which node is inside which.
-            let rows = editor.outline_rows();
-            let selected = editor.selection();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for row in rows {
-                    let id = row.id;
-                    let is = selected.contains(&id);
-                    let icon = if row.group || row.children > 0 {
-                        "📁"
-                    } else {
-                        "📦"
-                    };
-                    let label = format!("{}{icon} {}", "    ".repeat(row.depth), row.name);
-                    if ui.selectable_label(is, &label).clicked() {
-                        let doc = editor.document_mut();
-                        if is {
-                            doc.deselect(id);
-                        } else {
-                            doc.clear_selection();
-                            let _ = doc.select(id);
-                        }
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.collapsing("Shortcuts & Modifiers", |ui| {
-                ui.label("Left Drag: Orbit");
-                ui.label("Shift + Left Drag / Middle Drag: Pan");
-                ui.label("Ctrl/Cmd + Left Drag / Scroll: Zoom");
-                ui.label("Shift + Click: Toggle Selection");
-                ui.label("Ctrl + O: Open");
-                ui.label("Ctrl + S / Shift+S: Save / Save As");
-                ui.label("Ctrl + I / E: Import / Export STEP");
-                ui.label("B / S / C: Primitives");
-                ui.label("U / D / I / R: Boolean / Fillet");
-            });
-        });
-
-    // 3. Bottom Status Bar Panel
-    egui::Panel::bottom("status").show(root, |ui| {
-        ui.horizontal(|ui| {
-            let shift = modifiers.shift_key();
-            let ctrl = modifiers.control_key() || modifiers.super_key();
-            let alt = modifiers.alt_key();
-
-            let mod_str = if shift || ctrl || alt {
-                format!(
-                    " · [{}{}{}]",
-                    if shift {
-                        "SHIFT: Pan/Multi-Select "
-                    } else {
-                        ""
-                    },
-                    if ctrl { "CTRL: Zoom " } else { "" },
-                    if alt { "ALT " } else { "" }
-                )
-            } else {
-                String::new()
-            };
-
-            let mode_str = match editor.selection_mode() {
-                crate::editor::SelectionMode::Body => "[Mode: Body (1)]",
-                crate::editor::SelectionMode::Face => "[Mode: Face (2)]",
-                crate::editor::SelectionMode::Edge => "[Mode: Edge (3)]",
-            };
-
-            ui.label(format!("{mode_str} · {}{mod_str}", editor.status()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let bodies = editor.document().len();
-                ui.label(format!(
-                    "{bodies} {} · {} uploaded · {} triangles",
-                    if bodies == 1 { "body" } else { "bodies" },
-                    scene.uploaded(),
-                    scene.triangles()
-                ));
-            });
-        });
-    });
-
-    // 4. Floating View Cube Overlay (Top Right Viewport)
-    egui::Window::new("View Cube")
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 100.0))
-        .resizable(false)
-        .collapsible(false)
-        .title_bar(false)
-        .show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("CUBE:");
-                if ui.button("TOP").clicked() {
-                    execute_command(editor, Command::SetView(crate::editor::ViewDirection::Top));
-                }
-                if ui.button("FRONT").clicked() {
-                    execute_command(
-                        editor,
-                        Command::SetView(crate::editor::ViewDirection::Front),
-                    );
-                }
-                if ui.button("RIGHT").clicked() {
-                    execute_command(
-                        editor,
-                        Command::SetView(crate::editor::ViewDirection::Right),
-                    );
-                }
-                if ui.button("ISO").clicked() {
-                    execute_command(editor, Command::SetView(crate::editor::ViewDirection::Iso));
-                }
-            });
-        });
+    let stage = ui::cards(
+        root.ctx(),
+        editor,
+        &mut renderer.show_grid,
+        &mut renderer.show_lines,
+        ui::Counts {
+            triangles: scene.triangles(),
+        },
+    );
 
     // The scene is drawn over the *whole* window, with the panels on top of it,
     // so a 3D point's place on screen is measured against the window. Named
@@ -1483,6 +1147,109 @@ fn chrome<K: GeometryKernel + Default>(
         }
     }
 
+    // 4.6. The sections of a solid that is being made.
+    if let Some(sections) = editor.sections() {
+        // Faint, because they are drawn over the shape and not on it.
+        let stroke = egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.35));
+        let place = editor.shape_place();
+        // They are what the table has. By hand they are only lines over the edge
+        // that is being looked at.
+        for wire in sections.wires().iter().filter(|_| editor.numbers()) {
+            let on_screen: Vec<_> = wire
+                .iter()
+                .filter_map(|&p| project_3d(place.transform_point(p)))
+                .collect();
+            root.painter().line(on_screen, stroke);
+        }
+        if let Some(ring) = editor.brush_ring() {
+            let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+            root.painter()
+                .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
+        }
+    }
+
+    // 4.65. A line being drawn on a part.
+    for line in editor.line_drawn() {
+        let on_screen: Vec<_> = line.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
+    }
+
+    for ring in editor.line_rings() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
+    }
+
+    // 4.66. Where parts go on each other.
+    let right = editor.camera_right().unwrap_or(w3d_core::kernel::Vec3::X);
+    for mark in editor.fit_marks() {
+        let edge = mark.at + right * mark.radius;
+        let (Some(at), Some(edge)) = (project_3d(mark.at), project_3d(edge)) else {
+            continue;
+        };
+        let wide = (edge - at).length().max(7.0);
+        // Said as well as drawn, for who cannot see it.
+        let around = egui::Rect::from_center_size(at, egui::Vec2::splat(wide * 2.0));
+        let id = egui::Id::new(("w3d_fit", &mark.part, at.x.to_bits(), at.y.to_bits()));
+        root.interact(around, id, egui::Sense::hover())
+            .widget_info(|| {
+                let name = format!("{} of {}", mark.kind, mark.part);
+                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name)
+            });
+        let color = if mark.hollow {
+            egui::Color32::WHITE
+        } else {
+            ui::MARK
+        };
+        if mark.chosen || mark.over {
+            root.painter()
+                .circle_filled(at, wide, color.gamma_multiply(0.35));
+        }
+        let thick = if mark.chosen || mark.over { 3.5 } else { 1.8 };
+        root.painter()
+            .circle_stroke(at, wide, egui::Stroke::new(thick, color));
+        if mark.hollow {
+            root.painter()
+                .circle_stroke(at, wide * 0.6, egui::Stroke::new(1.2, color));
+        }
+        if let Some((axis, apart)) = mark.pins {
+            let ends = [apart / 2.0, -apart / 2.0].map(|k| project_3d(mark.at + axis * k));
+            if let [Some(a), Some(b)] = ends {
+                root.painter()
+                    .line_segment([a, b], egui::Stroke::new(1.2, color));
+            }
+        }
+    }
+    if let Some((from, (x, y))) = editor.fit_line()
+        && let Some(from) = project_3d(from)
+    {
+        let to = egui::pos2(x as f32, y as f32) / root.ctx().pixels_per_point();
+        root.painter()
+            .line_segment([from, to], egui::Stroke::new(2.5, ui::MARK));
+    }
+
+    // 4.7. The ball joint that is being placed, over the parts it is inside.
+    for (i, ring) in editor.joint_rings().iter().enumerate() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        let stroke = match i % 4 {
+            0 if editor.jointing().is_some_and(|j| j.over) => egui::Stroke::new(4.5, ui::MARK),
+            0 => egui::Stroke::new(2.5, ui::MARK),
+            3 => egui::Stroke::new(2.0, egui::Color32::WHITE),
+            _ => egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.6)),
+        };
+        root.painter().line(on_screen, stroke);
+    }
+
+    for path in editor.fold_path() {
+        let on_screen: Vec<_> = path.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
+    }
+
+    // 4.8. What a part can be held by, and where it is being put.
+    snap_marks(root, stage, editor, &project_3d);
+
     // ---- 5. The manipulators --------------------------------------------
     //
     // The arithmetic is in [`crate::gizmo`], where a test can reach it. What is
@@ -1505,15 +1272,13 @@ fn chrome<K: GeometryKernel + Default>(
     // Handles belong to the viewport, not to the chrome: what the panels cover
     // is theirs, and an arrow that runs under the ribbon is clipped there
     // rather than drawn over a row of buttons.
-    let stage = root.available_rect_before_wrap();
     let pointer = root
         .input(|i| i.pointer.latest_pos())
         .filter(|at| stage.contains(*at));
     let held = root.input(|i| i.pointer.primary_down());
     let pressed = root.input(|i| i.pointer.primary_pressed());
 
-    let session_slot = egui::Id::new("w3d_gizmo_session");
-    let mut session: Option<gizmo::Session> = root.data_mut(|d| d.get_temp(session_slot));
+    let mut session = gizmo::recall(root.ctx());
 
     // 5.1. A drag in flight. It reads the cursor, draws where it would land,
     // and applies nothing until the button comes up.
@@ -1521,6 +1286,21 @@ fn chrome<K: GeometryKernel + Default>(
         if held {
             if let Some(at) = pointer {
                 state.track(at, mods);
+                if let gizmo::Handle::Translate { axis } = state.handle
+                    && !(mods.snap || mods.fine)
+                    && let Some(level) =
+                        editor.level_with(axis, state.value, state.axis.points_per_unit)
+                {
+                    state.catch(level.value);
+                    let painter = root.painter().with_clip_rect(stage);
+                    let line = level.line.map(&project_3d);
+                    if let [Some(a), Some(b)] = line {
+                        painter.line_segment([a, b], egui::Stroke::new(1.5, ui::MARK));
+                        painter.circle_filled(a, 3.5, ui::MARK);
+                        painter.circle_filled(b, 3.5, ui::MARK);
+                        tag(&painter, b, level.name);
+                    }
+                }
             }
             root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
 
@@ -1541,7 +1321,18 @@ fn chrome<K: GeometryKernel + Default>(
         } else {
             state.dragging = false;
             state.focus_wanted = true;
-            apply_pending(editor, state);
+            // Alt when the button comes up leaves the original where it was.
+            // What is selected then is the copy, so a distance typed into the
+            // readout afterwards moves that.
+            match state.handle {
+                gizmo::Handle::Translate { axis }
+                    if state.value != 0.0 && root.input(|i| i.modifiers.alt) =>
+                {
+                    execute_command(editor, Command::DuplicateBy(axis * state.value));
+                    state.settled();
+                }
+                _ => apply_pending(editor, state),
+            }
         }
     }
 
@@ -1581,7 +1372,7 @@ fn chrome<K: GeometryKernel + Default>(
                     colour,
                 );
             }
-            gizmo::Handle::Rotate { axis } => {
+            gizmo::Handle::Rotate { axis, .. } => {
                 let centre = state.anchor;
                 let m = w3d_core::kernel::Mat4::from_translation(centre)
                     .mul(&w3d_core::kernel::Mat4::from_axis_angle(
@@ -1676,6 +1467,13 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
         }
+    } else if editor.sections().is_some()
+        || editor.jointing().is_some()
+        || editor.armouring().is_some()
+        || editor.lining().is_some()
+        || editor.fitting().is_some()
+    {
+        // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {
         let centre = bounds.center();
         // A manipulator is the same size on screen whatever the part is: sized
@@ -1684,12 +1482,18 @@ fn chrome<K: GeometryKernel + Default>(
         // clear of the rings on purpose — a handle you have to aim between two
         // others is a handle you grab the wrong one of.
         let span = screen_span(editor, centre, &project_3d, 120.0);
-        let ring_span = screen_span(editor, centre, &project_3d, 78.0);
-        for axis in [
+        // A turn is about the joint when one is chosen, so that is where the
+        // rings are.
+        let hinge = editor.pivot().unwrap_or(centre);
+        let ring_span = screen_span(editor, hinge, &project_3d, 78.0);
+        let room = [
             w3d_core::kernel::Vec3::X,
             w3d_core::kernel::Vec3::Y,
             w3d_core::kernel::Vec3::Z,
-        ] {
+        ];
+        // A limb turns about its own axes, which lean as it does.
+        let limb = editor.selected_joint().map_or(room, |(_, j)| j.axes());
+        for (axis, turn) in room.into_iter().zip(limb) {
             handles.push(Candidate::arrow(
                 gizmo::Handle::Translate { axis },
                 centre,
@@ -1698,9 +1502,12 @@ fn chrome<K: GeometryKernel + Default>(
                 &project_3d,
             ));
             handles.push(Candidate::ring(
-                gizmo::Handle::Rotate { axis },
-                centre,
-                axis,
+                gizmo::Handle::Rotate {
+                    axis: turn,
+                    of: axis,
+                },
+                hinge,
+                turn,
                 ring_span,
                 eye,
                 &project_3d,
@@ -1711,7 +1518,15 @@ fn chrome<K: GeometryKernel + Default>(
     // 5.4. Hovering, and grabbing. A handle is grabbed by its shaft or its
     // ring, never by the box around it.
     let busy = session.as_ref().is_some_and(|s| s.dragging);
-    let hovered = pointer.filter(|_| !busy).and_then(|at| {
+    // A point of the part is taken before the handle that begins there, and the
+    // head of an arrow before a point that happens to be under it.
+    let scale = f64::from(editor.viewport().0) / sw;
+    let on_head = pointer.is_some_and(|at| handles.iter().any(|c| c.is_headed(at)));
+    let on_point = !busy
+        && !on_head
+        && pointer
+            .is_some_and(|at| editor.hover_point(f64::from(at.x) * scale, f64::from(at.y) * scale));
+    let hovered = pointer.filter(|_| !busy && !on_point).and_then(|at| {
         handles
             .iter()
             .position(|c| c.hit(at, gizmo::GRAB_TOLERANCE))
@@ -1783,14 +1598,14 @@ fn chrome<K: GeometryKernel + Default>(
                                     format!("{:.0} mm", gizmo::SNAP_DISTANCE)
                                 };
                                 ui.label(
-                                    egui::RichText::new(format!("paso {step}"))
+                                    egui::RichText::new(format!("step {step}"))
                                         .color(egui::Color32::from_rgb(0, 255, 160))
                                         .size(10.0),
                                 );
                             }
                             if mods.fine {
                                 ui.label(
-                                    egui::RichText::new("fino ×0.1")
+                                    egui::RichText::new("fine ×0.1")
                                         .color(egui::Color32::from_rgb(255, 215, 0))
                                         .size(10.0),
                                 );
@@ -1871,7 +1686,7 @@ fn chrome<K: GeometryKernel + Default>(
 
     gizmo.dragging = session.as_ref().is_some_and(|s| s.dragging);
     gizmo.open = session.is_some();
-    root.data_mut(|d| d.insert_temp(session_slot, session));
+    gizmo::keep(root.ctx(), session);
 }
 
 /// What the readout asked for this frame.
@@ -1887,7 +1702,7 @@ enum Outcome {
 /// Y green, Z blue, a pull in cyan, a blend in gold.
 fn gizmo_colour(handle: gizmo::Handle) -> egui::Color32 {
     match handle {
-        gizmo::Handle::Translate { axis } | gizmo::Handle::Rotate { axis } => {
+        gizmo::Handle::Translate { axis } | gizmo::Handle::Rotate { of: axis, .. } => {
             if axis.x != 0.0 {
                 egui::Color32::from_rgb(235, 80, 80)
             } else if axis.y != 0.0 {
@@ -1961,7 +1776,7 @@ impl Candidate {
             let p = centre + u * (radius * t.cos()) + v * (radius * t.sin());
             // The far half of the ring is dropped rather than drawn through the
             // solid: a handle you cannot see is a handle you grab by accident.
-            if (eye - p).dot(p - centre) < 0.0 {
+            if gizmo::is_behind(eye, centre, p) {
                 ring.push(egui::Pos2::new(f32::NAN, f32::NAN));
                 continue;
             }
@@ -1989,6 +1804,12 @@ impl Candidate {
             .windows(2)
             .filter(|w| w.iter().all(|p| p.x.is_finite() && p.y.is_finite()))
             .any(|w| gizmo::hit_segment(at, w[0], w[1], tolerance))
+    }
+
+    /// Whether that is on the head of an arrow.
+    fn is_headed(&self, at: egui::Pos2) -> bool {
+        self.ends
+            .is_some_and(|(_, to)| (at - to).length() <= gizmo::GRAB_TOLERANCE * 1.6)
     }
 
     /// The drag this handle starts, or `None` when it is edge-on and there is
@@ -2090,7 +1911,8 @@ fn selection_bounds<K: GeometryKernel + Default>(
     editor: &mut Editor<K>,
 ) -> Option<w3d_core::kernel::Aabb> {
     let mut bounds = w3d_core::kernel::Aabb::EMPTY;
-    for id in editor.selection() {
+    let solids = editor.document().bodies_under(&editor.selection());
+    for id in solids {
         // `mesh_bounds` and not `bounds`: this is asked every frame, and on
         // `truck` the kernel's answer is a tessellation — 2.4 seconds of one,
         // on the solid the demo builds.
@@ -2099,6 +1921,77 @@ fn selection_bounds<K: GeometryKernel + Default>(
         }
     }
     (!bounds.is_empty()).then_some(bounds)
+}
+
+fn tag(painter: &egui::Painter, at: egui::Pos2, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let font = egui::FontId::proportional(12.5);
+    let text = painter.layout_no_wrap(name.to_owned(), font, egui::Color32::WHITE);
+    let place = egui::Rect::from_min_size(at + egui::vec2(22.0, 20.0), text.size());
+    painter.rect_filled(
+        place.expand2(egui::vec2(7.0, 4.0)),
+        6.0,
+        egui::Color32::from_black_alpha(215),
+    );
+    painter.galley(place.min, text, egui::Color32::WHITE);
+}
+
+/// The points of what is selected, the one the pointer is by, and while it is
+/// carried by one, the box of it where it would be put.
+fn snap_marks<K: GeometryKernel + Default>(
+    root: &mut egui::Ui,
+    stage: egui::Rect,
+    editor: &mut Editor<K>,
+    project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+) {
+    let painter = root.painter().with_clip_rect(stage);
+    for at in editor.snap_dots().into_iter().filter_map(project) {
+        painter.circle_filled(at, 4.0, egui::Color32::from_black_alpha(190));
+        painter.circle_filled(at, 2.6, egui::Color32::WHITE);
+    }
+    if let Some((from, by)) = editor.carried() {
+        let m = w3d_core::kernel::Mat4::from_translation(by);
+        ghost_box(root, stage, editor, project, &m, ui::MARK);
+        if let (Some(a), Some(b)) = (project(from), project(from + by)) {
+            painter.extend(egui::Shape::dashed_line(
+                &[a, b],
+                egui::Stroke::new(1.5, ui::MARK),
+                6.0,
+                5.0,
+            ));
+        }
+        root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+    }
+    let Some(mark) = editor.snap_mark() else {
+        return;
+    };
+    if let Some(at) = project(mark.at) {
+        let square = egui::Rect::from_center_size(at, egui::Vec2::splat(15.0));
+        let caught = !mark.name.is_empty();
+        let ink = if caught {
+            ui::MARK
+        } else {
+            egui::Color32::WHITE
+        };
+        for (width, ink) in [(4.5, egui::Color32::from_black_alpha(170)), (2.5, ink)] {
+            painter.rect_stroke(
+                square,
+                2.0,
+                egui::Stroke::new(width, ink),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if editor.carrying() {
+            tag(&painter, at, mark.name);
+        } else {
+            tag(&painter, at, &format!("drag by its {}", mark.name));
+        }
+        if !editor.carrying() {
+            root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+        }
+    }
 }
 
 /// The selection's box, as it would be after `m` — the preview a drag draws
@@ -2180,7 +2073,7 @@ fn run_handle<K: GeometryKernel + Default>(
         gizmo::Handle::Translate { axis } => {
             execute_command(editor, Command::TranslateSelection(axis * amount));
         }
-        gizmo::Handle::Rotate { axis } => {
+        gizmo::Handle::Rotate { axis, .. } => {
             execute_command(
                 editor,
                 Command::RotateSelection {
@@ -2336,7 +2229,10 @@ mod tests {
     #[test]
     fn a_turn_handle_becomes_one_rotation() {
         let mut editor = editor();
-        let mut state = session(Handle::Rotate { axis: Vec3::Z });
+        let mut state = session(Handle::Rotate {
+            axis: Vec3::Z,
+            of: Vec3::Z,
+        });
         state.value = 90.0;
         apply_pending(&mut editor, &mut state);
 
@@ -2386,159 +2282,5 @@ mod tests {
 
         assert!(!state.touched_the_document());
         assert_eq!(editor.document_mut().undo(), None);
-    }
-
-    /// What `ribbon` needs, held by the harness across frames.
-    struct Bench<K: GeometryKernel + Default> {
-        editor: Editor<K>,
-        tab: RibbonTab,
-        grid: bool,
-    }
-
-    /// The Ribbon, drawn with no window, on `tab`, over `editor`.
-    fn bench<K: GeometryKernel + Default>(
-        editor: Editor<K>,
-        tab: RibbonTab,
-    ) -> egui_kittest::Harness<'static, Bench<K>> {
-        let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui, bench: &mut Bench<K>| {
-                ribbon(ui, &mut bench.editor, &mut bench.tab, &mut bench.grid);
-            },
-            Bench {
-                editor,
-                tab,
-                grid: true,
-            },
-        );
-        harness.run();
-        harness
-    }
-
-    /// Whether the widget called `label` is enabled — read from the AccessKit
-    /// tree, which is what egui builds from the widget itself, and not from
-    /// anything the test computed.
-    fn enabled<K: GeometryKernel + Default>(
-        harness: &egui_kittest::Harness<'_, Bench<K>>,
-        label: &str,
-    ) -> bool {
-        use egui_kittest::kittest::{NodeT, Queryable};
-        !harness.get_by_label(label).accesskit_node().is_disabled()
-    }
-
-    /// Hovers `label` and answers whether `text` is then on screen.
-    fn hover_shows<K: GeometryKernel + Default>(
-        harness: &mut egui_kittest::Harness<'_, Bench<K>>,
-        label: &str,
-        text: &str,
-    ) -> bool {
-        use egui_kittest::kittest::Queryable;
-        harness.get_by_label(label).hover();
-        harness.run();
-        let shown = harness.query_by_label(text).is_some();
-        harness.remove_cursor();
-        harness.run();
-        shown
-    }
-
-    /// Every button on the Ribbon that a capability guards, with the tab it is
-    /// on. Written out, because "the construction was applied to the right call
-    /// sites" is exactly what the 2026-09-18 record said was read and not
-    /// checked; a new gated button that is not in this list is a button no test
-    /// has pressed.
-    const GATED: [(RibbonTab, &str, Capability); 6] = [
-        (RibbonTab::Create, "Sweep", Capability::BentSweep),
-        (RibbonTab::Modify, "Fillet [R]", Capability::Blend),
-        (RibbonTab::Modify, "Chamfer [C]", Capability::Blend),
-        (RibbonTab::Modify, "Shell [H]", Capability::Shell),
-        (RibbonTab::File, "Import STEP...", Capability::StepImport),
-        (RibbonTab::File, "Export STEP...", Capability::StepExport),
-    ];
-
-    #[test]
-    fn a_button_the_build_cannot_serve_is_grey_and_says_why_on_hover() {
-        // FakeKernel is the one backend that denies *some* of these and not
-        // others, so one build shows both halves: STEP greyed with its
-        // sentence, the blends offered.
-        for (tab, label, cap) in GATED {
-            let mut harness = bench(editor(), tab);
-            let supported = harness.state().editor.supports(cap);
-            assert_eq!(
-                enabled(&harness, label),
-                supported,
-                "{label}: the widget and `supports({cap})` disagree"
-            );
-            assert_eq!(
-                hover_shows(&mut harness, label, cap.absence()),
-                !supported,
-                "{label}: the absence is said on hover exactly when the build lacks {cap}"
-            );
-        }
-        // Not vacuous: the fake has to have exercised both branches.
-        let e = editor();
-        assert!(GATED.iter().any(|&(_, _, c)| e.supports(c)));
-        assert!(GATED.iter().any(|&(_, _, c)| !e.supports(c)));
-    }
-
-    #[test]
-    fn a_button_off_for_want_of_a_selection_does_not_blame_the_build() {
-        let mut editor = editor();
-        editor.document_mut().clear_selection();
-        assert!(editor.supports(Capability::Blend));
-
-        let mut harness = bench(editor, RibbonTab::Modify);
-        assert!(!enabled(&harness, "Fillet [R]"), "nothing is selected");
-        assert!(
-            !hover_shows(&mut harness, "Fillet [R]", Capability::Blend.absence()),
-            "\"this build cannot\" is wrong advice when the build can"
-        );
-    }
-
-    /// The browser's and the default desktop build's backend, through the
-    /// widgets rather than through `supports`.
-    #[cfg(feature = "truck")]
-    #[test]
-    fn on_truck_the_ribbon_offers_the_two_section_loft_and_none_of_the_six() {
-        use egui_kittest::kittest::Queryable;
-        use w3d_kernel_truck::TruckKernel;
-        let with_a_box = || {
-            let mut editor = Editor::new(TruckKernel::default());
-            editor
-                .try_run(Command::AddBox)
-                .expect("a box every backend can make");
-            editor
-        };
-
-        for (tab, label, cap) in GATED {
-            let mut harness = bench(with_a_box(), tab);
-            assert!(!enabled(&harness, label), "{label} is offered on truck");
-            assert!(
-                hover_shows(&mut harness, label, cap.absence()),
-                "{label} is grey on truck and does not say why"
-            );
-        }
-
-        // A press on a grey button is not a press. Fillet, because it opens no
-        // dialog: had the press gone through, truck would have refused it in
-        // the status line, and the status line is where the editor says
-        // anything at all. `capable` guards this twice — the widget is
-        // disabled, and it never reports a click for a capability the build
-        // lacks — so this fails only when both are gone, which is the case it
-        // is for.
-        let mut harness = bench(with_a_box(), RibbonTab::Modify);
-        let before = harness.state().editor.status().to_owned();
-        harness.get_by_label("Fillet [R]").click();
-        harness.run();
-        assert_eq!(harness.state().editor.status(), before);
-
-        // The negative control for the naming: `MultiSectionLoft` is false
-        // here, and the Ribbon's two-profile Loft must still be offered.
-        let harness = bench(with_a_box(), RibbonTab::Create);
-        assert!(
-            !harness
-                .state()
-                .editor
-                .supports(Capability::MultiSectionLoft)
-        );
-        assert!(enabled(&harness, "Loft"));
     }
 }

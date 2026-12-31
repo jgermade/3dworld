@@ -42,9 +42,9 @@ jobs:
           # Nightly as well, for `make web-threaded`: `+atomics` is an unstable
           # target feature and `-Z build-std` is unstable outright, so the
           # threaded variant cannot be built on stable at all. `rust-src` is
-          # what `build-std` recompiles the standard library from.
-          rustup toolchain install nightly --profile minimal --component rust-src
-          rustup target add --toolchain nightly wasm32-unknown-unknown
+          # what `build-std` recompiles the standard library from. The version
+          # is the Makefile's `NIGHTLY`, and is not written down twice.
+          make nightly-toolchain
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "version=$(rustc --version | tr ' ()/' '____')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
