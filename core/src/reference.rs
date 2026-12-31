@@ -78,7 +78,7 @@ fn away(b: &Aabb, p: Vec3) -> f64 {
 
 /// The point of a triangle that is nearest (Ericson, *Real-Time Collision
 /// Detection*, 5.1.5).
-fn nearest_on([a, b, c]: [Vec3; 3], p: Vec3) -> Vec3 {
+pub(crate) fn nearest_on([a, b, c]: [Vec3; 3], p: Vec3) -> Vec3 {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
@@ -189,6 +189,32 @@ impl Piece {
             a.dot(b.cross(c))
         };
         (0..self.triangles.len()).map(six).sum::<f64>() / 6.0
+    }
+
+    /// Whether any of it is so near a point, which is quicker to say than where.
+    pub fn is_near(&self, p: Vec3, near: f64) -> bool {
+        let near = near * near;
+        let mut left = vec![0];
+        while let Some(i) = left.pop() {
+            let Some((around, inside)) = self.tree.boxes.get(i) else {
+                continue;
+            };
+            if away(around, p) > near {
+                continue;
+            }
+            match *inside {
+                Inside::Two(second) => left.extend([second, i + 1]),
+                Inside::These(from, to) => {
+                    for &t in &self.tree.order[from..to] {
+                        let d = nearest_on(self.corners(t as usize), p) - p;
+                        if d.dot(d) <= near {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The point of its surface that is nearest.

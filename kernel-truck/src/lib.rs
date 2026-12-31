@@ -17,8 +17,8 @@ use truck_modeling::*;
 use truck_polymesh::PolygonMesh;
 use truck_topology::compress::{CompressedEdgeIndex, CompressedShell, CompressedSolid};
 use w3d_kernel::{
-    Aabb, Body, BooleanOp, Capability, GeometryKernel, Import, KernelError, Mat4, Mesh, Profile,
-    Quality, Result, SketchPlane, Tolerance, Topology, Vec3,
+    Aabb, Body, BooleanOp, Capability, Facets, GeometryKernel, Import, KernelError, Mat4, Mesh,
+    Profile, Quality, Result, SketchPlane, Tolerance, Topology, Vec3,
 };
 
 pub struct TruckKernel {
@@ -604,7 +604,7 @@ fn profile_wire(profile: &Profile, plane: &SketchPlane) -> Result<Wire> {
             }
             corners(&points)
         }
-        Profile::Smooth { .. } | Profile::Outline { .. } => {
+        Profile::Smooth { .. } => {
             return Err(KernelError::Unsupported(
                 "this backend draws a profile out of lines and circles only",
             ));
@@ -722,7 +722,7 @@ impl GeometryKernel for TruckKernel {
             | Capability::Shell
             | Capability::BentSweep
             | Capability::MultiSectionLoft
-            | Capability::SteppedLoft
+            | Capability::Polyhedron
             | Capability::SmoothProfile
             | Capability::StepImport
             | Capability::StepExport => false,
@@ -1118,8 +1118,8 @@ impl GeometryKernel for TruckKernel {
         Ok(self.alloc(solid))
     }
 
-    fn stack(&mut self, _runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body> {
-        Err(KernelError::Unsupported(Capability::SteppedLoft.absence()))
+    fn polyhedron(&mut self, _facets: &Facets) -> Result<Body> {
+        Err(KernelError::Unsupported(Capability::Polyhedron.absence()))
     }
 
     /// Refused, because this backend has no offset surface to build a wall out

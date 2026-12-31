@@ -2,16 +2,15 @@
 //! piece by piece into solids, and what a solid is measured against.
 
 use super::Editor;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use w3d_core::NodeId;
-use w3d_core::kernel::{Aabb, Body, Capability, GeometryKernel, Mesh, Quality, Vec3};
+use w3d_core::facets::facets;
+use w3d_core::kernel::{Aabb, Body, Capability, Facets, GeometryKernel, Mesh, Quality, Vec3};
 use w3d_core::reference::{Apart, Piece, apart, banded};
-use w3d_core::replica::{MEET, Outlines, Way, ways};
 use w3d_format::three_mf::closes;
 
 /// How finely copies are drawn and measured. A finer angle has five times the
@@ -78,130 +77,48 @@ impl Measured {
 }
 
 enum News {
-    /// What came of one way of copying it, by its place in the order.
-    Tried(usize, Result<Box<Tried>, String>),
+    Copied(Result<Box<Copied>, String>),
     Measured(Box<Measured>),
 }
 
-/// A copy that was made, and not in the document.
-struct Tried {
-    runs: Vec<Outlines>,
+/// A copy that was made, and is not in the document yet.
+struct Copied {
+    facets: Facets,
     mesh: Mesh,
-    /// The furthest it is from the piece, or the piece from it.
-    worst: f64,
-    closed: bool,
 }
 
-impl Tried {
-    /// One with a hole in it is no copy, however near it is.
-    fn better(&self, than: &Self) -> bool {
-        if self.closed == than.closed {
-            self.worst < than.worst
-        } else {
-            self.closed
-        }
-    }
-}
-
-/// A piece of more triangles than this takes up to a minute for each way.
-const LARGE: usize = 10_000;
-
-/// A copy that is nowhere further off than this is taken there and then.
-const GOOD: f64 = 0.1;
+/// How far off a copy may be anywhere: a tenth of what a layer is thick, and as
+/// much as a printer can be told.
+const NEAR: f64 = 0.01;
 
 struct Work {
     piece: usize,
-    doing: Doing,
+    copying: bool,
     news: Receiver<News>,
-    stop: Arc<AtomicBool>,
 }
 
-enum Doing {
-    Copying {
-        best: Option<Box<Tried>>,
-        why: String,
-        /// What was done before one that comes before it.
-        waiting: BTreeMap<usize, Result<Box<Tried>, String>>,
-        next: usize,
-        /// How many are looked at for a better one, once there is one.
-        look: usize,
-    },
-    Measuring,
-}
-
-impl Drop for Work {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Makes one copy of a piece in a kernel of its own, and measures it.
-fn copy<K: GeometryKernel + Default>(
+/// Makes a copy of a piece in a kernel of its own.
+fn copied<K: GeometryKernel + Default>(
     piece: &Piece,
-    way: &Way,
     quality: Quality,
-) -> Result<Box<Tried>, String> {
-    let runs = way.runs(piece);
-    if runs.is_empty() {
-        return Err(String::from("there is nothing to go by"));
-    }
+) -> Result<Box<Copied>, String> {
+    let facets = facets(piece, NEAR).ok_or_else(|| String::from("its surface does not close"))?;
     let mut kernel = K::default();
-    let body = kernel.stack(&runs).map_err(|e| e.to_string())?;
+    let body = kernel.polyhedron(&facets).map_err(|e| e.to_string())?;
     let mesh = kernel
         .tessellate(body, quality)
         .map_err(|e| e.to_string())?;
-    let solid = Piece::of_mesh(&mesh);
-    let ways = [apart(&solid, piece), apart(piece, &solid)];
-    let worst = ways
-        .into_iter()
-        .map(|a| a.map_or(f64::INFINITY, |a| a.worst))
-        .fold(0.0, f64::max);
-    let closed = closes(&mesh);
-    Ok(Box::new(Tried {
-        runs,
-        mesh,
-        worst,
-        closed,
-    }))
+    Ok(Box::new(Copied { facets, mesh }))
 }
 
-/// Tries every way of copying a piece, more than one at a time, and says how
-/// many there are.
-fn try_all<K: GeometryKernel + Default>(
-    piece: &Arc<Piece>,
-    quality: Quality,
-    stop: &Arc<AtomicBool>,
-    news: &Sender<News>,
-) -> usize {
-    let next = Arc::new(AtomicUsize::new(0));
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut all = ways(piece);
-    if piece.triangles.len() > LARGE {
-        // The likeliest: every one of the rest is minutes, to no end as a rule.
-        all.truncate(all.len() / MEET.len());
-    }
-    let all = Arc::new(all);
-    // One is left for the window.
-    for _ in 0..cores.saturating_sub(1).clamp(1, 4) {
-        let (piece, all, next) = (piece.clone(), all.clone(), next.clone());
-        let (stop, news) = (stop.clone(), news.clone());
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(way) = all.get(i) else {
-                    break;
-                };
-                // The file is anybody's: a piece nobody thought of loses this
-                // way of copying it, and not what the window has in it.
-                let tried = catch_unwind(AssertUnwindSafe(|| copy::<K>(&piece, way, quality)))
-                    .unwrap_or_else(|_| Err(String::from("its outlines make no sense")));
-                if news.send(News::Tried(i, tried)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    all.len()
+fn copy<K: GeometryKernel + Default>(piece: Arc<Piece>, quality: Quality, news: Sender<News>) {
+    std::thread::spawn(move || {
+        // The file is anybody's: a piece nobody thought of has no copy, and
+        // the window keeps what is in it.
+        let done = catch_unwind(AssertUnwindSafe(|| copied::<K>(&piece, quality)))
+            .unwrap_or_else(|_| Err(String::from("its faces make no sense")));
+        let _ = news.send(News::Copied(done));
+    });
 }
 
 fn measure(piece: Arc<Piece>, mesh: Mesh, body: Body, news: Sender<News>) {
@@ -426,8 +343,8 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     fn copy_these(&mut self, these: impl IntoIterator<Item = usize>) -> Result<String, String> {
-        if !self.supports(Capability::SteppedLoft) {
-            return Err(String::from(Capability::SteppedLoft.absence()));
+        if !self.supports(Capability::Polyhedron) {
+            return Err(String::from(Capability::Polyhedron.absence()));
         }
         let r = self.reference()?;
         for i in these {
@@ -499,7 +416,6 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
             live(p).is_some_and(|(_, body)| p.measured.as_ref().is_none_or(|m| m.body != body))
         });
         let (news_out, news) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
         if let Some(i) = stale {
             let Some((id, body)) = live(&r.pieces[i]) else {
                 return;
@@ -514,30 +430,20 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
             }
             r.work = Some(Work {
                 piece: i,
-                doing: Doing::Measuring,
+                copying: false,
                 news,
-                stop,
             });
         } else if let Some(i) = r.waiting.pop_front() {
-            let quality = self.doc.quality();
-            let large = r.pieces[i].piece.triangles.len() > LARGE;
-            let of = try_all::<K>(&r.pieces[i].piece, quality, &stop, &news_out);
+            copy::<K>(r.pieces[i].piece.clone(), self.doc.quality(), news_out);
             r.work = Some(Work {
                 piece: i,
-                doing: Doing::Copying {
-                    best: None,
-                    why: String::new(),
-                    waiting: BTreeMap::new(),
-                    next: 0,
-                    look: if large { of / 4 } else { of / MEET.len() / 2 },
-                },
+                copying: true,
                 news,
-                stop,
             });
         }
     }
 
-    fn go_on(&mut self, r: &mut Referring, mut work: Work) {
+    fn go_on(&mut self, r: &mut Referring, work: Work) {
         let name = r.pieces[work.piece].name.clone();
         let news = match work.news.try_recv() {
             Ok(news) => Some(news),
@@ -548,8 +454,8 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
             Err(TryRecvError::Disconnected) => None,
         };
         let piece = &mut r.pieces[work.piece];
-        match (news, &mut work.doing) {
-            (Some(News::Measured(m)), _) => {
+        match news {
+            Some(News::Measured(m)) => {
                 self.status = format!(
                     "{name}: {:.3} mm off, 95 % of it within {:.3} and all within {:.2}",
                     m.mean(),
@@ -558,60 +464,25 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
                 );
                 piece.measured = Some(*m);
             }
-            (None, Doing::Measuring) => {
+            None if !work.copying => {
                 self.status = format!("could not measure {name}");
                 piece.copy = None;
             }
-            (
-                news,
-                Doing::Copying {
-                    best,
-                    why,
-                    waiting,
-                    next,
-                    look,
-                },
-            ) => {
-                let over = news.is_none();
-                if let Some(News::Tried(i, tried)) = news {
-                    waiting.insert(i, tried);
-                }
-                // In their order, whichever was done first: the same piece has
-                // the same copy every time.
-                let mut enough = false;
-                while let Some(tried) = waiting.remove(next).filter(|_| !enough) {
-                    *next += 1;
-                    match tried {
-                        Ok(tried) => {
-                            if best.as_ref().is_none_or(|b| tried.better(b)) {
-                                *best = Some(tried);
-                            }
-                        }
-                        // What the likeliest said is what is worth saying.
-                        Err(e) if why.is_empty() => *why = e,
-                        Err(_) => {}
+            Some(News::Copied(Ok(copy))) => {
+                match self.doc.add_polyhedron(name.clone(), &copy.facets) {
+                    Ok(id) => {
+                        piece.copy = Some(id);
+                        let _ = self.doc.know_mesh(id, copy.mesh);
+                        self.status = format!("copied {name}");
                     }
-                    enough = best
-                        .as_ref()
-                        .is_some_and(|b| b.closed && (b.worst < GOOD || *next >= *look));
-                }
-                if let Some(copy) = best.take_if(|_| over || enough) {
-                    match self.doc.add_stack(name.clone(), &copy.runs) {
-                        Ok(id) => {
-                            piece.copy = Some(id);
-                            let _ = self.doc.know_mesh(id, copy.mesh);
-                            self.status = format!("copied {name}");
-                        }
-                        Err(e) => piece.refused = Some(e.to_string()),
-                    }
-                } else if over {
-                    self.status = format!("could not copy {name}: {why}");
-                    piece.refused = Some(why.clone());
-                } else {
-                    r.work = Some(work);
+                    Err(e) => piece.refused = Some(e.to_string()),
                 }
             }
-            (Some(News::Tried(..)), Doing::Measuring) => {}
+            Some(News::Copied(Err(why))) => {
+                self.status = format!("could not copy {name}: {why}");
+                piece.refused = Some(why);
+            }
+            None => piece.refused = Some(String::from("it was left halfway")),
         }
     }
 }

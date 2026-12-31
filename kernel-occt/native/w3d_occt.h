@@ -119,11 +119,10 @@ int32_t w3d_occt_shell(W3dOcctContext *ctx, uint32_t body, uint32_t face_id, dou
  * plane is here rather than in each function's arguments because a loft needs
  * one per profile. */
 typedef struct {
-  int32_t kind;           /* 0 rectangle, 1 circle, 2 polygon, 3 smooth, 4 outline */
+  int32_t kind;           /* 0 rectangle, 1 circle, 2 polygon, 3 smooth */
   double p1;              /* rectangle width, or circle radius */
   double p2;              /* rectangle height; ignored otherwise */
-  const double *vertices; /* 2 and 3: 2 * vertex_count doubles, u then v. 4: 3 *
-                             vertex_count, and how far along from a corner */
+  const double *vertices; /* 2 and 3 only: 2 * vertex_count doubles, u then v */
   uint32_t vertex_count;
   double origin[3];
   double x_axis[3];
@@ -145,11 +144,12 @@ int32_t w3d_occt_sweep(W3dOcctContext *ctx, const W3dOcctProfile *profile, const
 int32_t w3d_occt_loft(W3dOcctContext *ctx, const W3dOcctProfile *profiles, uint32_t profile_count,
                       uint32_t *out);
 
-/* Several lofts one on top of another, as one solid. `counts[i]` profiles for
- * run i, one run after another, all of kind 4 and on parallel planes with the
- * same normal. A run that goes round clockwise is a hollow. */
-int32_t w3d_occt_stack(W3dOcctContext *ctx, const W3dOcctProfile *profiles, const uint32_t *counts,
-                       uint32_t run_count, uint32_t *out);
+/* A solid of flat faces. `points` is 3 * point_count doubles. Face i has
+ * `loops[i]` lines round it, the outside first; every line in its turn has
+ * `lengths[k]` of `corners`, which are places in `points`. The faces close. */
+int32_t w3d_occt_polyhedron(W3dOcctContext *ctx, const double *points, uint32_t point_count,
+                            const uint32_t *loops, uint32_t face_count, const uint32_t *lengths,
+                            const uint32_t *corners, uint32_t *out);
 
 /* out4: solids, faces, edges, vertices — unique, not per-face duplicates. */
 int32_t w3d_occt_topology(W3dOcctContext *ctx, uint32_t body, uint32_t *out4);

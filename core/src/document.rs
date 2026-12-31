@@ -727,13 +727,13 @@ impl<K: GeometryKernel> Document<K> {
         Ok(self.insert("Add Loft", Node::new(name, body)))
     }
 
-    /// One solid through runs of outlines that stand one on another.
-    pub fn add_stack(
+    /// One solid, face by flat face.
+    pub fn add_polyhedron(
         &mut self,
         name: impl Into<String>,
-        runs: &[Vec<(w3d_kernel::Profile, w3d_kernel::SketchPlane)>],
+        facets: &w3d_kernel::Facets,
     ) -> Result<NodeId> {
-        let body = self.kernel.stack(runs)?;
+        let body = self.kernel.polyhedron(facets)?;
         let body = self.track(body);
         Ok(self.insert("Copy", Node::new(name, body)))
     }

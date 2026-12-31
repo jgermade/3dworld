@@ -8,7 +8,7 @@
 
 use w3d_core::Document;
 use w3d_core::kernel::{
-    BooleanOp, GeometryKernel, Mat4, Mesh, Profile, Quality, SketchPlane, Tolerance, Vec3,
+    BooleanOp, Facets, GeometryKernel, Mat4, Mesh, Profile, Quality, Tolerance, Vec3,
 };
 use w3d_kernel_occt::OcctKernel;
 
@@ -204,31 +204,26 @@ fn what_two_solids_apart_have_in_common_has_an_empty_mesh() {
     }
 }
 
-/// A cut like the ones of a letter: a straight side, and a curve that comes back
-/// beside it and goes `over` it, so far along.
-fn crossing(z: f64, over: f64, far: f64) -> (Profile, SketchPlane) {
+/// A cut like the ones of a letter, one deep: a straight side, and a line that
+/// comes back beside it and goes `over` it, so far along.
+fn crossing(over: f64, far: f64) -> Facets {
     let (ax, ay) = (-0.34, 0.28);
     let along = |t: f64, off: f64| (ax * t + off * 0.64, ay * t + off * 0.77);
-    let mut vertices = vec![(0.0, 0.0), (ax, ay)];
-    let mut places = vec![0.0, 0.0];
-    for (i, (t, off)) in [(far, -over), (far - 0.15, over), (0.4, 0.02), (0.2, 0.04)]
-        .into_iter()
-        .enumerate()
-    {
-        vertices.push(along(t, -off));
-        places.push((i as f64 + 1.0) / 5.0);
+    let mut round = vec![(0.0, 0.0), (ax, ay)];
+    let back = [(far, -over), (far - 0.15, over), (0.4, 0.02), (0.2, 0.04)];
+    round.extend(back.map(|(t, off)| along(t, -off)));
+    round.push((-0.06, -0.07));
+    let n = round.len() as u32;
+    let points = [0.0, 1.0].map(|z| round.iter().map(move |(x, y)| Vec3::new(*x, *y, z)));
+    let mut faces = vec![vec![(0..n).rev().collect()], vec![(n..2 * n).collect()]];
+    faces.extend((0..n).map(|i| {
+        let j = (i + 1) % n;
+        vec![vec![i, j, j + n, i + n]]
+    }));
+    Facets {
+        points: points.into_iter().flatten().collect(),
+        faces,
     }
-    vertices.push((-0.06, -0.07));
-    places.push(0.0);
-    let plane = SketchPlane {
-        origin: Vec3::new(0.0, 0.0, z),
-        ..SketchPlane::default()
-    };
-    let outline = Profile::Outline {
-        vertices,
-        along: places,
-    };
-    (outline, plane)
 }
 
 /// The mesher leaves out one in four of these faces, or a point of the edge, and
@@ -239,8 +234,7 @@ fn a_flat_face_that_crosses_itself_by_nothing_is_still_filled() {
         for far in [0.75, 0.8, 0.85, 0.9, 0.95] {
             for sag in [0.1, 0.03, 0.01] {
                 let mut k = OcctKernel::default();
-                let run = [0.0, 1.0].map(|z| crossing(z, over, far)).to_vec();
-                let body = k.stack(&[run]).unwrap();
+                let body = k.polyhedron(&crossing(over, far)).unwrap();
                 let mesh = k.tessellate(body, Quality::new(sag, 1.0)).unwrap();
                 assert_eq!(open_sides(&mesh), 0, "over {over} at {far}, to {sag}");
             }

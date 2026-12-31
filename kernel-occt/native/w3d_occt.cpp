@@ -43,6 +43,10 @@
 #include <BRepTools_WireExplorer.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_Line.hxx>
+#include <Geom_Plane.hxx>
+#include <Precision.hxx>
+#include <TopoDS_Shell.hxx>
 #include <Geom_BSplineSurface.hxx>
 #include <TColStd_Array1OfInteger.hxx>
 #include <TColStd_Array1OfReal.hxx>
@@ -610,81 +614,6 @@ Handle(Geom_BSplineCurve) smooth_curve(const W3dOcctProfile &p) {
   return through.Curve();
 }
 
-/// An outline's lines from each of its corners to the next. The ones with
-/// nothing between their corners are straight.
-std::vector<Handle(Geom_BSplineCurve)> stretches(const W3dOcctProfile &p) {
-  const uint32_t n = p.vertex_count;
-  const auto point = [&](uint32_t i) {
-    return profile_point(p, p.vertices[i % n * 3], p.vertices[i % n * 3 + 1]);
-  };
-  const auto corner = [&](uint32_t i) { return p.vertices[i % n * 3 + 2] == 0.0; };
-  uint32_t from = 0;
-  while (from < n && !corner(from)) {
-    ++from;
-  }
-  if (from == n) {
-    throw Standard_Failure("an outline without a corner");
-  }
-  std::vector<Handle(Geom_BSplineCurve)> all;
-  for (uint32_t i = from; i < from + n;) {
-    uint32_t to = i + 1;
-    while (!corner(to)) {
-      ++to;
-    }
-    const auto count = static_cast<Standard_Integer>(to - i) + 1;
-    Handle(TColgp_HArray1OfPnt) points = new TColgp_HArray1OfPnt(1, count);
-    Handle(TColStd_HArray1OfReal) at = new TColStd_HArray1OfReal(1, count);
-    for (Standard_Integer k = 1; k <= count; ++k) {
-      points->SetValue(k, point(i + static_cast<uint32_t>(k) - 1));
-      // As far along as it says, and at the next corner all of the way.
-      const uint32_t v = (i + static_cast<uint32_t>(k) - 1) % n;
-      at->SetValue(k, k == count ? 1.0 : p.vertices[v * 3 + 2]);
-    }
-    if (count == 2) {
-      TColgp_Array1OfPnt poles(1, 2);
-      poles.SetValue(1, points->Value(1));
-      poles.SetValue(2, points->Value(2));
-      TColStd_Array1OfReal knots(1, 2);
-      knots.SetValue(1, 0.0);
-      knots.SetValue(2, 1.0);
-      TColStd_Array1OfInteger mults(1, 2);
-      mults.Init(2);
-      all.push_back(new Geom_BSplineCurve(poles, knots, mults, 1));
-    } else {
-      // Each point's slope from the ones beside it and nothing further, for one
-      // that has to be as smooth as it can swings where some are near and
-      // others are far.
-      const auto h = [&](Standard_Integer k) { return at->Value(k + 1) - at->Value(k); };
-      const auto to = [&](Standard_Integer k) {
-        return gp_Vec(points->Value(k), points->Value(k + 1)) / h(k);
-      };
-      const auto slope = [&](Standard_Integer k) {
-        if (k == 1) {
-          return to(1) + (to(1) - to(2)) * (h(1) / (h(1) + h(2)));
-        }
-        if (k == count) {
-          return to(k - 1) + (to(k - 1) - to(k - 2)) * (h(k - 1) / (h(k - 1) + h(k - 2)));
-        }
-        return to(k - 1) + (to(k) - to(k - 1)) * (h(k - 1) / (h(k - 1) + h(k)));
-      };
-      TColgp_Array1OfPnt poles(1, 2 * count);
-      TColStd_Array1OfReal knots(1, count);
-      TColStd_Array1OfInteger mults(1, count);
-      for (Standard_Integer k = 1; k <= count; ++k) {
-        const gp_Pnt &p = points->Value(k);
-        const gp_Vec s = slope(k);
-        poles.SetValue(2 * k - 1, k == 1 ? p : p.Translated(s * (-h(k - 1) / 3.0)));
-        poles.SetValue(2 * k, k == count ? p : p.Translated(s * (h(k) / 3.0)));
-        knots.SetValue(k, at->Value(k));
-        mults.SetValue(k, k == 1 || k == count ? 4 : 2);
-      }
-      all.push_back(new Geom_BSplineCurve(poles, knots, mults, 3));
-    }
-    i = to;
-  }
-  return all;
-}
-
 /// The closed outline a profile describes, in three dimensions.
 ///
 /// A rectangle and a circle are centred on the plane's origin, as the contract
@@ -699,13 +628,6 @@ TopoDS_Wire profile_wire(const W3dOcctProfile &p) {
   }
   if (p.kind == 3 && p.vertices && p.vertex_count >= 3) { // one closed curve
     return BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(smooth_curve(p)).Edge()).Wire();
-  }
-  if (p.kind == 4 && p.vertices && p.vertex_count >= 3) { // with corners
-    BRepBuilderAPI_MakeWire wire;
-    for (const auto &curve : stretches(p)) {
-      wire.Add(BRepBuilderAPI_MakeEdge(curve).Edge());
-    }
-    return wire.Wire();
   }
   BRepBuilderAPI_MakePolygon poly;
   if (p.kind == 2 && p.vertices && p.vertex_count >= 3) {
@@ -740,14 +662,9 @@ bool can_be_skinned(const W3dOcctProfile *profiles, uint32_t count) {
   }
   for (uint32_t i = 0; i < count; ++i) {
     const W3dOcctProfile &p = profiles[i];
-    if ((p.kind < 2 || p.kind > 4) || !p.vertices || p.vertex_count < 3 ||
+    if ((p.kind != 2 && p.kind != 3) || !p.vertices || p.vertex_count < 3 ||
         p.kind != profiles[0].kind || p.vertex_count != profiles[0].vertex_count) {
       return false;
-    }
-    for (uint32_t k = 0; p.kind == 4 && k < p.vertex_count; ++k) {
-      if (p.vertices[k * 3 + 2] != profiles[0].vertices[k * 3 + 2]) {
-        return false;
-      }
     }
   }
   return true;
@@ -757,10 +674,6 @@ bool can_be_skinned(const W3dOcctProfile *profiles, uint32_t count) {
 /// never leaves the range they set (Fritsch and Carlson, 1980).
 std::vector<double> gentle_slopes(const std::vector<double> &at, const std::vector<double> &values) {
   const size_t n = at.size();
-  if (n == 2) {
-    const double slope = (values[1] - values[0]) / (at[1] - at[0]);
-    return {slope, slope};
-  }
   const auto step = [&](size_t i) { return at[i + 1] - at[i]; };
   const auto rise = [&](size_t i) { return (values[i + 1] - values[i]) / step(i); };
   std::vector<double> slopes(n, 0.0);
@@ -783,21 +696,17 @@ std::vector<double> gentle_slopes(const std::vector<double> &at, const std::vect
   return slopes;
 }
 
-/// The sides of a solid, which pass through every section and swing outside
-/// none.
+/// A solid whose sides pass through every section and swing outside none.
 ///
 /// `ThruSections` approximates its sides. Sections are not evenly far apart — a
 /// rounded end is four of them in the space of one — and there it swung out to
 /// twenty times the size of a limb, or never came back at all. These are the
 /// same cubics worked out directly: each point goes to its partner in the next
 /// section, and a limb typed as nine wide is nine wide and not nine and a bit.
-void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, uint32_t count) {
+TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
   const bool smooth = profiles[0].kind == 3;
   const auto corners = static_cast<Standard_Integer>(profiles[0].vertex_count);
-  const bool mixed = profiles[0].kind == 4;
   std::vector<Handle(Geom_BSplineCurve)> curves;
-  // Of the first section, for what the others share with it.
-  std::vector<Handle(Geom_BSplineCurve)> between;
   std::vector<std::vector<gp_Pnt>> rows;
   for (uint32_t i = 0; i < count; ++i) {
     std::vector<gp_Pnt> row;
@@ -805,16 +714,6 @@ void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, ui
       curves.push_back(smooth_curve(profiles[i]));
       for (Standard_Integer k = 1; k <= curves.back()->NbPoles(); ++k) {
         row.push_back(curves.back()->Pole(k));
-      }
-    } else if (mixed) {
-      const auto all = stretches(profiles[i]);
-      for (const auto &curve : all) {
-        for (Standard_Integer k = 1; k <= curve->NbPoles(); ++k) {
-          row.push_back(curve->Pole(k));
-        }
-      }
-      if (between.empty()) {
-        between = all;
       }
     } else {
       for (Standard_Integer k = 0; k < corners; ++k) {
@@ -868,6 +767,7 @@ void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, ui
     up_mults.SetValue(i, i == 1 || i == knots ? 4 : 2);
   }
 
+  BRepBuilderAPI_Sewing sewing(1.0e-5);
   const auto side = [&](const std::vector<size_t> &columns, const TColStd_Array1OfReal &round_knots,
                         const TColStd_Array1OfInteger &round_mults, int degree, bool periodic) {
     TColgp_Array2OfPnt grid(1, static_cast<Standard_Integer>(columns.size()), 1, up);
@@ -897,30 +797,6 @@ void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, ui
       round_mults.SetValue(i, curves[0]->Multiplicity(i));
     }
     side(columns, round_knots, round_mults, curves[0]->Degree(), true);
-  } else if (mixed) {
-    size_t first = 0;
-    for (const auto &curve : between) {
-      std::vector<size_t> columns(static_cast<size_t>(curve->NbPoles()));
-      for (size_t k = 0; k < columns.size(); ++k) {
-        columns[k] = first + k;
-      }
-      first += columns.size();
-      // As long one way as it is the other, as `at` is: from nought to one along
-      // forty millimetres and in millimetres up two, and what makes a mesh of it
-      // joins one end to the other.
-      double length = 0.0;
-      for (size_t k = columns.front(); k < columns.back(); ++k) {
-        length += rows[0][k].Distance(rows[0][k + 1]);
-      }
-      length = std::max(length, 1.0e-3);
-      TColStd_Array1OfReal round_knots(1, curve->NbKnots());
-      TColStd_Array1OfInteger round_mults(1, curve->NbKnots());
-      for (Standard_Integer i = 1; i <= curve->NbKnots(); ++i) {
-        round_knots.SetValue(i, curve->Knot(i) * length);
-        round_mults.SetValue(i, curve->Multiplicity(i));
-      }
-      side(columns, round_knots, round_mults, curve->Degree(), false);
-    }
   } else {
     TColStd_Array1OfReal round_knots(1, 2);
     round_knots.SetValue(1, 0.0);
@@ -931,289 +807,19 @@ void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, ui
       side({k, (k + 1) % across}, round_knots, round_mults, 1, false);
     }
   }
-}
-
-/// What has been sewn, if there is no gap left in it.
-TopoDS_Solid closed_solid(BRepBuilderAPI_Sewing &sewing) {
+  sewing.Add(profile_face(profiles[0]));
+  sewing.Add(profile_face(profiles[count - 1]));
   sewing.Perform();
+
   TopExp_Explorer shells(sewing.SewedShape(), TopAbs_SHELL);
   if (!shells.More() || sewing.NbFreeEdges() != 0) {
     throw Standard_Failure("the sections do not close into a solid");
-  }
-  TopTools_IndexedMapOfShape all;
-  TopExp::MapShapes(sewing.SewedShape(), TopAbs_SHELL, all);
-  if (all.Extent() != 1) {
-    throw Standard_Failure("the sections make more than one solid");
   }
   TopoDS_Solid solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shells.Current())).Solid();
   if (!BRepLib::OrientClosedSolid(solid)) {
     throw Standard_Failure("the sections do not close into a solid");
   }
   return solid;
-}
-
-TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
-  BRepBuilderAPI_Sewing sewing(1.0e-5);
-  add_sides(sewing, profiles, count);
-  sewing.Add(profile_face(profiles[0]));
-  sewing.Add(profile_face(profiles[count - 1]));
-  return closed_solid(sewing);
-}
-
-/// One stretch of an outline where a run ends, with the solid it is the edge of
-/// on its left if that solid's own end is a face looking up.
-struct CapEdge {
-  Handle(Geom_BSplineCurve) curve;
-  std::vector<gp_Pnt2d> line;
-  bool up;
-  bool gone = false;
-};
-
-double turn(const gp_Pnt2d &a, const gp_Pnt2d &b, const gp_Pnt2d &c) {
-  return (b.X() - a.X()) * (c.Y() - a.Y()) - (b.Y() - a.Y()) * (c.X() - a.X());
-}
-
-/// The flat faces there are at one level: where what is below ends and nothing
-/// goes on, looking up, and where something begins on nothing, looking down.
-///
-/// Both are worked out from the edges alone. What ends goes round with its
-/// inside on the left and what begins the other way, so an edge that both have
-/// is there once each way and goes; and what is left goes round what one has
-/// and the other has not.
-void add_steps(BRepBuilderAPI_Sewing &sewing, std::vector<CapEdge> &edges, const gp_Ax3 &frame) {
-  const double same = 1.0e-7, touching = 1.0e-5;
-  const auto equal = [&](const CapEdge &a, const CapEdge &b) {
-    const Standard_Integer n = a.curve->NbPoles();
-    if (n != b.curve->NbPoles()) {
-      return false;
-    }
-    for (Standard_Integer i = 1; i <= n; ++i) {
-      if (a.curve->Pole(i).Distance(b.curve->Pole(n + 1 - i)) > same) {
-        return false;
-      }
-    }
-    return true;
-  };
-  for (size_t i = 0; i < edges.size(); ++i) {
-    for (size_t j = i + 1; j < edges.size() && !edges[i].gone; ++j) {
-      if (!edges[j].gone && equal(edges[i], edges[j])) {
-        edges[i].gone = edges[j].gone = true;
-      }
-    }
-  }
-  std::vector<CapEdge> left;
-  for (const CapEdge &e : edges) {
-    if (!e.gone) {
-      left.push_back(e);
-    }
-  }
-  // Which side of each has one of the faces. How many times everything goes
-  // round a place just to its left says so: once, not at all, or once backwards.
-  const auto times = [&](const gp_Pnt2d &p) {
-    int n = 0;
-    for (const CapEdge &e : left) {
-      for (size_t i = 0; i + 1 < e.line.size(); ++i) {
-        const gp_Pnt2d &a = e.line[i], &b = e.line[i + 1];
-        if (a.Y() <= p.Y() && b.Y() > p.Y() && turn(a, b, p) > 0.0) {
-          ++n;
-        } else if (a.Y() > p.Y() && b.Y() <= p.Y() && turn(a, b, p) < 0.0) {
-          --n;
-        }
-      }
-    }
-    return n;
-  };
-  for (CapEdge &e : left) {
-    const size_t half = (e.line.size() - 1) / 2;
-    const gp_Pnt2d &a = e.line[half], &b = e.line[half + 1];
-    gp_Vec2d along(a, b);
-    if (along.Magnitude() < 1.0e-12) {
-      throw Standard_Failure("an edge of no length where two sections meet");
-    }
-    along.Normalize();
-    const double off = std::min(2.0e-6, a.Distance(b) * 0.01);
-    const gp_Pnt2d by((a.X() + b.X()) / 2.0 - along.Y() * off, (a.Y() + b.Y()) / 2.0 + along.X() * off);
-    const int n = times(by);
-    if (n != 0 && n != 1) {
-      throw Standard_Failure("two sections that meet cross each other");
-    }
-    e.up = n == 1;
-  }
-  // From each edge to the next one of the same face: the first there is on the
-  // side the face is.
-  struct Loop {
-    std::vector<size_t> edges;
-    std::vector<gp_Pnt2d> line;
-    double area = 0.0;
-  };
-  std::vector<bool> used(left.size(), false);
-  const auto heading = [](const gp_Pnt2d &from, const gp_Pnt2d &to) {
-    return std::atan2(to.Y() - from.Y(), to.X() - from.X());
-  };
-  std::vector<Loop> loops[2];
-  for (size_t start = 0; start < left.size(); ++start) {
-    if (used[start]) {
-      continue;
-    }
-    Loop loop;
-    const bool up = left[start].up;
-    size_t now = start;
-    do {
-      used[now] = true;
-      loop.edges.push_back(now);
-      const auto &line = left[now].line;
-      loop.line.insert(loop.line.end(), line.begin(), line.end() - 1);
-      const gp_Pnt2d &end = line.back();
-      const double back = heading(end, line[line.size() - 2]);
-      size_t next = left.size();
-      double least = 10.0;
-      for (size_t i = 0; i < left.size(); ++i) {
-        if (left[i].up != up || (used[i] && i != start) ||
-            left[i].line.front().Distance(end) > touching) {
-          continue;
-        }
-        const double way = heading(left[i].line[0], left[i].line[1]);
-        double round = std::fmod(up ? back - way : way - back, 2.0 * M_PI);
-        if (round <= 1.0e-9) {
-          round += 2.0 * M_PI;
-        }
-        if (round < least) {
-          least = round;
-          next = i;
-        }
-      }
-      if (next == left.size()) {
-        throw Standard_Failure("a step between two sections does not close");
-      }
-      now = next;
-    } while (now != start);
-    for (size_t i = 0; i < loop.line.size(); ++i) {
-      const gp_Pnt2d &a = loop.line[i], &b = loop.line[(i + 1) % loop.line.size()];
-      loop.area += (a.X() * b.Y() - a.Y() * b.X()) / 2.0;
-    }
-    loops[up ? 1 : 0].push_back(std::move(loop));
-  }
-  const auto holds = [](const Loop &loop, const gp_Pnt2d &p) {
-    bool in = false;
-    for (size_t i = 0; i < loop.line.size(); ++i) {
-      const gp_Pnt2d &a = loop.line[i], &b = loop.line[(i + 1) % loop.line.size()];
-      if ((a.Y() > p.Y()) != (b.Y() > p.Y()) &&
-          p.X() < a.X() + (b.X() - a.X()) * (p.Y() - a.Y()) / (b.Y() - a.Y())) {
-        in = !in;
-      }
-    }
-    return in;
-  };
-  const auto wire = [&](const Loop &loop) {
-    BRepBuilderAPI_MakeWire made;
-    for (const size_t i : loop.edges) {
-      made.Add(BRepBuilderAPI_MakeEdge(left[i].curve).Edge());
-    }
-    if (!made.IsDone()) {
-      throw Standard_Failure("the edge of a step does not close");
-    }
-    return made.Wire();
-  };
-  for (const bool up : {true, false}) {
-    const auto &all = loops[up ? 1 : 0];
-    gp_Ax3 plane = frame;
-    if (!up) {
-      plane.ZReverse();
-      plane.YReverse();
-    }
-    std::vector<size_t> outer;
-    for (size_t i = 0; i < all.size(); ++i) {
-      if ((all[i].area > 0.0) == up) {
-        outer.push_back(i);
-      }
-    }
-    std::vector<std::vector<size_t>> inside(all.size());
-    for (size_t i = 0; i < all.size(); ++i) {
-      if ((all[i].area > 0.0) == up) {
-        continue;
-      }
-      size_t in = all.size();
-      for (const size_t o : outer) {
-        if (holds(all[o], all[i].line[0]) &&
-            (in == all.size() || std::abs(all[o].area) < std::abs(all[in].area))) {
-          in = o;
-        }
-      }
-      if (in == all.size()) {
-        throw Standard_Failure("a hole in a step with nothing round it");
-      }
-      inside[in].push_back(i);
-    }
-    for (const size_t o : outer) {
-      BRepBuilderAPI_MakeFace face(gp_Pln(plane), wire(all[o]), Standard_True);
-      for (const size_t i : inside[o]) {
-        face.Add(wire(all[i]));
-      }
-      if (!face.IsDone()) {
-        throw Standard_Failure("a step could not be made");
-      }
-      sewing.Add(face.Face());
-    }
-  }
-}
-
-/// Runs of sections one on top of another, as one solid.
-TopoDS_Shape stacked(const W3dOcctProfile *profiles, const uint32_t *counts, uint32_t run_count) {
-  // What is the same is the very same, and there may be an edge of two
-  // thousandths next to it.
-  BRepBuilderAPI_Sewing sewing(1.0e-6);
-  const gp_Ax3 frame(profile_plane(profiles[0]));
-  const auto flat = [&](const gp_Pnt &p) {
-    const gp_Vec v(frame.Location(), p);
-    return gp_Pnt2d(v.Dot(gp_Vec(frame.XDirection())), v.Dot(gp_Vec(frame.YDirection())));
-  };
-  struct Step {
-    double height;
-    std::vector<CapEdge> edges;
-  };
-  std::vector<Step> steps;
-  const auto end = [&](const W3dOcctProfile &p, bool last) {
-    const double height =
-        gp_Vec(frame.Location(), profile_plane(p).Location()).Dot(gp_Vec(frame.Direction()));
-    Step *here = nullptr;
-    for (Step &s : steps) {
-      if (std::abs(s.height - height) < 1.0e-7) {
-        here = &s;
-      }
-    }
-    if (!here) {
-      steps.push_back({height, {}});
-      here = &steps.back();
-    }
-    for (const auto &curve : stretches(p)) {
-      CapEdge edge;
-      edge.curve = last ? curve : Handle(Geom_BSplineCurve)::DownCast(curve->Reversed());
-      edge.up = false;
-      const Standard_Integer spans = edge.curve->NbKnots() - 1;
-      const int each = edge.curve->Degree() == 1 ? 1 : 6;
-      for (Standard_Integer i = 1; i <= spans; ++i) {
-        const double a = edge.curve->Knot(i), b = edge.curve->Knot(i + 1);
-        for (int k = 0; k < each; ++k) {
-          edge.line.push_back(flat(edge.curve->Value(a + (b - a) * k / each)));
-        }
-      }
-      edge.line.push_back(flat(edge.curve->Value(edge.curve->LastParameter())));
-      here->edges.push_back(std::move(edge));
-    }
-  };
-  uint32_t first = 0;
-  for (uint32_t i = 0; i < run_count; ++i) {
-    add_sides(sewing, profiles + first, counts[i]);
-    end(profiles[first], false);
-    end(profiles[first + counts[i] - 1], true);
-    first += counts[i];
-  }
-  for (Step &s : steps) {
-    gp_Ax3 there = frame;
-    there.Translate(gp_Vec(frame.Direction()) * s.height);
-    add_steps(sewing, s.edges, there);
-  }
-  return closed_solid(sewing);
 }
 
 gp_Vec profile_normal(const W3dOcctProfile &p) { return gp_Vec(profile_plane(p).Direction()); }
@@ -1330,25 +936,99 @@ int32_t w3d_occt_loft(W3dOcctContext *ctx, const W3dOcctProfile *profiles, uint3
   });
 }
 
-int32_t w3d_occt_stack(W3dOcctContext *ctx, const W3dOcctProfile *profiles, const uint32_t *counts,
-                       uint32_t run_count, uint32_t *out) {
-  if (!profiles || !counts || run_count == 0) {
+int32_t w3d_occt_polyhedron(W3dOcctContext *ctx, const double *points, uint32_t point_count,
+                            const uint32_t *loops, uint32_t face_count, const uint32_t *lengths,
+                            const uint32_t *corners, uint32_t *out) {
+  if (!points || !loops || !lengths || !corners || face_count == 0) {
     return W3D_OCCT_ERR_DEGENERATE;
   }
-  uint32_t first = 0;
-  for (uint32_t i = 0; i < run_count; ++i) {
-    if (counts[i] < 2 || profiles[first].kind != 4) {
-      return W3D_OCCT_ERR_DEGENERATE;
+  return guarded([&] {
+    // Every corner and every edge is made once and is of all the faces that
+    // meet there. Nothing is sewn: what is one is known already.
+    BRep_Builder build;
+    const double exact = Precision::Confusion();
+    std::vector<gp_Pnt> at;
+    std::vector<double> off(point_count, exact);
+    at.reserve(point_count);
+    for (uint32_t i = 0; i < point_count; ++i) {
+      at.emplace_back(points[3 * i], points[3 * i + 1], points[3 * i + 2]);
     }
-    for (uint32_t k = first; k < first + counts[i]; ++k) {
-      if (profiles[k].kind != 4 || profiles[k].vertex_count != profiles[first].vertex_count) {
-        return W3D_OCCT_ERR_DEGENERATE;
+    struct Face {
+      gp_Pln plane;
+      uint32_t line, corner;
+    };
+    std::vector<Face> faces;
+    faces.reserve(face_count);
+    uint32_t line = 0, corner = 0;
+    for (uint32_t f = 0; f < face_count; ++f) {
+      const Face from{{}, line, corner};
+      gp_XYZ normal, middle;
+      const uint32_t *round = corners + corner;
+      const uint32_t n = lengths[line];
+      for (uint32_t i = 0; i < n; ++i) {
+        const gp_XYZ a = at[round[i]].XYZ() - at[round[0]].XYZ();
+        const gp_XYZ b = at[round[(i + 1) % n]].XYZ() - at[round[0]].XYZ();
+        normal += a.Crossed(b);
+        middle += a;
+      }
+      if (normal.Modulus() < gp::Resolution()) {
+        return fail("a face has no size");
+      }
+      faces.push_back(from);
+      faces.back().plane =
+          gp_Pln(gp_Pnt(at[round[0]].XYZ() + middle / static_cast<double>(n)), gp_Dir(normal));
+      for (uint32_t k = 0; k < loops[f]; ++k, ++line) {
+        for (uint32_t i = 0; i < lengths[line]; ++i, ++corner) {
+          double &most = off[corners[corner]];
+          most = std::max(most, faces.back().plane.Distance(at[corners[corner]]) * 1.01);
+        }
       }
     }
-    first += counts[i];
-  }
-  return guarded([&] {
-    *out = ctx->store(stacked(profiles, counts, run_count));
+    std::vector<TopoDS_Vertex> vertices(point_count);
+    std::unordered_map<uint64_t, TopoDS_Edge> edges;
+    const auto vertex = [&](uint32_t i) -> const TopoDS_Vertex & {
+      if (vertices[i].IsNull()) {
+        build.MakeVertex(vertices[i], at[i], off[i]);
+      }
+      return vertices[i];
+    };
+    TopoDS_Shell shell;
+    build.MakeShell(shell);
+    for (uint32_t f = 0; f < face_count; ++f) {
+      TopoDS_Face face;
+      build.MakeFace(face, new Geom_Plane(faces[f].plane), exact);
+      const uint32_t *round = corners + faces[f].corner;
+      for (uint32_t k = 0; k < loops[f]; ++k) {
+        const uint32_t n = lengths[faces[f].line + k];
+        TopoDS_Wire wire;
+        build.MakeWire(wire);
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t a = std::min(round[i], round[(i + 1) % n]);
+          const uint32_t b = std::max(round[i], round[(i + 1) % n]);
+          TopoDS_Edge &edge = edges[(static_cast<uint64_t>(a) << 32) | b];
+          if (edge.IsNull()) {
+            const gp_Vec along(at[a], at[b]);
+            if (along.Magnitude() < exact) {
+              return fail("a face has a side of no length");
+            }
+            build.MakeEdge(edge, new Geom_Line(at[a], gp_Dir(along)), std::max(off[a], off[b]));
+            build.Add(edge, vertex(a).Oriented(TopAbs_FORWARD));
+            build.Add(edge, vertex(b).Oriented(TopAbs_REVERSED));
+            build.Range(edge, 0.0, along.Magnitude());
+          }
+          build.Add(wire, edge.Oriented(round[i] == a ? TopAbs_FORWARD : TopAbs_REVERSED));
+        }
+        wire.Closed(Standard_True);
+        build.Add(face, wire);
+        round += n;
+      }
+      build.Add(shell, face);
+    }
+    shell.Closed(Standard_True);
+    TopoDS_Solid solid;
+    build.MakeSolid(solid);
+    build.Add(solid, shell);
+    *out = ctx->store(solid);
     return W3D_OCCT_OK;
   });
 }

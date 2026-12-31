@@ -226,10 +226,8 @@ unsafe fn remote_profile(p: *const RawProfile) -> RemoteProfile {
     let vertices = if p.vertices.is_null() || p.vertex_count == 0 {
         None
     } else {
-        // An outline says of each how far it is from a corner.
-        let each = if p.kind == 4 { 3 } else { 2 };
         // SAFETY: the caller's contract.
-        let v = unsafe { core::slice::from_raw_parts(p.vertices, p.vertex_count as usize * each) };
+        let v = unsafe { core::slice::from_raw_parts(p.vertices, p.vertex_count as usize * 2) };
         Some(Remote::of(v))
     };
     let rp = RProfile {
@@ -504,33 +502,47 @@ pub(super) unsafe fn w3d_occt_loft(
     unsafe { with_out_u32(out, |o| js_call("loft", &args(o))) }
 }
 
-pub(super) unsafe fn w3d_occt_stack(
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn w3d_occt_polyhedron(
     ctx: *mut Context,
-    profiles: *const RawProfile,
-    counts: *const u32,
-    run_count: u32,
+    points: *const f64,
+    point_count: u32,
+    loops: *const u32,
+    face_count: u32,
+    lengths: *const u32,
+    corners: *const u32,
     out: *mut u32,
 ) -> i32 {
-    // SAFETY: the header's contract — `run_count` counts.
-    let counts = unsafe { core::slice::from_raw_parts(counts, run_count as usize) };
-    let all: u32 = counts.iter().sum();
-    let copied: Vec<RemoteProfile> = (0..all as usize)
-        // SAFETY: the header's contract — as many profiles as they add up to.
-        .map(|i| unsafe { remote_profile(profiles.add(i)) })
-        .collect();
-    let structs: Vec<RProfile> = copied.iter().map(|p| p.rp).collect();
-    let list = Remote::of(&structs);
-    let each = Remote::of(counts);
+    // SAFETY: the header's contract — each list is as long as the one before it
+    // says, and there are three doubles to a point.
+    let (points, loops, lengths, corners) = unsafe {
+        let loops = core::slice::from_raw_parts(loops, face_count as usize);
+        let lines = loops.iter().sum::<u32>() as usize;
+        let lengths = core::slice::from_raw_parts(lengths, lines);
+        let all = lengths.iter().sum::<u32>() as usize;
+        (
+            core::slice::from_raw_parts(points, point_count as usize * 3),
+            loops,
+            lengths,
+            core::slice::from_raw_parts(corners, all),
+        )
+    };
+    let points = Remote::of(points);
+    let (loops, lengths) = (Remote::of(loops), Remote::of(lengths));
+    let corners = Remote::of(corners);
     let args = |o| {
         [
             ctx_arg(ctx),
-            list.arg(),
-            each.arg(),
-            f64::from(run_count),
+            points.arg(),
+            f64::from(point_count),
+            loops.arg(),
+            f64::from(face_count),
+            lengths.arg(),
+            corners.arg(),
             o,
         ]
     };
-    unsafe { with_out_u32(out, |o| js_call("stack", &args(o))) }
+    unsafe { with_out_u32(out, |o| js_call("polyhedron", &args(o))) }
 }
 
 pub(super) unsafe fn w3d_occt_topology(ctx: *mut Context, body: u32, out4: *mut u32) -> i32 {

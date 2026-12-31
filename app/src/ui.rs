@@ -1212,7 +1212,7 @@ fn reference_list<K: GeometryKernel + Default>(ui: &mut Ui, room: f32, editor: &
                 }
             }
             _ => {
-                if capable(ui, editor, Capability::SteppedLoft, |ui| {
+                if capable(ui, editor, Capability::Polyhedron, |ui| {
                     action(ui, COPY, "Copy all", "")
                 }) {
                     execute_command(editor, Command::CopyPieces);
@@ -2400,9 +2400,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
             if action(ui, BOX, "Select its copy", "").clicked() {
                 editor.select_row(copy, false);
             }
-        } else if capable(ui, editor, Capability::SteppedLoft, |ui| {
+        } else if capable(ui, editor, Capability::Polyhedron, |ui| {
             action(ui, COPY, "Copy this piece", "Enter")
-        }) || editor.supports(Capability::SteppedLoft)
+        }) || editor.supports(Capability::Polyhedron)
             && !ui.egui_wants_keyboard_input()
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter))
         {
@@ -2711,12 +2711,12 @@ mod tests {
         assert!(hover_shows(
             &mut harness,
             "Copy all",
-            Capability::SteppedLoft.absence()
+            Capability::Polyhedron.absence()
         ));
         let mut harness = bench(working_from(FakeKernel::default(), "w3d-ui-not-grey"));
         assert_eq!(
             enabled(&harness, "Copy all"),
-            harness.state().editor.supports(Capability::SteppedLoft)
+            harness.state().editor.supports(Capability::Polyhedron)
         );
         harness.run();
     }
