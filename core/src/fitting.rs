@@ -331,7 +331,7 @@ impl<K: GeometryKernel> Document<K> {
             .filter_map(|j| Some(j.pose.x / j.folds?))
             .collect();
         let sum: f64 = folds.iter().sum();
-        (!folds.is_empty()).then(|| (folds.len(), sum / folds.len() as f64))
+        (!folds.is_empty()).then_some((folds.len(), sum / folds.len() as f64))
     }
 
     /// Closes every hinge at and under `ids` that far, each solid moved once.
