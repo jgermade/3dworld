@@ -45,6 +45,7 @@ fn the_backend_answers_for_itself_and_the_answers_are_the_ones_recorded() {
     assert_eq!(editor.supports(Capability::BentSweep), blends);
     assert_eq!(editor.supports(Capability::MultiSectionLoft), blends);
     assert_eq!(editor.supports(Capability::SmoothProfile), blends);
+    assert_eq!(editor.supports(Capability::SteppedLoft), blends);
     assert_eq!(editor.supports(Capability::StepImport), blends);
     assert_eq!(editor.supports(Capability::StepExport), blends);
 

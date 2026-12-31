@@ -15,6 +15,7 @@
 //! saving something no reader will accept.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 const CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -22,6 +23,9 @@ const END_OF_CENTRAL: u32 = 0x0605_4b50;
 /// The version needed to extract a stored entry.
 const VERSION: u16 = 10;
 const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+/// The most that one entry of somebody else's archive may hold.
+const LARGEST: u64 = 1 << 29;
 /// Above this, an entry needs Zip64, which this does not write.
 const MAX_SIZE: u64 = u32::MAX as u64;
 
@@ -120,6 +124,24 @@ pub fn write(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ZipError> {
 /// every other zip reader does, and a file whose two disagree is one this
 /// rejects rather than guesses about.
 pub fn read(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
+    read_some(bytes, false, |_| true)
+}
+
+/// The entries `wanted` of an archive that somebody else wrote, compressed or
+/// not. None may be larger than [`LARGEST`]: what it says of its size is only
+/// what it says.
+pub fn read_packed(
+    bytes: &[u8],
+    wanted: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
+    read_some(bytes, true, wanted)
+}
+
+fn read_some(
+    bytes: &[u8],
+    packed: bool,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
     let eocd = find_end_of_central(bytes)?;
     let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
     let mut at = read32(bytes, eocd + 16)? as usize;
@@ -132,14 +154,14 @@ pub fn read(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
             )));
         }
         let method = u16::from_le_bytes([bytes[at + 10], bytes[at + 11]]);
-        if method != STORED {
+        if method != STORED && !(method == DEFLATED && packed) {
             return Err(ZipError::Unsupported(format!(
                 "entry is compressed with method {method}; this reader only \
                  handles stored entries"
             )));
         }
         let crc = read32(bytes, at + 16)?;
-        let size = read32(bytes, at + 24)? as usize;
+        let size = read32(bytes, at + if packed { 20 } else { 24 })? as usize;
         let name_len = u16::from_le_bytes([bytes[at + 28], bytes[at + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[at + 30], bytes[at + 31]]) as usize;
         let comment_len = u16::from_le_bytes([bytes[at + 32], bytes[at + 33]]) as usize;
@@ -154,6 +176,10 @@ pub fn read(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
                     .map_err(|_| ZipError::Corrupt(String::from("a name is not UTF-8")))
             })?;
 
+        if !wanted(&name) {
+            at = name_end + extra_len + comment_len;
+            continue;
+        }
         // Skip the local header to reach the data.
         if read32(bytes, local)? != LOCAL_HEADER {
             return Err(ZipError::Corrupt(format!(
@@ -167,10 +193,24 @@ pub fn read(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ZipError> {
             .get(start..start + size)
             .ok_or_else(|| ZipError::Corrupt(format!("{name} runs past the end of the file")))?;
 
-        if crc32(data) != crc {
+        let data = if method == DEFLATED {
+            let mut out = Vec::new();
+            let most = LARGEST + 1;
+            flate2::read::DeflateDecoder::new(data)
+                .take(most)
+                .read_to_end(&mut out)
+                .map_err(|e| ZipError::Corrupt(format!("{name}: {e}")))?;
+            if out.len() as u64 == most {
+                return Err(ZipError::TooLarge(most));
+            }
+            out
+        } else {
+            data.to_vec()
+        };
+        if crc32(&data) != crc {
             return Err(ZipError::Corrupt(format!("{name} fails its checksum")));
         }
-        entries.insert(name, data.to_vec());
+        entries.insert(name, data);
         at = name_end + extra_len + comment_len;
     }
     Ok(entries)
@@ -266,6 +306,26 @@ mod tests {
             matches!(broken, Err(ZipError::Corrupt(_))),
             "a corrupted archive read as {broken:?}"
         );
+    }
+
+    #[test]
+    fn a_compressed_entry_is_read_only_when_asked_for() {
+        use std::io::Write;
+        let text = b"<model>".repeat(200);
+        let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), <_>::default());
+        packer.write_all(&text).unwrap();
+        let packed = packer.finish().unwrap();
+        // The same archive as this writer makes, with what it holds changed.
+        let name = String::from("a.model");
+        let mut bytes = write(&BTreeMap::from([(name.clone(), packed.clone())])).unwrap();
+        let central = bytes.len() - 22 - 46 - name.len();
+        let real = crc32(&text).to_le_bytes();
+        bytes[central + 10] = 8;
+        bytes[central + 16..central + 20].copy_from_slice(&real);
+        bytes[central + 24..central + 28].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        assert!(matches!(read(&bytes), Err(ZipError::Unsupported(_))));
+        assert_eq!(read_packed(&bytes, |_| true).unwrap()[&name], text);
+        assert!(read_packed(&bytes, |_| false).unwrap().is_empty());
     }
 
     #[test]

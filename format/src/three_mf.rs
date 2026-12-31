@@ -1,8 +1,10 @@
 //! 3MF: the parts as a slicer takes them.
 //!
 //! A one-way door. It carries triangles, a unit, a name and a colour for each
-//! part, and none of what made them, so nothing here reads one.
+//! part, and none of what made them, so nothing here makes a document of one.
+//! What one holds can be read to look at and measure against: [`read`].
 
+pub use crate::read_3mf::read;
 use crate::zip;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -77,6 +79,11 @@ fn closed(triangles: &[[usize; 3]]) -> bool {
         }
     }
     !triangles.is_empty() && sides.values().all(|&n| n == 0)
+}
+
+/// Whether a mesh has an inside and an outside, as it would be written.
+pub fn closes(mesh: &Mesh) -> bool {
+    closed(&welded(mesh).1)
 }
 
 /// Where each part goes to lie beside the others on a plate, `gap` apart and

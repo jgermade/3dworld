@@ -27,6 +27,7 @@
 //! version-1 file still loads — flat, with fresh identities, and stating no
 //! unit, which is exactly what it is.
 
+mod read_3mf;
 pub mod three_mf;
 pub mod zip;
 

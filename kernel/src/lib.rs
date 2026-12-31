@@ -123,6 +123,16 @@ pub enum Profile {
     Smooth {
         vertices: Vec<(f64, f64)>,
     },
+    /// One closed line with corners, straight between two of them that are next
+    /// to each other and a curve through the points that lie between two that
+    /// are not. `along` is zero for a corner, and for the others how much of the
+    /// way it is to the next one: two outlines with the same points between two
+    /// corners, as far along, have the very same line there. Needs
+    /// [`Capability::SmoothProfile`].
+    Outline {
+        vertices: Vec<(f64, f64)>,
+        along: Vec<f64>,
+    },
 }
 
 impl Profile {
@@ -140,6 +150,16 @@ impl Profile {
     /// profile that does not define one is [`KernelError::Degenerate`] and the
     /// contract says so.
     pub fn validate(&self) -> Result<()> {
+        self.check(polygon_crosses_itself)
+    }
+
+    /// The same, but it may touch itself: two sides of it in one place, as
+    /// where a slot begins, with no width yet.
+    pub fn validate_touching(&self) -> Result<()> {
+        self.check(|vertices| any_two(vertices, segments_go_through))
+    }
+
+    fn check(&self, crosses_itself: impl Fn(&[(f64, f64)]) -> bool) -> Result<()> {
         match self {
             Self::Rectangle { width, height } => {
                 if *width <= 0.0 || *height <= 0.0 || width.is_nan() || height.is_nan() {
@@ -158,7 +178,24 @@ impl Profile {
             // The points of a smooth one are held to what a polygon's are.
             // The curve between them bulges a little further, and two sides
             // nearly touching could cross; that is the backend's to refuse.
-            Self::Polygon { vertices } | Self::Smooth { vertices } => {
+            Self::Polygon { vertices }
+            | Self::Smooth { vertices }
+            | Self::Outline { vertices, .. } => {
+                if let Self::Outline { along, .. } = self {
+                    // From a corner each is further along than the one before.
+                    let goes_on = |i: usize| {
+                        let next = along[(i + 1) % along.len()];
+                        next == 0.0 || (next > along[i] && next < 1.0)
+                    };
+                    if along.len() != vertices.len()
+                        || !along.contains(&0.0)
+                        || !(0..along.len()).all(goes_on)
+                    {
+                        return Err(KernelError::Degenerate(
+                            "an outline has to say which of its points are corners",
+                        ));
+                    }
+                }
                 if vertices.len() < 3 {
                     return Err(KernelError::Degenerate(
                         "a polygon profile needs at least three vertices",
@@ -169,7 +206,7 @@ impl Profile {
                         "a polygon profile encloses no area",
                     ));
                 }
-                if polygon_crosses_itself(vertices) {
+                if crosses_itself(vertices) {
                     return Err(KernelError::Degenerate(
                         "a polygon profile crosses itself, so it has no inside",
                     ));
@@ -185,7 +222,9 @@ impl Profile {
     /// whichever direction the user's mouse went.
     pub fn signed_area(&self) -> f64 {
         match self {
-            Self::Polygon { vertices } | Self::Smooth { vertices } => polygon_area(vertices) / 2.0,
+            Self::Polygon { vertices }
+            | Self::Smooth { vertices }
+            | Self::Outline { vertices, .. } => polygon_area(vertices) / 2.0,
             _ => 0.0,
         }
     }
@@ -206,7 +245,11 @@ fn polygon_area(vertices: &[(f64, f64)]) -> f64 {
 ///
 /// Quadratic in the number of vertices, which is the right trade for a sketch:
 /// a few dozen points, once, at the moment a solid is built.
-fn polygon_crosses_itself(vertices: &[(f64, f64)]) -> bool {
+fn polygon_crosses_itself(vertices: &[Point2]) -> bool {
+    any_two(vertices, segments_cross)
+}
+
+fn any_two(vertices: &[Point2], cross: fn(Point2, Point2, Point2, Point2) -> bool) -> bool {
     let n = vertices.len();
     let seg = |i: usize| (vertices[i], vertices[(i + 1) % n]);
     for i in 0..n {
@@ -218,7 +261,7 @@ fn polygon_crosses_itself(vertices: &[(f64, f64)]) -> bool {
             }
             let (a, b) = seg(i);
             let (c, d) = seg(j);
-            if segments_cross(a, b, c, d) {
+            if cross(a, b, c, d) {
                 return true;
             }
         }
@@ -228,20 +271,27 @@ fn polygon_crosses_itself(vertices: &[(f64, f64)]) -> bool {
 
 type Point2 = (f64, f64);
 
+/// Which side of the line from one point through another a third is on.
+fn side((px, py): Point2, (qx, qy): Point2, (rx, ry): Point2) -> i32 {
+    let v = (qx - px) * (ry - py) - (qy - py) * (rx - px);
+    if v > 0.0 {
+        1
+    } else if v < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Whether each has the other's two ends on either side of it.
+fn segments_go_through(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
+    side(c, d, a) * side(c, d, b) < 0 && side(a, b, c) * side(a, b, d) < 0
+}
+
 fn segments_cross(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
-    let side = |(px, py): Point2, (qx, qy): Point2, (rx, ry): Point2| {
-        let v = (qx - px) * (ry - py) - (qy - py) * (rx - px);
-        if v > 0.0 {
-            1
-        } else if v < 0.0 {
-            -1
-        } else {
-            0
-        }
-    };
     let (d1, d2) = (side(c, d, a), side(c, d, b));
     let (d3, d4) = (side(a, b, c), side(a, b, d));
-    if d1 * d2 < 0 && d3 * d4 < 0 {
+    if segments_go_through(a, b, c, d) {
         return true;
     }
     // Collinear overlap: a zero on both sides of one segment, and the point
@@ -520,6 +570,8 @@ pub enum Capability {
     /// between two wires, three is that plus a stitch, and a backend can have
     /// the first without the second.
     MultiSectionLoft,
+    /// Lofts one on top of another as one solid: [`GeometryKernel::stack`].
+    SteppedLoft,
     /// A profile that is one curve: [`Profile::Smooth`], in every operation
     /// that takes a profile.
     SmoothProfile,
@@ -549,11 +601,12 @@ impl Capability {
     ///
     /// An array rather than an iterator so that adding a variant without
     /// adding it here is a length mismatch at compile time.
-    pub const ALL: [Capability; 8] = [
+    pub const ALL: [Capability; 9] = [
         Capability::Blend,
         Capability::Shell,
         Capability::BentSweep,
         Capability::MultiSectionLoft,
+        Capability::SteppedLoft,
         Capability::SmoothProfile,
         Capability::StepImport,
         Capability::StepExport,
@@ -572,6 +625,7 @@ impl Capability {
             Capability::Shell => "this build cannot hollow a solid",
             Capability::BentSweep => "this build sweeps along a straight path only",
             Capability::MultiSectionLoft => "this build lofts between two profiles only",
+            Capability::SteppedLoft => "this build cannot make a solid with steps in one go",
             Capability::SmoothProfile => "this build cannot draw a smooth outline",
             Capability::StepImport => "this build cannot read a STEP file",
             Capability::StepExport => "this build cannot write a STEP file",
@@ -587,6 +641,7 @@ impl fmt::Display for Capability {
             Capability::Shell => "shell",
             Capability::BentSweep => "bent sweep",
             Capability::MultiSectionLoft => "multi-section loft",
+            Capability::SteppedLoft => "stepped loft",
             Capability::SmoothProfile => "smooth profile",
             Capability::StepImport => "STEP import",
             Capability::StepExport => "STEP export",
@@ -799,6 +854,18 @@ pub trait GeometryKernel {
     /// One plane per profile, and at least two of each. A backend that can only
     /// join two sections answers [`KernelError::Unsupported`] for more.
     fn loft(&mut self, profiles: &[Profile], planes: &[SketchPlane]) -> Result<Body>;
+
+    /// Several lofts one on top of another, as one solid with a step wherever
+    /// one ends and the next is not the same.
+    ///
+    /// Each run is [`Profile::Outline`]s on parallel planes with the same
+    /// normal, in the order that goes. One whose outlines go round clockwise is
+    /// a hollow. Where two runs meet they have to have the *same* stretches,
+    /// point by point, wherever their edges are in one place: nothing here is
+    /// intersected with anything, which is why it neither guesses nor fails
+    /// where a union of the same solids would. The first and the last outline
+    /// of a run may touch themselves ([`Profile::validate_touching`]).
+    fn stack(&mut self, runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body>;
 
     /// Creates a hollow/thin-walled solid by removing `face_id` with `thickness`.
     ///

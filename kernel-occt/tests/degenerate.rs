@@ -7,7 +7,9 @@
 //! never crashing, panicking, or corrupting memory.
 
 use w3d_core::Document;
-use w3d_core::kernel::{BooleanOp, GeometryKernel, Mat4, Quality, Tolerance, Vec3};
+use w3d_core::kernel::{
+    BooleanOp, GeometryKernel, Mat4, Mesh, Profile, Quality, SketchPlane, Tolerance, Vec3,
+};
 use w3d_kernel_occt::OcctKernel;
 
 #[test]
@@ -200,4 +202,62 @@ fn what_two_solids_apart_have_in_common_has_an_empty_mesh() {
         let mesh = k.tessellate(both, Quality::new(0.1, 0.5)).unwrap();
         assert!(mesh.indices.is_empty() && mesh.positions.is_empty());
     }
+}
+
+/// A cut like the ones of a letter: a straight side, and a curve that comes back
+/// beside it and goes `over` it, so far along.
+fn crossing(z: f64, over: f64, far: f64) -> (Profile, SketchPlane) {
+    let (ax, ay) = (-0.34, 0.28);
+    let along = |t: f64, off: f64| (ax * t + off * 0.64, ay * t + off * 0.77);
+    let mut vertices = vec![(0.0, 0.0), (ax, ay)];
+    let mut places = vec![0.0, 0.0];
+    for (i, (t, off)) in [(far, -over), (far - 0.15, over), (0.4, 0.02), (0.2, 0.04)]
+        .into_iter()
+        .enumerate()
+    {
+        vertices.push(along(t, -off));
+        places.push((i as f64 + 1.0) / 5.0);
+    }
+    vertices.push((-0.06, -0.07));
+    places.push(0.0);
+    let plane = SketchPlane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..SketchPlane::default()
+    };
+    let outline = Profile::Outline {
+        vertices,
+        along: places,
+    };
+    (outline, plane)
+}
+
+/// The mesher leaves out one in four of these faces, or a point of the edge, and
+/// says that it is done: a solid with a hole in it, which cannot be printed.
+#[test]
+fn a_flat_face_that_crosses_itself_by_nothing_is_still_filled() {
+    for over in [0.0001, 0.0003, 0.001, 0.002, 0.004, 0.008] {
+        for far in [0.75, 0.8, 0.85, 0.9, 0.95] {
+            for sag in [0.1, 0.03, 0.01] {
+                let mut k = OcctKernel::default();
+                let run = [0.0, 1.0].map(|z| crossing(z, over, far)).to_vec();
+                let body = k.stack(&[run]).unwrap();
+                let mesh = k.tessellate(body, Quality::new(sag, 1.0)).unwrap();
+                assert_eq!(open_sides(&mesh), 0, "over {over} at {far}, to {sag}");
+            }
+        }
+    }
+}
+
+/// How many sides of triangles are met by none going the other way.
+fn open_sides(mesh: &Mesh) -> usize {
+    let mut sides = std::collections::HashMap::new();
+    for t in mesh.indices.chunks(3) {
+        let at = |i: usize| mesh.positions[t[i % 3] as usize].map(|v| (v + 0.0).to_bits());
+        for i in 0..3 {
+            let (a, b) = (at(i), at(i + 1));
+            *sides.entry((a, b)).or_insert(0) += 1;
+            *sides.entry((b, a)).or_insert(0) -= 1;
+        }
+    }
+    sides.values().filter(|n| **n > 0).count()
 }

@@ -22,12 +22,14 @@ use w3d_core::sections::Sections;
 mod armouring;
 mod jointing;
 mod lining;
+mod referring;
 mod sculpt;
 mod snapping;
 mod symmetry;
 pub use armouring::Armouring;
 pub use jointing::{JointKind, Jointing};
 pub use lining::Lining;
+pub use referring::{FIRST_PIECE, Measured, Referred, Referring};
 use sculpt::Shaping;
 pub use sculpt::{Brush, Kind};
 use snapping::Snapping;
@@ -184,6 +186,21 @@ pub enum Command {
     OpenPath(PathBuf),
     SaveAsPath(PathBuf),
     ImportStepPath(PathBuf),
+    /// Open a model to work from: beside the document, and never part of it.
+    OpenReference,
+    OpenReferencePath(PathBuf),
+    CloseReference,
+    ChoosePiece(usize),
+    SeePiece(usize, bool),
+    SeePieces(bool),
+    /// Make a solid like the chosen piece, or like every one with none yet.
+    CopyPiece,
+    CopyPieces,
+    StopCopying,
+    /// How far the selected solid is from the piece it is in the place of.
+    MeasureSelected,
+    /// Whether what has been measured is coloured by how far off it is.
+    ColorDeviation,
     ExportStepPath(PathBuf),
 }
 
@@ -366,6 +383,7 @@ pub struct Editor<K: GeometryKernel> {
     joint_kind: JointKind,
     armouring: Option<Armouring>,
     lining: Option<Lining>,
+    referring: Option<Referring>,
     snapping: Snapping,
     symmetry: bool,
     /// The last ones made, for how their corners and ends were.
@@ -413,6 +431,7 @@ impl<K: GeometryKernel> Editor<K> {
             joint_kind: JointKind::default(),
             armouring: None,
             lining: None,
+            referring: None,
             snapping: Snapping::default(),
             symmetry: false,
             finish: Sections::default(),
@@ -469,6 +488,9 @@ impl<K: GeometryKernel> Editor<K> {
     pub fn clear_hovered_face(&mut self) {
         self.hovered_face = None;
         self.hovered_body = None;
+        if let Some(r) = &mut self.referring {
+            r.hovered = None;
+        }
     }
 
     pub fn cancel_drag(&mut self) {
@@ -490,7 +512,12 @@ impl<K: GeometryKernel> Editor<K> {
             || self.lining.is_some()
             || self.jointing.is_some()
             || self.armouring.is_some();
-        let Some((object, face)) = pick.hit().filter(|_| !busy) else {
+        let hit = pick.hit().filter(|_| !busy);
+        if let Some(r) = &mut self.referring {
+            let piece = hit.and_then(|(object, _)| object.checked_sub(FIRST_PIECE));
+            r.hovered = piece.map(|p| p as usize).filter(|p| *p < r.pieces.len());
+        }
+        let Some((object, face)) = hit else {
             self.hovered_body = None;
             self.hovered_face = None;
             return;
@@ -910,7 +937,12 @@ impl<K: GeometryKernel> Editor<K> {
         }
 
         if let Some((object, face)) = pick.hit() {
-            if let Some(id) = self.node_at(object) {
+            if object >= FIRST_PIECE && self.referring.is_some() {
+                let piece = (object - FIRST_PIECE) as usize;
+                self.status = match self.choose_piece(piece) {
+                    Ok(message) | Err(message) => message,
+                };
+            } else if let Some(id) = self.node_at(object) {
                 self.picked_with_hit(Some((id, face)), additive);
             } else {
                 self.status = String::from("clicked a body that is no longer there");
@@ -942,6 +974,7 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     fn picked_with_hit(&mut self, hit: Option<(NodeId, u32)>, additive: bool) {
+        self.put_down_piece();
         // Priority 1 fallback for active edge hover
         if let Some((id, edge_idx, p0, p1)) = self
             .hovered_edge
@@ -1060,6 +1093,7 @@ impl<K: GeometryKernel> Editor<K> {
             | Command::Redo
             | Command::Open
             | Command::ImportStep
+            | Command::OpenReferencePath(_)
             | Command::MirrorCopy(_) => self.carry_out(command),
             _ => self.on_both_sides(|editor| editor.carry_out(command)),
         }
@@ -1449,6 +1483,7 @@ impl<K: GeometryKernel> Editor<K> {
                     self.selected_edge = None;
                     Ok(format!("deselected {name}"))
                 } else {
+                    self.put_down_piece();
                     Ok(String::from("nothing selected"))
                 }
             }
@@ -1467,11 +1502,26 @@ impl<K: GeometryKernel> Editor<K> {
             Command::OpenPath(path) => self.open(path, K::default()),
             Command::SaveAsPath(path) => self.save(Some(path)),
             Command::ImportStepPath(path) => self.import_step(path),
+            Command::OpenReference => Ok(String::from("open requested")),
+            Command::OpenReferencePath(path) => self.open_reference(path),
+            Command::CloseReference => {
+                self.referring = None;
+                Ok(String::from("the model to work from is closed"))
+            }
+            Command::ChoosePiece(piece) => self.choose_piece(piece),
+            Command::SeePiece(piece, seen) => self.see_piece(piece, seen),
+            Command::SeePieces(seen) => self.see_pieces(seen),
+            Command::CopyPiece => self.copy_piece(),
+            Command::CopyPieces => self.copy_pieces(),
+            Command::StopCopying => self.stop_copying(),
+            Command::MeasureSelected => self.measure_selected(),
+            Command::ColorDeviation => self.color_deviation(),
             Command::ExportStepPath(path) => self.export_step(Some(path)),
             Command::Export3mf { plate } => self.export_3mf(plate, None),
             Command::Export3mfPath { plate, path } => self.export_3mf(plate, Some(path)),
             Command::ZoomToFit => {
                 let mut bounds = self.doc.visible_bounds();
+                bounds = bounds.union(&self.reference_bounds());
                 if let Some(sections) = &self.sections {
                     // What is being made, and not everything round it.
                     bounds = Aabb::EMPTY;
@@ -1487,7 +1537,11 @@ impl<K: GeometryKernel> Editor<K> {
                 }
             }
             Command::ZoomToSelection => {
-                let bounds = self.selection_bounds()?;
+                let piece = self.chosen_piece().filter(|_| self.selection().is_empty());
+                let bounds = match piece {
+                    Some((_, piece)) => piece.piece.bounds(),
+                    None => self.selection_bounds()?,
+                };
                 self.camera.fit(&bounds);
                 Ok(String::from("framed what is selected"))
             }
@@ -1814,6 +1868,7 @@ impl<K: GeometryKernel> Editor<K> {
     /// A click on a row of the outline. `add` keeps what was selected, and
     /// takes the row out if it was among it.
     pub fn select_row(&mut self, id: NodeId, add: bool) {
+        self.put_down_piece();
         if add && self.doc.is_selected(id) {
             self.doc.deselect(id);
         } else {
@@ -2114,6 +2169,7 @@ impl<K: GeometryKernel> Editor<K> {
             std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let doc = w3d_format::load(kernel, &bytes).map_err(|e| e.to_string())?;
         self.doc = doc;
+        self.forget_copies();
         self.measured.borrow_mut().clear();
         self.drag = None;
         self.camera = Camera::default();

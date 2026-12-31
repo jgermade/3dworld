@@ -1198,6 +1198,7 @@ fn probe_declines<K: GeometryKernel>(
                 Err(KernelError::Unsupported(_))
             ))
         }
+        Capability::SteppedLoft => Ok(unsupported(&k.stack(&stepped()))),
         Capability::SmoothProfile => Ok(matches!(
             k.extrude(
                 &Profile::Smooth {
@@ -1285,6 +1286,64 @@ fn ellipse(a: f64, b: f64) -> Vec<(f64, f64)> {
         .map(|i| (f64::from(i) / 16.0 * core::f64::consts::TAU).sin_cos())
         .map(|(sin, cos)| (a * cos, b * sin))
         .collect()
+}
+
+/// Half a disc: a round side and a straight one, with a corner at both ends.
+fn half_disc(radius: f64, up: f64) -> Profile {
+    let round = (0..12).map(|i| f64::from(i) / 12.0);
+    let place = |t: f64| (t * core::f64::consts::PI).sin_cos();
+    Profile::Outline {
+        vertices: round
+            .clone()
+            .map(place)
+            .chain([(0.0, -1.0)])
+            .map(|(sin, cos)| (radius * cos, up + radius * sin))
+            .collect(),
+        along: round.chain([0.0]).collect(),
+    }
+}
+
+/// A block of 20 by 10 by 5, half as long from there up, and half a disc sunk
+/// three into the top of it.
+fn stepped() -> Vec<Vec<(Profile, SketchPlane)>> {
+    let straight = |vertices: Vec<(f64, f64)>| Profile::Outline {
+        along: vec![0.0; vertices.len()],
+        vertices,
+    };
+    let block = straight(vec![
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (0.0, 10.0),
+    ]);
+    let tower = straight(vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+    let Profile::Outline { vertices, along } = half_disc(2.0, 5.0) else {
+        return Vec::new();
+    };
+    // The other way round. What was so far from one corner is what is left to
+    // the next.
+    let other_way = |i: usize| (vertices.len() - i) % vertices.len();
+    let sunk = Profile::Outline {
+        vertices: (0..vertices.len())
+            .map(|i| vertices[other_way(i)])
+            .map(|(u, v)| (u + 5.0, v))
+            .collect(),
+        along: (0..along.len())
+            .map(|i| along[other_way(i)])
+            .map(|a| if a == 0.0 { 0.0 } else { 1.0 - a })
+            .collect(),
+    };
+    let at = |z: f64| SketchPlane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..SketchPlane::default()
+    };
+    vec![
+        vec![(block.clone(), at(0.0)), (block, at(5.0))],
+        vec![(tower.clone(), at(5.0)), (tower, at(10.0))],
+        vec![(sunk.clone(), at(7.0)), (sunk, at(10.0))],
+    ]
 }
 
 fn volume_of<K: GeometryKernel>(
@@ -1386,6 +1445,51 @@ fn geometry_checks<K: GeometryKernel>(
                     let volume = volume_of(k, body, quality)?;
                     require(volume > area * 20.0, format!("it weighs {volume}"))?;
                 }
+            }
+            Ok(())
+        }
+    );
+
+    check!(
+        checks,
+        "an outline is straight and round where it says, and a corner is one",
+        {
+            if k.supports(Capability::SmoothProfile) {
+                let body = k
+                    .extrude(&half_disc(5.0, 0.0), 4.0)
+                    .map_err(|e| e.to_string())?;
+                let (area, volume) = (core::f64::consts::PI * 12.5, volume_of(k, body, quality)?);
+                require(
+                    within(volume, area * 4.0, 1.0e-2),
+                    format!("half a disc of {area} by 4 weighs {volume}"),
+                )?;
+                let size = k.bounds(body).map_err(|e| e.to_string())?.size();
+                require(
+                    within(size.x, 10.0, 1.0e-3) && within(size.y, 5.0, 1.0e-3),
+                    format!("half a disc 10 across measures {size:?}"),
+                )?;
+            }
+            Ok(())
+        }
+    );
+
+    check!(
+        checks,
+        "a solid with steps is one solid, and a hollow in it is empty",
+        {
+            if k.supports(Capability::SteppedLoft) {
+                let body = k.stack(&stepped()).map_err(|e| e.to_string())?;
+                let topology = k.topology(body).map_err(|e| e.to_string())?;
+                require(
+                    topology.solids == 1,
+                    format!("it is {} solids", topology.solids),
+                )?;
+                let want = 1000.0 + 500.0 - core::f64::consts::PI * 2.0 * 3.0;
+                let volume = volume_of(k, body, quality)?;
+                require(
+                    within(volume, want, 1.0e-2),
+                    format!("it weighs {volume} and not {want}"),
+                )?;
             }
             Ok(())
         }

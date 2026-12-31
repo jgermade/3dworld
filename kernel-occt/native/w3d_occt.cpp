@@ -18,6 +18,9 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <array>
+#include <limits>
+#include <map>
 #include <vector>
 
 #include <BRepAlgoAPI_Common.hxx>
@@ -35,7 +38,9 @@
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepLib.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
@@ -100,6 +105,13 @@
 // Ids are never reused within a context. Same rule as the document's arena and
 // for the same reason: a handle that outlives its body must stay an error
 // rather than quietly name the next occupant.
+// What a solid encloses, near enough to tell a part from a splinter of it.
+static double enclosed(const TopoDS_Shape &shape) {
+  GProp_GProps props;
+  BRepGProp::VolumeProperties(shape, props, 1.0e-4);
+  return props.Mass();
+}
+
 struct W3dOcctContext {
   std::unordered_map<uint32_t, TopoDS_Shape> bodies;
   uint32_t next_id = 0;
@@ -108,6 +120,18 @@ struct W3dOcctContext {
     const uint32_t id = next_id++;
     bodies.emplace(id, shape);
     return id;
+  }
+
+  // What each body encloses, for a body is never changed and working it out is
+  // slow for one with many faces.
+  std::unordered_map<uint32_t, double> volumes;
+  double volume(uint32_t id) {
+    const auto known = volumes.find(id);
+    if (known != volumes.end()) {
+      return known->second;
+    }
+    const TopoDS_Shape *shape = find(id);
+    return volumes[id] = shape ? enclosed(*shape) : 0.0;
   }
 
   const TopoDS_Shape *find(uint32_t id) const {
@@ -193,13 +217,6 @@ int32_t w3d_occt_make_cylinder(W3dOcctContext *ctx, double radius, double height
   });
 }
 
-// What a solid encloses, near enough to tell a part from a splinter of it.
-static double enclosed(const TopoDS_Shape &shape) {
-  GProp_GProps props;
-  BRepGProp::VolumeProperties(shape, props, 1.0e-5);
-  return props.Mass();
-}
-
 // Whether a boolean can have come out at this volume. An operation that loses
 // a face says it is done and gives back a splinter, or a solid inside out.
 static bool can_be(int32_t op, double a, double b, double got) {
@@ -212,6 +229,64 @@ static bool can_be(int32_t op, double a, double b, double got) {
   default:
     return got >= -slack && got <= std::min(a, b) + slack;
   }
+}
+
+// One try at it, and whether what came out can be right.
+static int32_t combined(int32_t op, const TopoDS_Shape &a, const TopoDS_Shape &b,
+                        double va, double vb, double fuzzy, TopoDS_Shape &made,
+                        double &got) {
+  BRepAlgoAPI_Fuse fuse;
+  BRepAlgoAPI_Cut cut;
+  BRepAlgoAPI_Common common;
+  const auto done = [&](BRepAlgoAPI_BooleanOperation &algo) {
+    TopTools_ListOfShape args, tools;
+    args.Append(a);
+    tools.Append(b);
+    algo.SetArguments(args);
+    algo.SetTools(tools);
+    if (fuzzy > 0.0) {
+      algo.SetFuzzyValue(fuzzy);
+    }
+    algo.SetRunParallel(Standard_True);
+    algo.Build();
+    return algo.IsDone();
+  };
+  BRepAlgoAPI_BooleanOperation *algo = nullptr;
+  switch (op) {
+  case W3D_OCCT_OP_UNION:
+    algo = &fuse;
+    break;
+  case W3D_OCCT_OP_DIFFERENCE:
+    algo = &cut;
+    break;
+  case W3D_OCCT_OP_INTERSECTION:
+    algo = &common;
+    break;
+  default:
+    return W3D_OCCT_ERR_UNSUPPORTED;
+  }
+  if (!done(*algo)) {
+    return fail("boolean did not complete");
+  }
+  made = algo->Shape();
+  got = enclosed(made);
+  // A sheet or a solid already inside out has no volume to hold it to.
+  if (!(va > 0.0 && vb > 0.0)) {
+    return W3D_OCCT_OK;
+  }
+  if (!can_be(op, va, vb, got)) {
+    return fail("the boolean lost part of a solid");
+  }
+  // It can also give back what it was given. That is right only for a solid
+  // that has nothing in common with the first, or, to add, that is all in it.
+  if (op != W3D_OCCT_OP_INTERSECTION && std::abs(got - va) < 0.02 * vb && done(common)) {
+    const double both = enclosed(common.Shape());
+    const double missed = op == W3D_OCCT_OP_UNION ? vb - both : both;
+    if (missed > 0.05 * vb) {
+      return fail("the boolean did nothing");
+    }
+  }
+  return W3D_OCCT_OK;
 }
 
 int32_t w3d_occt_boolean(W3dOcctContext *ctx, int32_t op, uint32_t a, uint32_t b,
@@ -227,43 +302,25 @@ int32_t w3d_occt_boolean(W3dOcctContext *ctx, int32_t op, uint32_t a, uint32_t b
     const TopoDS_Shape shape_a = *sa;
     const TopoDS_Shape shape_b = *sb;
 
-    BRepAlgoAPI_BooleanOperation *algo = nullptr;
-    BRepAlgoAPI_Fuse fuse;
-    BRepAlgoAPI_Cut cut;
-    BRepAlgoAPI_Common common;
-    switch (op) {
-    case W3D_OCCT_OP_UNION:
-      algo = &fuse;
-      break;
-    case W3D_OCCT_OP_DIFFERENCE:
-      algo = &cut;
-      break;
-    case W3D_OCCT_OP_INTERSECTION:
-      algo = &common;
-      break;
-    default:
-      return W3D_OCCT_ERR_UNSUPPORTED;
+    const double va = ctx->volume(a), vb = ctx->volume(b);
+    // Where two skins all but touch, an operation that is asked to be exact can
+    // lose a face, and one that takes them for the same does not. Looser only
+    // when it has gone wrong, and never by more than anybody could make.
+    TopoDS_Shape made;
+    int32_t how = W3D_OCCT_OK;
+    for (const double loose : {fuzzy, 1.0e-4, 1.0e-3}) {
+      if (loose < fuzzy) {
+        continue;
+      }
+      double got = 0.0;
+      how = combined(op, shape_a, shape_b, va, vb, loose, made, got);
+      if (how == W3D_OCCT_OK) {
+        *out = ctx->store(made);
+        ctx->volumes[*out] = got;
+        return how;
+      }
     }
-
-    TopTools_ListOfShape args, tools;
-    args.Append(shape_a);
-    tools.Append(shape_b);
-    algo->SetArguments(args);
-    algo->SetTools(tools);
-    if (fuzzy > 0.0) {
-      algo->SetFuzzyValue(fuzzy);
-    }
-    algo->Build();
-    if (!algo->IsDone()) {
-      return fail("boolean did not complete");
-    }
-    const double va = enclosed(shape_a), vb = enclosed(shape_b);
-    // A sheet or a solid already inside out has no volume to hold it to.
-    if (va > 0.0 && vb > 0.0 && !can_be(op, va, vb, enclosed(algo->Shape()))) {
-      return fail("the boolean lost part of a solid");
-    }
-    *out = ctx->store(algo->Shape());
-    return W3D_OCCT_OK;
+    return how;
   });
 }
 
@@ -336,6 +393,7 @@ int32_t w3d_occt_copy(W3dOcctContext *ctx, uint32_t body, uint32_t *out) {
 }
 
 int32_t w3d_occt_delete(W3dOcctContext *ctx, uint32_t body) {
+  ctx->volumes.erase(body);
   return ctx->bodies.erase(body) == 1 ? W3D_OCCT_OK : W3D_OCCT_ERR_UNKNOWN_BODY;
 }
 
@@ -552,6 +610,81 @@ Handle(Geom_BSplineCurve) smooth_curve(const W3dOcctProfile &p) {
   return through.Curve();
 }
 
+/// An outline's lines from each of its corners to the next. The ones with
+/// nothing between their corners are straight.
+std::vector<Handle(Geom_BSplineCurve)> stretches(const W3dOcctProfile &p) {
+  const uint32_t n = p.vertex_count;
+  const auto point = [&](uint32_t i) {
+    return profile_point(p, p.vertices[i % n * 3], p.vertices[i % n * 3 + 1]);
+  };
+  const auto corner = [&](uint32_t i) { return p.vertices[i % n * 3 + 2] == 0.0; };
+  uint32_t from = 0;
+  while (from < n && !corner(from)) {
+    ++from;
+  }
+  if (from == n) {
+    throw Standard_Failure("an outline without a corner");
+  }
+  std::vector<Handle(Geom_BSplineCurve)> all;
+  for (uint32_t i = from; i < from + n;) {
+    uint32_t to = i + 1;
+    while (!corner(to)) {
+      ++to;
+    }
+    const auto count = static_cast<Standard_Integer>(to - i) + 1;
+    Handle(TColgp_HArray1OfPnt) points = new TColgp_HArray1OfPnt(1, count);
+    Handle(TColStd_HArray1OfReal) at = new TColStd_HArray1OfReal(1, count);
+    for (Standard_Integer k = 1; k <= count; ++k) {
+      points->SetValue(k, point(i + static_cast<uint32_t>(k) - 1));
+      // As far along as it says, and at the next corner all of the way.
+      const uint32_t v = (i + static_cast<uint32_t>(k) - 1) % n;
+      at->SetValue(k, k == count ? 1.0 : p.vertices[v * 3 + 2]);
+    }
+    if (count == 2) {
+      TColgp_Array1OfPnt poles(1, 2);
+      poles.SetValue(1, points->Value(1));
+      poles.SetValue(2, points->Value(2));
+      TColStd_Array1OfReal knots(1, 2);
+      knots.SetValue(1, 0.0);
+      knots.SetValue(2, 1.0);
+      TColStd_Array1OfInteger mults(1, 2);
+      mults.Init(2);
+      all.push_back(new Geom_BSplineCurve(poles, knots, mults, 1));
+    } else {
+      // Each point's slope from the ones beside it and nothing further, for one
+      // that has to be as smooth as it can swings where some are near and
+      // others are far.
+      const auto h = [&](Standard_Integer k) { return at->Value(k + 1) - at->Value(k); };
+      const auto to = [&](Standard_Integer k) {
+        return gp_Vec(points->Value(k), points->Value(k + 1)) / h(k);
+      };
+      const auto slope = [&](Standard_Integer k) {
+        if (k == 1) {
+          return to(1) + (to(1) - to(2)) * (h(1) / (h(1) + h(2)));
+        }
+        if (k == count) {
+          return to(k - 1) + (to(k - 1) - to(k - 2)) * (h(k - 1) / (h(k - 1) + h(k - 2)));
+        }
+        return to(k - 1) + (to(k) - to(k - 1)) * (h(k - 1) / (h(k - 1) + h(k)));
+      };
+      TColgp_Array1OfPnt poles(1, 2 * count);
+      TColStd_Array1OfReal knots(1, count);
+      TColStd_Array1OfInteger mults(1, count);
+      for (Standard_Integer k = 1; k <= count; ++k) {
+        const gp_Pnt &p = points->Value(k);
+        const gp_Vec s = slope(k);
+        poles.SetValue(2 * k - 1, k == 1 ? p : p.Translated(s * (-h(k - 1) / 3.0)));
+        poles.SetValue(2 * k, k == count ? p : p.Translated(s * (h(k) / 3.0)));
+        knots.SetValue(k, at->Value(k));
+        mults.SetValue(k, k == 1 || k == count ? 4 : 2);
+      }
+      all.push_back(new Geom_BSplineCurve(poles, knots, mults, 3));
+    }
+    i = to;
+  }
+  return all;
+}
+
 /// The closed outline a profile describes, in three dimensions.
 ///
 /// A rectangle and a circle are centred on the plane's origin, as the contract
@@ -566,6 +699,13 @@ TopoDS_Wire profile_wire(const W3dOcctProfile &p) {
   }
   if (p.kind == 3 && p.vertices && p.vertex_count >= 3) { // one closed curve
     return BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(smooth_curve(p)).Edge()).Wire();
+  }
+  if (p.kind == 4 && p.vertices && p.vertex_count >= 3) { // with corners
+    BRepBuilderAPI_MakeWire wire;
+    for (const auto &curve : stretches(p)) {
+      wire.Add(BRepBuilderAPI_MakeEdge(curve).Edge());
+    }
+    return wire.Wire();
   }
   BRepBuilderAPI_MakePolygon poly;
   if (p.kind == 2 && p.vertices && p.vertex_count >= 3) {
@@ -600,9 +740,14 @@ bool can_be_skinned(const W3dOcctProfile *profiles, uint32_t count) {
   }
   for (uint32_t i = 0; i < count; ++i) {
     const W3dOcctProfile &p = profiles[i];
-    if ((p.kind != 2 && p.kind != 3) || !p.vertices || p.vertex_count < 3 ||
+    if ((p.kind < 2 || p.kind > 4) || !p.vertices || p.vertex_count < 3 ||
         p.kind != profiles[0].kind || p.vertex_count != profiles[0].vertex_count) {
       return false;
+    }
+    for (uint32_t k = 0; p.kind == 4 && k < p.vertex_count; ++k) {
+      if (p.vertices[k * 3 + 2] != profiles[0].vertices[k * 3 + 2]) {
+        return false;
+      }
     }
   }
   return true;
@@ -612,6 +757,10 @@ bool can_be_skinned(const W3dOcctProfile *profiles, uint32_t count) {
 /// never leaves the range they set (Fritsch and Carlson, 1980).
 std::vector<double> gentle_slopes(const std::vector<double> &at, const std::vector<double> &values) {
   const size_t n = at.size();
+  if (n == 2) {
+    const double slope = (values[1] - values[0]) / (at[1] - at[0]);
+    return {slope, slope};
+  }
   const auto step = [&](size_t i) { return at[i + 1] - at[i]; };
   const auto rise = [&](size_t i) { return (values[i + 1] - values[i]) / step(i); };
   std::vector<double> slopes(n, 0.0);
@@ -634,17 +783,21 @@ std::vector<double> gentle_slopes(const std::vector<double> &at, const std::vect
   return slopes;
 }
 
-/// A solid whose sides pass through every section and swing outside none.
+/// The sides of a solid, which pass through every section and swing outside
+/// none.
 ///
 /// `ThruSections` approximates its sides. Sections are not evenly far apart — a
 /// rounded end is four of them in the space of one — and there it swung out to
 /// twenty times the size of a limb, or never came back at all. These are the
 /// same cubics worked out directly: each point goes to its partner in the next
 /// section, and a limb typed as nine wide is nine wide and not nine and a bit.
-TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
+void add_sides(BRepBuilderAPI_Sewing &sewing, const W3dOcctProfile *profiles, uint32_t count) {
   const bool smooth = profiles[0].kind == 3;
   const auto corners = static_cast<Standard_Integer>(profiles[0].vertex_count);
+  const bool mixed = profiles[0].kind == 4;
   std::vector<Handle(Geom_BSplineCurve)> curves;
+  // Of the first section, for what the others share with it.
+  std::vector<Handle(Geom_BSplineCurve)> between;
   std::vector<std::vector<gp_Pnt>> rows;
   for (uint32_t i = 0; i < count; ++i) {
     std::vector<gp_Pnt> row;
@@ -652,6 +805,16 @@ TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
       curves.push_back(smooth_curve(profiles[i]));
       for (Standard_Integer k = 1; k <= curves.back()->NbPoles(); ++k) {
         row.push_back(curves.back()->Pole(k));
+      }
+    } else if (mixed) {
+      const auto all = stretches(profiles[i]);
+      for (const auto &curve : all) {
+        for (Standard_Integer k = 1; k <= curve->NbPoles(); ++k) {
+          row.push_back(curve->Pole(k));
+        }
+      }
+      if (between.empty()) {
+        between = all;
       }
     } else {
       for (Standard_Integer k = 0; k < corners; ++k) {
@@ -705,7 +868,6 @@ TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
     up_mults.SetValue(i, i == 1 || i == knots ? 4 : 2);
   }
 
-  BRepBuilderAPI_Sewing sewing(1.0e-5);
   const auto side = [&](const std::vector<size_t> &columns, const TColStd_Array1OfReal &round_knots,
                         const TColStd_Array1OfInteger &round_mults, int degree, bool periodic) {
     TColgp_Array2OfPnt grid(1, static_cast<Standard_Integer>(columns.size()), 1, up);
@@ -735,6 +897,30 @@ TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
       round_mults.SetValue(i, curves[0]->Multiplicity(i));
     }
     side(columns, round_knots, round_mults, curves[0]->Degree(), true);
+  } else if (mixed) {
+    size_t first = 0;
+    for (const auto &curve : between) {
+      std::vector<size_t> columns(static_cast<size_t>(curve->NbPoles()));
+      for (size_t k = 0; k < columns.size(); ++k) {
+        columns[k] = first + k;
+      }
+      first += columns.size();
+      // As long one way as it is the other, as `at` is: from nought to one along
+      // forty millimetres and in millimetres up two, and what makes a mesh of it
+      // joins one end to the other.
+      double length = 0.0;
+      for (size_t k = columns.front(); k < columns.back(); ++k) {
+        length += rows[0][k].Distance(rows[0][k + 1]);
+      }
+      length = std::max(length, 1.0e-3);
+      TColStd_Array1OfReal round_knots(1, curve->NbKnots());
+      TColStd_Array1OfInteger round_mults(1, curve->NbKnots());
+      for (Standard_Integer i = 1; i <= curve->NbKnots(); ++i) {
+        round_knots.SetValue(i, curve->Knot(i) * length);
+        round_mults.SetValue(i, curve->Multiplicity(i));
+      }
+      side(columns, round_knots, round_mults, curve->Degree(), false);
+    }
   } else {
     TColStd_Array1OfReal round_knots(1, 2);
     round_knots.SetValue(1, 0.0);
@@ -745,19 +931,289 @@ TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
       side({k, (k + 1) % across}, round_knots, round_mults, 1, false);
     }
   }
-  sewing.Add(profile_face(profiles[0]));
-  sewing.Add(profile_face(profiles[count - 1]));
-  sewing.Perform();
+}
 
+/// What has been sewn, if there is no gap left in it.
+TopoDS_Solid closed_solid(BRepBuilderAPI_Sewing &sewing) {
+  sewing.Perform();
   TopExp_Explorer shells(sewing.SewedShape(), TopAbs_SHELL);
   if (!shells.More() || sewing.NbFreeEdges() != 0) {
     throw Standard_Failure("the sections do not close into a solid");
+  }
+  TopTools_IndexedMapOfShape all;
+  TopExp::MapShapes(sewing.SewedShape(), TopAbs_SHELL, all);
+  if (all.Extent() != 1) {
+    throw Standard_Failure("the sections make more than one solid");
   }
   TopoDS_Solid solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shells.Current())).Solid();
   if (!BRepLib::OrientClosedSolid(solid)) {
     throw Standard_Failure("the sections do not close into a solid");
   }
   return solid;
+}
+
+TopoDS_Shape skinned(const W3dOcctProfile *profiles, uint32_t count) {
+  BRepBuilderAPI_Sewing sewing(1.0e-5);
+  add_sides(sewing, profiles, count);
+  sewing.Add(profile_face(profiles[0]));
+  sewing.Add(profile_face(profiles[count - 1]));
+  return closed_solid(sewing);
+}
+
+/// One stretch of an outline where a run ends, with the solid it is the edge of
+/// on its left if that solid's own end is a face looking up.
+struct CapEdge {
+  Handle(Geom_BSplineCurve) curve;
+  std::vector<gp_Pnt2d> line;
+  bool up;
+  bool gone = false;
+};
+
+double turn(const gp_Pnt2d &a, const gp_Pnt2d &b, const gp_Pnt2d &c) {
+  return (b.X() - a.X()) * (c.Y() - a.Y()) - (b.Y() - a.Y()) * (c.X() - a.X());
+}
+
+/// The flat faces there are at one level: where what is below ends and nothing
+/// goes on, looking up, and where something begins on nothing, looking down.
+///
+/// Both are worked out from the edges alone. What ends goes round with its
+/// inside on the left and what begins the other way, so an edge that both have
+/// is there once each way and goes; and what is left goes round what one has
+/// and the other has not.
+void add_steps(BRepBuilderAPI_Sewing &sewing, std::vector<CapEdge> &edges, const gp_Ax3 &frame) {
+  const double same = 1.0e-7, touching = 1.0e-5;
+  const auto equal = [&](const CapEdge &a, const CapEdge &b) {
+    const Standard_Integer n = a.curve->NbPoles();
+    if (n != b.curve->NbPoles()) {
+      return false;
+    }
+    for (Standard_Integer i = 1; i <= n; ++i) {
+      if (a.curve->Pole(i).Distance(b.curve->Pole(n + 1 - i)) > same) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (size_t i = 0; i < edges.size(); ++i) {
+    for (size_t j = i + 1; j < edges.size() && !edges[i].gone; ++j) {
+      if (!edges[j].gone && equal(edges[i], edges[j])) {
+        edges[i].gone = edges[j].gone = true;
+      }
+    }
+  }
+  std::vector<CapEdge> left;
+  for (const CapEdge &e : edges) {
+    if (!e.gone) {
+      left.push_back(e);
+    }
+  }
+  // Which side of each has one of the faces. How many times everything goes
+  // round a place just to its left says so: once, not at all, or once backwards.
+  const auto times = [&](const gp_Pnt2d &p) {
+    int n = 0;
+    for (const CapEdge &e : left) {
+      for (size_t i = 0; i + 1 < e.line.size(); ++i) {
+        const gp_Pnt2d &a = e.line[i], &b = e.line[i + 1];
+        if (a.Y() <= p.Y() && b.Y() > p.Y() && turn(a, b, p) > 0.0) {
+          ++n;
+        } else if (a.Y() > p.Y() && b.Y() <= p.Y() && turn(a, b, p) < 0.0) {
+          --n;
+        }
+      }
+    }
+    return n;
+  };
+  for (CapEdge &e : left) {
+    const size_t half = (e.line.size() - 1) / 2;
+    const gp_Pnt2d &a = e.line[half], &b = e.line[half + 1];
+    gp_Vec2d along(a, b);
+    if (along.Magnitude() < 1.0e-12) {
+      throw Standard_Failure("an edge of no length where two sections meet");
+    }
+    along.Normalize();
+    const double off = std::min(2.0e-6, a.Distance(b) * 0.01);
+    const gp_Pnt2d by((a.X() + b.X()) / 2.0 - along.Y() * off, (a.Y() + b.Y()) / 2.0 + along.X() * off);
+    const int n = times(by);
+    if (n != 0 && n != 1) {
+      throw Standard_Failure("two sections that meet cross each other");
+    }
+    e.up = n == 1;
+  }
+  // From each edge to the next one of the same face: the first there is on the
+  // side the face is.
+  struct Loop {
+    std::vector<size_t> edges;
+    std::vector<gp_Pnt2d> line;
+    double area = 0.0;
+  };
+  std::vector<bool> used(left.size(), false);
+  const auto heading = [](const gp_Pnt2d &from, const gp_Pnt2d &to) {
+    return std::atan2(to.Y() - from.Y(), to.X() - from.X());
+  };
+  std::vector<Loop> loops[2];
+  for (size_t start = 0; start < left.size(); ++start) {
+    if (used[start]) {
+      continue;
+    }
+    Loop loop;
+    const bool up = left[start].up;
+    size_t now = start;
+    do {
+      used[now] = true;
+      loop.edges.push_back(now);
+      const auto &line = left[now].line;
+      loop.line.insert(loop.line.end(), line.begin(), line.end() - 1);
+      const gp_Pnt2d &end = line.back();
+      const double back = heading(end, line[line.size() - 2]);
+      size_t next = left.size();
+      double least = 10.0;
+      for (size_t i = 0; i < left.size(); ++i) {
+        if (left[i].up != up || (used[i] && i != start) ||
+            left[i].line.front().Distance(end) > touching) {
+          continue;
+        }
+        const double way = heading(left[i].line[0], left[i].line[1]);
+        double round = std::fmod(up ? back - way : way - back, 2.0 * M_PI);
+        if (round <= 1.0e-9) {
+          round += 2.0 * M_PI;
+        }
+        if (round < least) {
+          least = round;
+          next = i;
+        }
+      }
+      if (next == left.size()) {
+        throw Standard_Failure("a step between two sections does not close");
+      }
+      now = next;
+    } while (now != start);
+    for (size_t i = 0; i < loop.line.size(); ++i) {
+      const gp_Pnt2d &a = loop.line[i], &b = loop.line[(i + 1) % loop.line.size()];
+      loop.area += (a.X() * b.Y() - a.Y() * b.X()) / 2.0;
+    }
+    loops[up ? 1 : 0].push_back(std::move(loop));
+  }
+  const auto holds = [](const Loop &loop, const gp_Pnt2d &p) {
+    bool in = false;
+    for (size_t i = 0; i < loop.line.size(); ++i) {
+      const gp_Pnt2d &a = loop.line[i], &b = loop.line[(i + 1) % loop.line.size()];
+      if ((a.Y() > p.Y()) != (b.Y() > p.Y()) &&
+          p.X() < a.X() + (b.X() - a.X()) * (p.Y() - a.Y()) / (b.Y() - a.Y())) {
+        in = !in;
+      }
+    }
+    return in;
+  };
+  const auto wire = [&](const Loop &loop) {
+    BRepBuilderAPI_MakeWire made;
+    for (const size_t i : loop.edges) {
+      made.Add(BRepBuilderAPI_MakeEdge(left[i].curve).Edge());
+    }
+    if (!made.IsDone()) {
+      throw Standard_Failure("the edge of a step does not close");
+    }
+    return made.Wire();
+  };
+  for (const bool up : {true, false}) {
+    const auto &all = loops[up ? 1 : 0];
+    gp_Ax3 plane = frame;
+    if (!up) {
+      plane.ZReverse();
+      plane.YReverse();
+    }
+    std::vector<size_t> outer;
+    for (size_t i = 0; i < all.size(); ++i) {
+      if ((all[i].area > 0.0) == up) {
+        outer.push_back(i);
+      }
+    }
+    std::vector<std::vector<size_t>> inside(all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+      if ((all[i].area > 0.0) == up) {
+        continue;
+      }
+      size_t in = all.size();
+      for (const size_t o : outer) {
+        if (holds(all[o], all[i].line[0]) &&
+            (in == all.size() || std::abs(all[o].area) < std::abs(all[in].area))) {
+          in = o;
+        }
+      }
+      if (in == all.size()) {
+        throw Standard_Failure("a hole in a step with nothing round it");
+      }
+      inside[in].push_back(i);
+    }
+    for (const size_t o : outer) {
+      BRepBuilderAPI_MakeFace face(gp_Pln(plane), wire(all[o]), Standard_True);
+      for (const size_t i : inside[o]) {
+        face.Add(wire(all[i]));
+      }
+      if (!face.IsDone()) {
+        throw Standard_Failure("a step could not be made");
+      }
+      sewing.Add(face.Face());
+    }
+  }
+}
+
+/// Runs of sections one on top of another, as one solid.
+TopoDS_Shape stacked(const W3dOcctProfile *profiles, const uint32_t *counts, uint32_t run_count) {
+  // What is the same is the very same, and there may be an edge of two
+  // thousandths next to it.
+  BRepBuilderAPI_Sewing sewing(1.0e-6);
+  const gp_Ax3 frame(profile_plane(profiles[0]));
+  const auto flat = [&](const gp_Pnt &p) {
+    const gp_Vec v(frame.Location(), p);
+    return gp_Pnt2d(v.Dot(gp_Vec(frame.XDirection())), v.Dot(gp_Vec(frame.YDirection())));
+  };
+  struct Step {
+    double height;
+    std::vector<CapEdge> edges;
+  };
+  std::vector<Step> steps;
+  const auto end = [&](const W3dOcctProfile &p, bool last) {
+    const double height =
+        gp_Vec(frame.Location(), profile_plane(p).Location()).Dot(gp_Vec(frame.Direction()));
+    Step *here = nullptr;
+    for (Step &s : steps) {
+      if (std::abs(s.height - height) < 1.0e-7) {
+        here = &s;
+      }
+    }
+    if (!here) {
+      steps.push_back({height, {}});
+      here = &steps.back();
+    }
+    for (const auto &curve : stretches(p)) {
+      CapEdge edge;
+      edge.curve = last ? curve : Handle(Geom_BSplineCurve)::DownCast(curve->Reversed());
+      edge.up = false;
+      const Standard_Integer spans = edge.curve->NbKnots() - 1;
+      const int each = edge.curve->Degree() == 1 ? 1 : 6;
+      for (Standard_Integer i = 1; i <= spans; ++i) {
+        const double a = edge.curve->Knot(i), b = edge.curve->Knot(i + 1);
+        for (int k = 0; k < each; ++k) {
+          edge.line.push_back(flat(edge.curve->Value(a + (b - a) * k / each)));
+        }
+      }
+      edge.line.push_back(flat(edge.curve->Value(edge.curve->LastParameter())));
+      here->edges.push_back(std::move(edge));
+    }
+  };
+  uint32_t first = 0;
+  for (uint32_t i = 0; i < run_count; ++i) {
+    add_sides(sewing, profiles + first, counts[i]);
+    end(profiles[first], false);
+    end(profiles[first + counts[i] - 1], true);
+    first += counts[i];
+  }
+  for (Step &s : steps) {
+    gp_Ax3 there = frame;
+    there.Translate(gp_Vec(frame.Direction()) * s.height);
+    add_steps(sewing, s.edges, there);
+  }
+  return closed_solid(sewing);
 }
 
 gp_Vec profile_normal(const W3dOcctProfile &p) { return gp_Vec(profile_plane(p).Direction()); }
@@ -874,6 +1330,29 @@ int32_t w3d_occt_loft(W3dOcctContext *ctx, const W3dOcctProfile *profiles, uint3
   });
 }
 
+int32_t w3d_occt_stack(W3dOcctContext *ctx, const W3dOcctProfile *profiles, const uint32_t *counts,
+                       uint32_t run_count, uint32_t *out) {
+  if (!profiles || !counts || run_count == 0) {
+    return W3D_OCCT_ERR_DEGENERATE;
+  }
+  uint32_t first = 0;
+  for (uint32_t i = 0; i < run_count; ++i) {
+    if (counts[i] < 2 || profiles[first].kind != 4) {
+      return W3D_OCCT_ERR_DEGENERATE;
+    }
+    for (uint32_t k = first; k < first + counts[i]; ++k) {
+      if (profiles[k].kind != 4 || profiles[k].vertex_count != profiles[first].vertex_count) {
+        return W3D_OCCT_ERR_DEGENERATE;
+      }
+    }
+    first += counts[i];
+  }
+  return guarded([&] {
+    *out = ctx->store(stacked(profiles, counts, run_count));
+    return W3D_OCCT_OK;
+  });
+}
+
 int32_t w3d_occt_topology(W3dOcctContext *ctx, uint32_t body, uint32_t *out4) {
   const TopoDS_Shape *s = ctx->find(body);
   if (!s) {
@@ -935,6 +1414,253 @@ struct MeshBuffers {
   std::vector<uint32_t> edge_of_line;
 };
 
+/// The triangles of one face, by the places of their corners.
+struct FaceMesh {
+  std::vector<gp_Pnt> points;
+  std::vector<std::array<int, 3>> triangles;
+};
+
+using Place = std::array<float, 3>;
+
+Place place_of(const gp_Pnt &p) {
+  // `+ 0.0f` so that the two zeros are one place.
+  return {static_cast<float>(p.X()) + 0.0f, static_cast<float>(p.Y()) + 0.0f,
+          static_cast<float>(p.Z()) + 0.0f};
+}
+
+/// The points each loop of a face goes through, as its neighbours have them.
+/// Empty when they are not to be had.
+std::vector<std::vector<gp_Pnt>> loops_of(const TopoDS_Face &face) {
+  std::vector<std::vector<gp_Pnt>> loops;
+  const TopoDS_Face ahead = TopoDS::Face(face.Oriented(TopAbs_FORWARD));
+  for (TopExp_Explorer w(ahead, TopAbs_WIRE); w.More(); w.Next()) {
+    const TopoDS_Wire wire = TopoDS::Wire(w.Current());
+    size_t edges = 0, seen = 0;
+    for (TopExp_Explorer e(wire, TopAbs_EDGE); e.More(); e.Next()) {
+      ++edges;
+    }
+    std::vector<gp_Pnt> loop;
+    for (BRepTools_WireExplorer e(wire, ahead); e.More(); e.Next(), ++seen) {
+      TopLoc_Location loc;
+      Handle(Poly_Triangulation) tri;
+      Handle(Poly_PolygonOnTriangulation) poly;
+      BRep_Tool::PolygonOnTriangulation(e.Current(), poly, tri, loc);
+      if (poly.IsNull() || tri.IsNull()) {
+        return {};
+      }
+      const int n = poly->NbNodes();
+      const bool back = e.Current().Orientation() == TopAbs_REVERSED;
+      for (int i = 1; i < n; ++i) {
+        loop.push_back(
+            tri->Node(poly->Node(back ? n + 1 - i : i)).Transformed(loc.Transformation()));
+      }
+    }
+    if (seen != edges) {
+      return {};
+    }
+    loops.push_back(std::move(loop));
+  }
+  return loops;
+}
+
+/// Whether what the triangles of a face end at is what goes round it, point by
+/// point. Where it is not, the solid has a hole there.
+bool fills(const FaceMesh &mesh, const std::vector<std::vector<gp_Pnt>> &loops) {
+  std::map<Place, int> ids;
+  const auto id = [&](const gp_Pnt &p) {
+    return ids.emplace(place_of(p), static_cast<int>(ids.size())).first->second;
+  };
+  std::map<std::pair<int, int>, int> sides;
+  const auto side = [&](int a, int b, int by) {
+    if (a != b) {
+      sides[{std::min(a, b), std::max(a, b)}] += a < b ? by : -by;
+    }
+  };
+  std::vector<int> at;
+  for (const gp_Pnt &p : mesh.points) {
+    at.push_back(id(p));
+  }
+  for (const auto &t : mesh.triangles) {
+    for (int k = 0; k < 3; ++k) {
+      side(at[t[k]], at[t[(k + 1) % 3]], 1);
+    }
+  }
+  for (const auto &loop : loops) {
+    for (size_t i = 0; i < loop.size(); ++i) {
+      side(id(loop[i]), id(loop[(i + 1) % loop.size()]), -1);
+    }
+  }
+  return std::all_of(sides.begin(), sides.end(), [](const auto &s) { return s.second == 0; });
+}
+
+/// Fills a flat face from what goes round it and nothing else, every point of
+/// which is a corner of it. False when what goes round it crosses itself by
+/// more than `sag`.
+bool filled(const gp_Ax3 &plane, const std::vector<std::vector<gp_Pnt>> &loops, double sag,
+            FaceMesh &out) {
+  out = {};
+  std::vector<gp_Pnt2d> flat;
+  std::vector<std::vector<int>> rings;
+  const auto area = [&](const std::vector<int> &ring) {
+    double sum = 0.0;
+    for (size_t i = 0; i < ring.size(); ++i) {
+      const gp_Pnt2d &a = flat[ring[i]], &b = flat[ring[(i + 1) % ring.size()]];
+      sum += (a.X() * b.Y() - b.X() * a.Y()) / 2.0;
+    }
+    return sum;
+  };
+  for (const auto &loop : loops) {
+    std::vector<int> ring;
+    for (const gp_Pnt &p : loop) {
+      const gp_Vec v(plane.Location(), p);
+      ring.push_back(static_cast<int>(flat.size()));
+      out.points.push_back(p);
+      flat.emplace_back(v.Dot(gp_Vec(plane.XDirection())), v.Dot(gp_Vec(plane.YDirection())));
+    }
+    if (ring.size() >= 3) {
+      rings.push_back(std::move(ring));
+    }
+  }
+  if (rings.empty()) {
+    return false;
+  }
+  // The largest goes round the others.
+  std::swap(rings[0], *std::max_element(rings.begin(), rings.end(), [&](const auto &a, const auto &b) {
+    return std::abs(area(a)) < std::abs(area(b));
+  }));
+  const auto cross = [&](int a, int b, int c) {
+    const gp_Pnt2d &p = flat[a], &q = flat[b], &r = flat[c];
+    return (q.X() - p.X()) * (r.Y() - p.Y()) - (q.Y() - p.Y()) * (r.X() - p.X());
+  };
+  const auto same = [&](int a, int b) {
+    return a == b || place_of(out.points[a]) == place_of(out.points[b]);
+  };
+  // As one: from each hole to the nearest point there is that can be seen from
+  // it, and back.
+  std::vector<int> &round = rings[0];
+  std::vector<std::vector<int>> holes(rings.begin() + 1, rings.end());
+  while (!holes.empty()) {
+    struct Bridge {
+      size_t hole, from, to;
+      double far;
+    };
+    std::vector<Bridge> ways;
+    for (size_t h = 0; h < holes.size(); ++h) {
+      for (size_t i = 0; i < holes[h].size(); ++i) {
+        for (size_t k = 0; k < round.size(); ++k) {
+          const double far = flat[holes[h][i]].SquareDistance(flat[round[k]]);
+          ways.push_back({h, i, k, far});
+        }
+      }
+    }
+    std::stable_sort(ways.begin(), ways.end(),
+                     [](const Bridge &a, const Bridge &b) { return a.far < b.far; });
+    const auto crossed = [&](int a, int b, const std::vector<int> &ring) {
+      for (size_t i = 0; i < ring.size(); ++i) {
+        const int p = ring[i], q = ring[(i + 1) % ring.size()];
+        if (same(p, a) || same(p, b) || same(q, a) || same(q, b)) {
+          continue;
+        }
+        if ((cross(a, b, p) > 0.0) != (cross(a, b, q) > 0.0) &&
+            (cross(p, q, a) > 0.0) != (cross(p, q, b) > 0.0)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    // Inside the corner it leaves, for the same place may be there twice.
+    const auto within = [&](const std::vector<int> &ring, size_t k, int to) {
+      const int a = ring[(k + ring.size() - 1) % ring.size()], b = ring[k],
+                c = ring[(k + 1) % ring.size()];
+      return cross(a, b, c) > 0.0 ? cross(a, b, to) > 0.0 && cross(b, c, to) > 0.0
+                                  : cross(a, b, to) > 0.0 || cross(b, c, to) > 0.0;
+    };
+    const auto way = std::find_if(ways.begin(), ways.end(), [&](const Bridge &w) {
+      const int a = holes[w.hole][w.from], b = round[w.to];
+      return (same(a, b) || (within(round, w.to, a) && within(holes[w.hole], w.from, b))) &&
+             !crossed(a, b, round) && std::none_of(holes.begin(), holes.end(), [&](const auto &h) {
+               return crossed(a, b, h);
+             });
+    });
+    if (way == ways.end()) {
+      return false;
+    }
+    std::vector<int> in = holes[way->hole];
+    std::rotate(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(way->from), in.end());
+    in.push_back(in.front());
+    in.push_back(round[way->to]);
+    round.insert(round.begin() + static_cast<std::ptrdiff_t>(way->to) + 1, in.begin(), in.end());
+    holes.erase(holes.begin() + static_cast<std::ptrdiff_t>(way->hole));
+  }
+  const double inside = std::abs(area(round));
+  double length = 0.0;
+  for (size_t i = 0; i < round.size(); ++i) {
+    length += flat[round[i]].Distance(flat[round[(i + 1) % round.size()]]);
+  }
+  // Corner by corner, the ones that are least of a sliver first.
+  const auto fits = [&](size_t i) {
+    const size_t n = round.size();
+    const int a = round[(i + n - 1) % n], b = round[i], c = round[(i + 1) % n];
+    const double twice = cross(a, b, c);
+    if (twice <= 0.0) {
+      return -1.0;
+    }
+    for (size_t k = 0; k < n; ++k) {
+      const int p = round[k];
+      if (same(p, a) || same(p, b) || same(p, c)) {
+        continue;
+      }
+      if (cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0) {
+        return -1.0;
+      }
+    }
+    const double longest = std::max({flat[a].SquareDistance(flat[b]), flat[b].SquareDistance(flat[c]),
+                                     flat[c].SquareDistance(flat[a])});
+    return twice / longest;
+  };
+  std::vector<double> good(round.size());
+  for (size_t i = 0; i < round.size(); ++i) {
+    good[i] = fits(i);
+  }
+  while (round.size() > 3) {
+    size_t best = 0;
+    for (size_t i = 1; i < round.size(); ++i) {
+      best = good[i] > good[best] ? i : best;
+    }
+    if (good[best] <= 0.0) {
+      // It crosses itself. The least there is to go over twice, then.
+      double least = std::numeric_limits<double>::infinity();
+      for (size_t i = 0; i < round.size(); ++i) {
+        const size_t n = round.size();
+        const double twice = std::abs(cross(round[(i + n - 1) % n], round[i], round[(i + 1) % n]));
+        if (twice < least) {
+          least = twice;
+          best = i;
+        }
+      }
+    }
+    const size_t n = round.size();
+    out.triangles.push_back({round[(best + n - 1) % n], round[best], round[(best + 1) % n]});
+    round.erase(round.begin() + static_cast<std::ptrdiff_t>(best));
+    good.erase(good.begin() + static_cast<std::ptrdiff_t>(best));
+    // What was in the way of others may be gone, and that is only the corner
+    // that went: only those that had none looked at again.
+    for (size_t i = 0; i < round.size(); ++i) {
+      const bool beside = i == best % round.size() || i == (best + round.size() - 1) % round.size();
+      if (beside || good[i] < 0.0) {
+        good[i] = fits(i);
+      }
+    }
+  }
+  out.triangles.push_back({round[0], round[1], round[2]});
+  // What is gone over twice is no more than a mesh may be off along its edge.
+  double all = 0.0;
+  for (const auto &[a, b, c] : out.triangles) {
+    all += std::abs(cross(a, b, c)) / 2.0;
+  }
+  return all - inside <= sag * length;
+}
+
 } // namespace
 
 int32_t w3d_occt_tessellate(W3dOcctContext *ctx, uint32_t body, double sag,
@@ -961,32 +1687,54 @@ int32_t w3d_occt_tessellate(W3dOcctContext *ctx, uint32_t body, double sag,
       const TopoDS_Face face = TopoDS::Face(exp.Current());
       TopLoc_Location loc;
       const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
-      if (tri.IsNull()) {
+      const bool reversed = face.Orientation() == TopAbs_REVERSED;
+      FaceMesh mesh;
+      if (!tri.IsNull()) {
+        const gp_Trsf placement = loc.Transformation();
+        for (int i = 1; i <= tri->NbNodes(); ++i) {
+          mesh.points.push_back(tri->Node(i).Transformed(placement));
+        }
+        for (int t = 1; t <= tri->NbTriangles(); ++t) {
+          int a = 0, b = 0, c = 0;
+          tri->Triangle(t).Get(a, b, c);
+          mesh.triangles.push_back({a - 1, b - 1, c - 1});
+        }
+      }
+      // On a flat face with much round it the mesher now and then leaves out a
+      // point, or the face, and says that it is done all the same.
+      const BRepAdaptor_Surface surface(face);
+      if (surface.GetType() == GeomAbs_Plane) {
+        const auto loops = loops_of(face);
+        gp_Ax3 plane = surface.Plane().Position();
+        if (!plane.Direct()) {
+          plane.YReverse();
+          plane.ZReverse();
+        }
+        FaceMesh whole;
+        if (!loops.empty() && !fills(mesh, loops)) {
+          if (filled(plane, loops, sag, whole) && fills(whole, loops)) {
+            mesh = std::move(whole);
+          }
+        }
+      }
+      if (mesh.triangles.empty()) {
         continue;
       }
-      const gp_Trsf placement = loc.Transformation();
-      const bool reversed = face.Orientation() == TopAbs_REVERSED;
       const uint32_t base = static_cast<uint32_t>(buf->positions.size() / 3);
-      const int node_count = tri->NbNodes();
-
-      for (int i = 1; i <= node_count; ++i) {
-        gp_Pnt p = tri->Node(i);
-        p.Transform(placement);
+      for (const gp_Pnt &p : mesh.points) {
         buf->positions.push_back(static_cast<float>(p.X()));
         buf->positions.push_back(static_cast<float>(p.Y()));
         buf->positions.push_back(static_cast<float>(p.Z()));
         buf->normals.insert(buf->normals.end(), {0.0f, 0.0f, 0.0f});
       }
 
-      for (int t = 1; t <= tri->NbTriangles(); ++t) {
-        int a = 0, b = 0, c = 0;
-        tri->Triangle(t).Get(a, b, c);
+      for (auto [a, b, c] : mesh.triangles) {
         if (reversed) {
           std::swap(b, c);
         }
-        const uint32_t ia = base + static_cast<uint32_t>(a - 1);
-        const uint32_t ib = base + static_cast<uint32_t>(b - 1);
-        const uint32_t ic = base + static_cast<uint32_t>(c - 1);
+        const uint32_t ia = base + static_cast<uint32_t>(a);
+        const uint32_t ib = base + static_cast<uint32_t>(b);
+        const uint32_t ic = base + static_cast<uint32_t>(c);
         buf->indices.insert(buf->indices.end(), {ia, ib, ic});
         buf->face_of_triangle.push_back(face_index);
 

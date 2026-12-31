@@ -12,6 +12,7 @@
 //! than stale — which is a much better failure mode than an invalidation rule
 //! somebody has to remember.
 
+use crate::editor::{Editor, FIRST_PIECE};
 use std::collections::{HashMap, HashSet};
 use w3d_core::kernel::{GeometryKernel, Mesh};
 use w3d_core::{Document, NodeId};
@@ -28,6 +29,11 @@ pub struct Scene {
     /// The shape being made, which is not in the document yet, and what it was
     /// uploaded from.
     shape: Option<(Mesh, Result<GpuMesh, MeshError>)>,
+    /// The model to work from, and which one it is.
+    pieces: Vec<Option<GpuMesh>>,
+    pieces_of: Option<u64>,
+    /// Solids in bands of how far off they are.
+    bands: HashMap<u32, Vec<Option<GpuMesh>>>,
     hover_edge_mesh: Option<GpuMesh>,
     selected_edge_mesh: Option<GpuMesh>,
     last_hover_edge: Option<([f32; 3], [f32; 3])>,
@@ -50,6 +56,37 @@ impl Scene {
                 (mesh, sent)
             }
         });
+    }
+
+    /// The model to work from, and what is coloured by how far it is from it.
+    pub fn update_reference<K: GeometryKernel>(
+        &mut self,
+        device: &wgpu::Device,
+        max_buffer_size: u64,
+        editor: &Editor<K>,
+    ) {
+        let send = |mesh: &Mesh| {
+            let some = !mesh.indices.is_empty();
+            some.then(|| GpuMesh::upload(device, max_buffer_size, "reference", mesh).ok())
+                .flatten()
+        };
+        let referring = editor.referring();
+        if self.pieces_of != referring.map(|r| r.which) {
+            self.pieces_of = referring.map(|r| r.which);
+            let pieces = referring.iter().flat_map(|r| &r.pieces);
+            self.pieces = pieces.map(|p| send(&p.mesh)).collect();
+        }
+        let mut live = HashSet::new();
+        for i in 0..self.pieces.len() {
+            if let Some(m) = editor.measured(i)
+                && referring.is_some_and(|r| r.colored)
+            {
+                live.insert(m.body.raw());
+                let bands = || m.bands.iter().map(send).collect();
+                self.bands.entry(m.body.raw()).or_insert_with(bands);
+            }
+        }
+        self.bands.retain(|body, _| live.contains(body));
     }
 
     pub fn update_edge_highlight(
@@ -127,19 +164,17 @@ impl Scene {
     ///
     /// The object id is the node's arena index, which is what comes back out
     /// of a pick and what `Editor::picked` resolves.
-    pub fn objects<'a, K: GeometryKernel>(
-        &'a self,
-        doc: &Document<K>,
-        selected: &[NodeId],
-        hovered_body: Option<NodeId>,
-        selected_face: Option<(NodeId, u32)>,
-        hovered_face: Option<(NodeId, u32)>,
-        shaped: Option<NodeId>,
-    ) -> Vec<Object<'a>> {
-        let under = doc.bodies_under(selected);
+    pub fn objects<'a, K: GeometryKernel>(&'a self, editor: &Editor<K>) -> Vec<Object<'a>> {
+        let doc = editor.document();
+        let (hovered_body, shaped) = (editor.hovered_body(), editor.shaped());
+        let (selected_face, hovered_face) = (editor.selected_face(), editor.hovered_face());
+        let under = doc.bodies_under(&editor.selection());
         let mut list: Vec<Object<'a>> = doc
             .nodes()
-            .filter(|(id, node)| node.visible && shaped != Some(*id))
+            .filter(|(id, node)| {
+                let banded = self.bands.contains_key(&node.body.raw());
+                node.visible && shaped != Some(*id) && !banded
+            })
             .filter_map(|(id, node)| {
                 let face =
                     selected_face.and_then(|(sel_id, f)| if sel_id == id { Some(f) } else { None });
@@ -162,6 +197,37 @@ impl Scene {
                 })
             })
             .collect();
+
+        for (id, node) in doc.nodes().filter(|(_, node)| node.visible) {
+            let bands = self.bands.get(&node.body.raw());
+            for (mesh, color) in bands.into_iter().flatten().zip(BAND_COLORS) {
+                list.extend(mesh.iter().map(|mesh| Object {
+                    mesh,
+                    id: id.index(),
+                    material: Material {
+                        color: linear(color),
+                        ..Material::default()
+                    },
+                }));
+            }
+        }
+        if let Some(r) = editor.referring() {
+            for (i, mesh) in self.pieces.iter().enumerate() {
+                let Some(mesh) = mesh.as_ref().filter(|_| editor.sees_piece(i)) else {
+                    continue;
+                };
+                list.push(Object {
+                    mesh,
+                    id: FIRST_PIECE + i as u32,
+                    material: Material {
+                        color: linear(REFERENCE_COLOR),
+                        selected: r.chosen == Some(i),
+                        hovered: r.hovered == Some(i),
+                        ..Material::default()
+                    },
+                });
+            }
+        }
 
         if let Some((_, Ok(mesh))) = &self.shape {
             let color = shaped.and_then(|id| doc.node(id).ok()?.color);
@@ -213,6 +279,19 @@ impl Scene {
         self.meshes.values().map(|m| m.triangles).sum()
     }
 }
+
+/// What is worked from is blue, and what is made is not until it is painted.
+pub const REFERENCE_COLOR: [u8; 3] = [104, 140, 184];
+
+/// From as good as the same to a quarter of a millimetre off and more: darker
+/// and redder, so that it reads without telling red from green.
+pub const BAND_COLORS: [[u8; 3]; 5] = [
+    [206, 214, 222],
+    [250, 224, 120],
+    [244, 160, 60],
+    [214, 72, 52],
+    [140, 28, 90],
+];
 
 /// sRGB, as a person picks it, to the linear light the shader works in.
 fn linear(rgb: [u8; 3]) -> [f32; 4] {

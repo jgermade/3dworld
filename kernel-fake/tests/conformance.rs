@@ -186,6 +186,9 @@ impl GeometryKernel for Liar {
     fn loft(&mut self, profiles: &[Profile], planes: &[SketchPlane]) -> Result<Body> {
         self.inner.loft(profiles, planes)
     }
+    fn stack(&mut self, runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body> {
+        self.inner.stack(runs)
+    }
     fn shell(&mut self, body: Body, face_id: u32, thickness: f64) -> Result<Body> {
         self.inner.shell(body, face_id, thickness)
     }

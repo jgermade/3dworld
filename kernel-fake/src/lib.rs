@@ -253,6 +253,7 @@ impl GeometryKernel for FakeKernel {
             | Capability::Shell
             | Capability::BentSweep
             | Capability::MultiSectionLoft
+            | Capability::SteppedLoft
             | Capability::SmoothProfile => true,
             Capability::StepImport | Capability::StepExport | Capability::EdgeIdentity => false,
         }
@@ -368,7 +369,9 @@ impl GeometryKernel for FakeKernel {
         let (size, centre) = match profile {
             Profile::Rectangle { width, height } => (Vec3::new(*width, *height, distance), None),
             Profile::Circle { radius } => (Vec3::new(2.0 * radius, 2.0 * radius, distance), None),
-            Profile::Polygon { vertices } | Profile::Smooth { vertices } => {
+            Profile::Polygon { vertices }
+            | Profile::Smooth { vertices }
+            | Profile::Outline { vertices, .. } => {
                 let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
                 for (x, y) in vertices {
                     lo = (lo.0.min(*x), lo.1.min(*y));
@@ -401,7 +404,9 @@ impl GeometryKernel for FakeKernel {
         match profile {
             Profile::Rectangle { width, height } => self.create_cylinder(*width, *height),
             Profile::Circle { radius } => self.create_sphere(*radius),
-            Profile::Polygon { .. } | Profile::Smooth { .. } => self.create_cylinder(10.0, 10.0),
+            Profile::Polygon { .. } | Profile::Smooth { .. } | Profile::Outline { .. } => {
+                self.create_cylinder(10.0, 10.0)
+            }
         }
     }
 
@@ -416,7 +421,7 @@ impl GeometryKernel for FakeKernel {
                 self.create_box(Vec3::new(*width, *height, 30.0))
             }
             Profile::Circle { radius } => self.create_cylinder(*radius, 30.0),
-            Profile::Polygon { .. } | Profile::Smooth { .. } => {
+            Profile::Polygon { .. } | Profile::Smooth { .. } | Profile::Outline { .. } => {
                 self.create_box(Vec3::new(15.0, 15.0, 30.0))
             }
         }
@@ -435,7 +440,9 @@ impl GeometryKernel for FakeKernel {
                     vec![(-width / 2.0, -height / 2.0), (width / 2.0, height / 2.0)]
                 }
                 Profile::Circle { radius } => vec![(-radius, -radius), (*radius, *radius)],
-                Profile::Polygon { vertices } | Profile::Smooth { vertices } => vertices.clone(),
+                Profile::Polygon { vertices }
+                | Profile::Smooth { vertices }
+                | Profile::Outline { vertices, .. } => vertices.clone(),
             };
             for (u, v) in corners {
                 all.expand(plane.origin + plane.x_axis * u + plane.y_axis * v);
@@ -443,6 +450,17 @@ impl GeometryKernel for FakeKernel {
         }
         let body = self.create_box(all.size())?;
         self.transform(body, &Mat4::from_translation(all.center()))
+    }
+
+    /// The box round every section of every run.
+    fn stack(&mut self, runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body> {
+        if runs.is_empty() || runs.iter().any(|run| run.len() < 2) {
+            return Err(KernelError::Degenerate(
+                "a loft needs at least two sections",
+            ));
+        }
+        let (profiles, planes): (Vec<_>, Vec<_>) = runs.iter().flatten().cloned().unzip();
+        self.loft(&profiles, &planes)
     }
 
     fn shell(&mut self, body: Body, _face_id: u32, thickness: f64) -> Result<Body> {

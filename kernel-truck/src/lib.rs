@@ -604,7 +604,7 @@ fn profile_wire(profile: &Profile, plane: &SketchPlane) -> Result<Wire> {
             }
             corners(&points)
         }
-        Profile::Smooth { .. } => {
+        Profile::Smooth { .. } | Profile::Outline { .. } => {
             return Err(KernelError::Unsupported(
                 "this backend draws a profile out of lines and circles only",
             ));
@@ -722,6 +722,7 @@ impl GeometryKernel for TruckKernel {
             | Capability::Shell
             | Capability::BentSweep
             | Capability::MultiSectionLoft
+            | Capability::SteppedLoft
             | Capability::SmoothProfile
             | Capability::StepImport
             | Capability::StepExport => false,
@@ -1115,6 +1116,10 @@ impl GeometryKernel for TruckKernel {
         let solid = Solid::try_new(vec![shell])
             .map_err(|e| KernelError::Failed(format!("the loft did not close: {e:?}")))?;
         Ok(self.alloc(solid))
+    }
+
+    fn stack(&mut self, _runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body> {
+        Err(KernelError::Unsupported(Capability::SteppedLoft.absence()))
     }
 
     /// Refused, because this backend has no offset surface to build a wall out

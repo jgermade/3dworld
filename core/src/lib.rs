@@ -12,11 +12,15 @@ mod bench;
 pub mod document;
 pub mod face;
 pub mod fold;
+mod glued;
 pub mod history;
 pub mod joint;
 pub mod line;
+pub mod reference;
+pub mod replica;
 pub mod sections;
 pub mod snap;
+mod trace;
 
 pub use arena::{Arena, Id};
 pub use armour::Armour;

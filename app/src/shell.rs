@@ -46,6 +46,8 @@ pub struct Options {
     /// rather than a command because importing needs a file that exists and
     /// there is no file dialogue to name one with — see [`Command::ExportStep`].
     pub import_step: Option<std::path::PathBuf>,
+    /// A 3MF to work from, as if it had been opened from the File menu.
+    pub reference: Option<std::path::PathBuf>,
     /// Write the document as STEP once the startup commands have run. The
     /// headless half of the export button, and what makes a STEP file
     /// something a test can produce and read back.
@@ -123,7 +125,7 @@ impl<K: GeometryKernel + Default> Shell<K> {
 
 const INITIAL: (u32, u32) = (1100, 720);
 
-impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
+impl<K: GeometryKernel + Default + 'static> ApplicationHandler for Shell<K> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.live.is_some() {
             return;
@@ -238,6 +240,20 @@ impl<K: GeometryKernel + Default> ApplicationHandler for Shell<K> {
         if let Some(path) = self.options.import_step.clone() {
             match editor.import_step(path) {
                 Ok(message) => println!("{message}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    self.exit_code = 1;
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+        if let Some(path) = self.options.reference.clone() {
+            match editor.try_run(Command::OpenReferencePath(path)) {
+                Ok(message) => {
+                    println!("{message}");
+                    editor.set_status(message);
+                }
                 Err(e) => {
                     eprintln!("{e}");
                     self.exit_code = 1;
@@ -516,6 +532,14 @@ pub(crate) fn execute_command<K: GeometryKernel + Default>(
                 editor.run(Command::ImportStepPath(path));
             }
         }
+        Command::OpenReference => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("3MF File (*.3mf)", &["3mf"])
+                .pick_file()
+            {
+                editor.run(Command::OpenReferencePath(path));
+            }
+        }
         Command::Export3mf { plate } => {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("3MF File (*.3mf)", &["3mf"])
@@ -601,7 +625,7 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
     }
 }
 
-impl<K: GeometryKernel + Default> Live<K> {
+impl<K: GeometryKernel + Default + 'static> Live<K> {
     /// What is held on the keyboard or locked on the screen. A key press does
     /// not ask this: a lock left on must not turn `d` into `Ctrl D`.
     fn held(&self) -> Held {
@@ -638,18 +662,7 @@ impl<K: GeometryKernel + Default> Live<K> {
             Reaction::Nothing => {}
             Reaction::Redraw => self.window.request_redraw(),
             Reaction::Pick { x, y, additive } => {
-                let selected = self.editor.selection();
-                let hovered_body = self.editor.hovered_body();
-                let selected_face = self.editor.selected_face();
-                let hovered_face = self.editor.hovered_face();
-                let objects = self.scene.objects(
-                    self.editor.document(),
-                    &selected,
-                    hovered_body,
-                    selected_face,
-                    hovered_face,
-                    self.editor.shaped(),
-                );
+                let objects = self.scene.objects(&self.editor);
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
                     .renderer
@@ -659,18 +672,7 @@ impl<K: GeometryKernel + Default> Live<K> {
                 self.window.request_redraw();
             }
             Reaction::PickHover { x, y } => {
-                let selected = self.editor.selection();
-                let hovered_body = self.editor.hovered_body();
-                let selected_face = self.editor.selected_face();
-                let hovered_face = self.editor.hovered_face();
-                let objects = self.scene.objects(
-                    self.editor.document(),
-                    &selected,
-                    hovered_body,
-                    selected_face,
-                    hovered_face,
-                    self.editor.shaped(),
-                );
+                let objects = self.scene.objects(&self.editor);
                 let vp = viewport(&self.gpu, &self.config);
                 let pending = self
                     .renderer
@@ -709,6 +711,7 @@ impl<K: GeometryKernel + Default> Live<K> {
 
     fn frame(&mut self) {
         self.collect_pick();
+        self.editor.attend();
 
         let failures = self.scene.sync(
             &self.gpu.device,
@@ -726,6 +729,11 @@ impl<K: GeometryKernel + Default> Live<K> {
             });
         }
 
+        self.scene.update_reference(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            &self.editor,
+        );
         self.scene.update_shape(
             &self.gpu.device,
             self.gpu.capabilities.max_buffer_size,
@@ -746,7 +754,10 @@ impl<K: GeometryKernel + Default> Live<K> {
             winit::window::CursorIcon::Grab
         } else if hover.is_on() || self.editor.line_is_over() {
             winit::window::CursorIcon::Crosshair
-        } else if self.editor.hovered_face().is_some() || self.editor.hovered_body().is_some() {
+        } else if self.editor.hovered_face().is_some()
+            || self.editor.hovered_body().is_some()
+            || self.editor.referring().is_some_and(|r| r.hovered.is_some())
+        {
             winit::window::CursorIcon::Pointer
         } else {
             winit::window::CursorIcon::Default
@@ -813,18 +824,7 @@ impl<K: GeometryKernel + Default> Live<K> {
         let view = frame.texture.create_view(&Default::default());
         let depth_view = self.depth.create_view(&Default::default());
 
-        let selected = self.editor.selection();
-        let hovered_body = self.editor.hovered_body();
-        let selected_face = self.editor.selected_face();
-        let hovered_face = self.editor.hovered_face();
-        let objects = self.scene.objects(
-            self.editor.document(),
-            &selected,
-            hovered_body,
-            selected_face,
-            hovered_face,
-            self.editor.shaped(),
-        );
+        let objects = self.scene.objects(&self.editor);
         let vp = viewport(&self.gpu, &self.config);
         self.renderer.prepare(&vp, self.editor.camera(), &objects);
 

@@ -226,8 +226,10 @@ unsafe fn remote_profile(p: *const RawProfile) -> RemoteProfile {
     let vertices = if p.vertices.is_null() || p.vertex_count == 0 {
         None
     } else {
+        // An outline says of each how far it is from a corner.
+        let each = if p.kind == 4 { 3 } else { 2 };
         // SAFETY: the caller's contract.
-        let v = unsafe { core::slice::from_raw_parts(p.vertices, p.vertex_count as usize * 2) };
+        let v = unsafe { core::slice::from_raw_parts(p.vertices, p.vertex_count as usize * each) };
         Some(Remote::of(v))
     };
     let rp = RProfile {
@@ -500,6 +502,35 @@ pub(super) unsafe fn w3d_occt_loft(
     let list = Remote::of(&structs);
     let args = |o| [ctx_arg(ctx), list.arg(), f64::from(profile_count), o];
     unsafe { with_out_u32(out, |o| js_call("loft", &args(o))) }
+}
+
+pub(super) unsafe fn w3d_occt_stack(
+    ctx: *mut Context,
+    profiles: *const RawProfile,
+    counts: *const u32,
+    run_count: u32,
+    out: *mut u32,
+) -> i32 {
+    // SAFETY: the header's contract — `run_count` counts.
+    let counts = unsafe { core::slice::from_raw_parts(counts, run_count as usize) };
+    let all: u32 = counts.iter().sum();
+    let copied: Vec<RemoteProfile> = (0..all as usize)
+        // SAFETY: the header's contract — as many profiles as they add up to.
+        .map(|i| unsafe { remote_profile(profiles.add(i)) })
+        .collect();
+    let structs: Vec<RProfile> = copied.iter().map(|p| p.rp).collect();
+    let list = Remote::of(&structs);
+    let each = Remote::of(counts);
+    let args = |o| {
+        [
+            ctx_arg(ctx),
+            list.arg(),
+            each.arg(),
+            f64::from(run_count),
+            o,
+        ]
+    };
+    unsafe { with_out_u32(out, |o| js_call("stack", &args(o))) }
 }
 
 pub(super) unsafe fn w3d_occt_topology(ctx: *mut Context, body: u32, out4: *mut u32) -> i32 {

@@ -23,7 +23,9 @@ use crate::editor::{
     Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, SelectionMode,
     ViewDirection,
 };
+use crate::scene::{BAND_COLORS, REFERENCE_COLOR};
 use crate::shell::execute_command;
+use w3d_core::reference::BANDS;
 use w3d_core::sections::Sections;
 
 pub const PANEL: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1f);
@@ -460,6 +462,16 @@ icon!(
         [(11.4, 8.), (14.6, 8.)]
     ],
     [(8., 8., 3.4)]
+);
+icon!(
+    TARGET,
+    [
+        [(8., 1.4), (8., 5.)],
+        [(8., 11.), (8., 14.6)],
+        [(1.4, 8.), (5., 8.)],
+        [(11., 8.), (14.6, 8.)]
+    ],
+    [(8., 8., 5.), (8., 8., 0.8)]
 );
 icon!(CHECK, [[(3., 8.5), (6.5, 12.), (13., 4.5)]], []);
 icon!(
@@ -972,6 +984,15 @@ fn file_menu<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
             }
         }
         ui.separator();
+        if ui
+            .add(egui::Button::new("Work from a 3MF…").frame(false))
+            .on_hover_text("See a model beside this one, copy its pieces and measure against them")
+            .clicked()
+        {
+            execute_command(editor, Command::OpenReference);
+            ui.close();
+        }
+        ui.separator();
         // Triangles, which every backend has: nothing to ask for.
         for (name, plate) in [
             ("Export 3MF to print…", true),
@@ -1091,15 +1112,21 @@ fn parts_card<K: GeometryKernel + Default>(
     editor: &mut Editor<K>,
 ) {
     let room = (screen.bottom() - GAP - top - 112.0).max(60.0);
+    // The model that is worked from has a list of its own under this one.
+    let (room, below) = match editor.referring() {
+        Some(_) => (room * 0.3, room * 0.7 - 74.0),
+        None => (room, 0.0),
+    };
     let at = pos2(screen.left() + GAP, top);
     floating(ctx, "w3d_parts", at, egui::Align2::LEFT_TOP, |ui| {
         ui.set_width(LEFT - 22.0);
         // An area is otherwise as tall as it first was.
-        ui.set_max_height(room + 30.0);
+        ui.set_max_height(room + 30.0 + if below > 0.0 { below + 74.0 } else { 0.0 });
         heading(ui, "Parts");
         let rows = editor.outline_rows();
         if rows.is_empty() {
             ui.label(muted("Nothing yet. Add a shape above."));
+            reference_list(ui, below, editor);
             return;
         }
         let selected = editor.selection();
@@ -1107,6 +1134,7 @@ fn parts_card<K: GeometryKernel + Default>(
         let mut folded: std::collections::HashSet<NodeId> =
             ui.data(|d| d.get_temp(folded_id)).unwrap_or_default();
         egui::ScrollArea::vertical()
+            .id_salt("w3d_parts_list")
             .max_height(room)
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -1125,7 +1153,220 @@ fn parts_card<K: GeometryKernel + Default>(
                 }
             });
         ui.data_mut(|d| d.insert_temp(folded_id, folded));
+        reference_list(ui, below, editor);
     });
+}
+
+fn shade([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// The colour of the band a distance is in.
+fn band(off: f64) -> Color32 {
+    shade(BAND_COLORS[BANDS.iter().filter(|b| off > **b).count()])
+}
+
+/// The model that is worked from, and how near the copy of each piece is.
+fn reference_list<K: GeometryKernel + Default>(ui: &mut Ui, room: f32, editor: &mut Editor<K>) {
+    struct Row {
+        name: String,
+        seen: bool,
+        chosen: bool,
+        refused: Option<String>,
+        /// Nineteen parts in twenty of it are nearer than this.
+        most: Option<f64>,
+        doing: bool,
+    }
+    let Some(r) = editor.referring() else {
+        return;
+    };
+    let busy = r.busy();
+    let rows: Vec<Row> = (r.pieces.iter().enumerate())
+        .map(|(i, p)| Row {
+            name: p.name.clone(),
+            seen: editor.sees_piece(i),
+            chosen: r.chosen == Some(i),
+            refused: p.refused.clone(),
+            most: editor.measured(i).map(crate::editor::Measured::most),
+            doing: busy.is_some_and(|(at, _)| at == i),
+        })
+        .collect();
+    let title = r.name.clone();
+    let (mut seen, colored) = (r.pieces.iter().any(|p| !p.is_put_away()), r.colored);
+    ui.add_space(6.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        heading(ui, "Working from");
+        let says = match busy {
+            Some((_, left)) if left > 0 => format!("{left} more to copy"),
+            _ => title,
+        };
+        ui.add(egui::Label::new(muted(says)).truncate());
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        match busy {
+            Some(_) => {
+                if action(ui, CLOSE, "Stop copying", "").clicked() {
+                    execute_command(editor, Command::StopCopying);
+                }
+            }
+            _ => {
+                if capable(ui, editor, Capability::SteppedLoft, |ui| {
+                    action(ui, COPY, "Copy all", "")
+                }) {
+                    execute_command(editor, Command::CopyPieces);
+                }
+            }
+        }
+        if icon_button(ui, TARGET, "Colour by how far off", "", colored).clicked() {
+            execute_command(editor, Command::ColorDeviation);
+        }
+        let eye = if seen { EYE } else { HIDDEN };
+        if icon_button(ui, eye, "See the model worked from", "", seen).clicked() {
+            seen = !seen;
+            execute_command(editor, Command::SeePieces(seen));
+        }
+        if icon_button(ui, CLOSE, "Close the model worked from", "", false).clicked() {
+            execute_command(editor, Command::CloseReference);
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("w3d_reference_list")
+        .max_height(room.max(60.0))
+        .auto_shrink([false, true])
+        .show_rows(ui, 24.0, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for i in range {
+                let row = &rows[i];
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                let eye_at = pos2(rect.right() - 13.0, rect.center().y);
+                let eye_rect = Rect::from_center_size(eye_at, vec2(24.0, 24.0));
+                let name_rect = Rect::from_min_max(rect.min, eye_rect.left_bottom());
+                let id = ui.id().with(("piece", i));
+                let mut line = ui.interact(name_rect, id, Sense::click());
+                let says = match (row.most, row.doing, &row.refused) {
+                    (Some(most), ..) => format!("{most:.3} mm"),
+                    (_, true, _) => String::from("…"),
+                    (_, _, Some(_)) => String::from("cannot"),
+                    _ => String::new(),
+                };
+                line.widget_info(|| {
+                    let kind = egui::WidgetType::Button;
+                    let mut info = egui::WidgetInfo::selected(kind, true, row.chosen, &row.name);
+                    info.current_text_value = (!says.is_empty()).then(|| says.clone());
+                    info
+                });
+                if row.chosen {
+                    ui.painter()
+                        .rect_filled(rect, 7.0, MARK.gamma_multiply(0.28));
+                } else if line.hovered() {
+                    ui.painter().rect_filled(rect, 7.0, SURFACE);
+                }
+                let dot = pos2(rect.left() + 11.0, rect.center().y);
+                match row.most {
+                    Some(most) => {
+                        ui.painter().circle_filled(dot, 4.0, band(most));
+                    }
+                    None => {
+                        let ring = Stroke::new(1.5, shade(REFERENCE_COLOR));
+                        ui.painter().circle_stroke(dot, 3.5, ring);
+                    }
+                }
+                let font = egui::FontId::proportional(12.0);
+                let right = pos2(name_rect.right() - 4.0, rect.center().y);
+                let said =
+                    ui.painter()
+                        .text(right, egui::Align2::RIGHT_CENTER, says, font.clone(), MUTED);
+                let ink = if row.seen { TEXT } else { MUTED };
+                let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), font, ink);
+                let from = rect.left() + 22.0;
+                job.wrap = egui::text::TextWrapping::truncate_at_width(said.left() - from - 6.0);
+                let text = ui.painter().layout_job(job);
+                let at = pos2(from, rect.center().y - text.size().y / 2.0);
+                ui.painter().galley(at, text, ink);
+                if let Some(why) = &row.refused {
+                    line = line.on_hover_text(format!("It could not be copied: {why}"));
+                }
+
+                let eye = ui.interact(eye_rect, id.with("eye"), Sense::click());
+                eye.widget_info(|| {
+                    let verb = if row.seen { "Hide" } else { "Show" };
+                    let name = format!("{verb} original {}", row.name);
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
+                });
+                if ui.rect_contains_pointer(rect) || !row.seen {
+                    let icon = if row.seen { EYE } else { HIDDEN };
+                    let at = Rect::from_center_size(eye_at, Vec2::splat(14.0));
+                    icon.paint(ui, at, if eye.hovered() { TEXT } else { MUTED });
+                }
+                if eye.clicked() {
+                    execute_command(editor, Command::SeePiece(i, !row.seen));
+                }
+                if line.clicked() {
+                    execute_command(editor, Command::ChoosePiece(i));
+                }
+                if line.double_clicked() {
+                    execute_command(editor, Command::ZoomToSelection);
+                }
+            }
+        });
+}
+
+/// How far a solid is from the piece it is like, both ways, and what its
+/// colours mean.
+fn deviation<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>, piece: usize) {
+    let Some(m) = editor.measured(piece) else {
+        let r = editor.referring();
+        let refused = r.and_then(|r| r.pieces[piece].refused.clone());
+        let says = if editor.copy_of(piece).is_some() {
+            String::from("Measuring…")
+        } else if let Some(why) = refused {
+            format!("It could not be copied: {why}")
+        } else {
+            String::from("It has no copy yet")
+        };
+        ui.label(muted(says));
+        return;
+    };
+    let rows = [
+        ("On average", m.mean()),
+        ("95 % within", m.most()),
+        ("At worst", m.worst()),
+    ];
+    egui::Grid::new("w3d_deviation").show(ui, |ui| {
+        for (name, off) in rows {
+            ui.label(muted(name));
+            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, band(off));
+            ui.label(format!("{off:.3} mm"));
+            ui.end_row();
+        }
+    });
+    if !m.closed {
+        ui.label("It has a hole in it, and would not print");
+    }
+    let mut colored = editor.referring().is_some_and(|r| r.colored);
+    if ui.checkbox(&mut colored, "Colour by how far off").changed() {
+        execute_command(editor, Command::ColorDeviation);
+    }
+    if colored {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (i, color) in BAND_COLORS.into_iter().enumerate() {
+                let says = match BANDS.get(i) {
+                    Some(to) => format!("{to}"),
+                    None => String::from("more"),
+                };
+                ui.vertical(|ui| {
+                    let (bar, _) = ui.allocate_exact_size(vec2(38.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 2.0, shade(color));
+                    ui.label(muted(says).size(10.5));
+                });
+            }
+        });
+    }
 }
 
 fn part_row<K: GeometryKernel + Default>(
@@ -1421,10 +1662,24 @@ fn inspector<K: GeometryKernel + Default>(
         return;
     }
     let selected = editor.selection();
+    let at = screen.right_top() + vec2(-GAP, GAP);
+    let chosen = editor.chosen_piece();
+    if let Some((i, name, size)) = chosen.map(|(i, p)| (i, p.name.clone(), p.piece.bounds().size()))
+        && selected.is_empty()
+    {
+        floating(ctx, "w3d_piece", at, egui::Align2::RIGHT_TOP, |ui| {
+            ui.set_width(RIGHT - 22.0);
+            heading(ui, &name);
+            ui.label(muted("A piece of the model worked from"));
+            ui.label(format!("{:.1} × {:.1} × {:.1} mm", size.x, size.y, size.z));
+            ui.separator();
+            deviation(ui, editor, i);
+        });
+        return;
+    }
     if selected.is_empty() {
         return;
     }
-    let at = screen.right_top() + vec2(-GAP, GAP);
     floating(ctx, "w3d_inspector", at, egui::Align2::RIGHT_TOP, |ui| {
         ui.set_width(RIGHT - 22.0);
         if let [id] = selected[..] {
@@ -1472,6 +1727,13 @@ fn inspector<K: GeometryKernel + Default>(
         }
         ui.separator();
         turning(ui, editor);
+        if let [id] = selected[..]
+            && let Some(piece) = editor.piece_like(id)
+        {
+            ui.separator();
+            heading(ui, "How far off");
+            deviation(ui, editor, piece);
+        }
     });
 }
 
@@ -2130,6 +2392,27 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     }
     let solids = editor.selected_solids();
     let selected = editor.selection().len();
+    if selected == 0
+        && let Some((i, _)) = editor.chosen_piece()
+    {
+        let copy = editor.copy_of(i);
+        if let Some(copy) = copy {
+            if action(ui, BOX, "Select its copy", "").clicked() {
+                editor.select_row(copy, false);
+            }
+        } else if capable(ui, editor, Capability::SteppedLoft, |ui| {
+            action(ui, COPY, "Copy this piece", "Enter")
+        }) || editor.supports(Capability::SteppedLoft)
+            && !ui.egui_wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter))
+        {
+            execute_command(editor, Command::CopyPiece);
+        }
+        if action(ui, TARGET, "Look closer", "").clicked() {
+            execute_command(editor, Command::ZoomToSelection);
+        }
+        return;
+    }
     if selected == 0 {
         ui.label(muted("Click a part to work on it, or add a shape"));
         if editor.document().is_empty() {
@@ -2205,6 +2488,17 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     }
     if editor.selected_edge().is_none() && editor.selected_face().is_none() {
         line_action(ui, editor);
+    }
+    let only = editor
+        .selection()
+        .first()
+        .copied()
+        .filter(|_| solids == 1 && selected == 1);
+    if editor.referring().is_some()
+        && only.is_some_and(|id| editor.piece_like(id).is_none())
+        && action(ui, TARGET, "Measure against", "").clicked()
+    {
+        execute_command(editor, Command::MeasureSelected);
     }
     if solids > 0 {
         if selected == 1 && solids == 1 || solids == 2 && selected == 2 {
@@ -2372,6 +2666,60 @@ mod tests {
         (true, "Import STEP…", Capability::StepImport),
         (true, "Export STEP…", Capability::StepExport),
     ];
+
+    /// Two blocks one on another, as a file to work from.
+    fn working_from<K: GeometryKernel + Default>(kernel: K, file: &str) -> Editor<K> {
+        let mut made = Editor::new(FakeKernel::default());
+        made.run(Command::AddBox);
+        let path = std::env::temp_dir().join(format!("{file}-{}.3mf", std::process::id()));
+        made.run(Command::Export3mfPath {
+            plate: false,
+            path: path.clone(),
+        });
+        let mut editor = Editor::new(kernel);
+        let opened = editor.try_run(Command::OpenReferencePath(path.clone()));
+        let _ = std::fs::remove_file(path);
+        opened.expect("it was written by this very program");
+        editor
+    }
+
+    #[test]
+    fn a_model_worked_from_is_listed_chosen_hidden_and_put_away_and_never_in_the_document() {
+        let mut harness = bench(working_from(FakeKernel::default(), "w3d-ui-list"));
+        let name = harness.state().editor.referring().unwrap().pieces[0]
+            .name
+            .clone();
+        assert!(harness.state().editor.document().is_empty());
+        click(&mut harness, &name);
+        assert!(harness.state().editor.chosen_piece().is_some());
+        assert!(harness.query_by_label("20.0 × 20.0 × 20.0 mm").is_some());
+        harness
+            .get_by_label(&format!("Hide original {name}"))
+            .hover();
+        click(&mut harness, &format!("Hide original {name}"));
+        assert!(!harness.state().editor.sees_piece(0));
+        click(&mut harness, "Close the model worked from");
+        assert!(harness.state().editor.referring().is_none());
+        assert!(harness.state().editor.document().is_empty());
+    }
+
+    #[test]
+    fn copying_is_grey_and_says_why_where_the_build_has_no_solid_with_steps() {
+        use w3d_kernel_truck::TruckKernel;
+        let mut harness = bench(working_from(TruckKernel::default(), "w3d-ui-grey"));
+        assert!(!enabled(&harness, "Copy all"));
+        assert!(hover_shows(
+            &mut harness,
+            "Copy all",
+            Capability::SteppedLoft.absence()
+        ));
+        let mut harness = bench(working_from(FakeKernel::default(), "w3d-ui-not-grey"));
+        assert_eq!(
+            enabled(&harness, "Copy all"),
+            harness.state().editor.supports(Capability::SteppedLoft)
+        );
+        harness.run();
+    }
 
     #[test]
     fn a_control_the_build_cannot_serve_is_grey_and_says_why_on_hover() {

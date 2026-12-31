@@ -40,7 +40,7 @@ def step(name):
 
 
 class Ui:
-    def __init__(self, binary, workdir, document, display=":87"):
+    def __init__(self, binary, workdir, document, display=":87", more=()):
         self.dir = os.path.abspath(workdir)
         os.makedirs(self.dir, exist_ok=True)
         self.map = os.path.join(self.dir, "ui.tsv")
@@ -58,7 +58,7 @@ class Ui:
         time.sleep(0.5)
         # `--save-as` names the file, so that Ctrl+S has somewhere to write: a
         # display with no desktop on it has no file dialogue to ask with.
-        self.app = self._start([binary, "--ui-map", self.map, "--save-as", os.path.abspath(document)])
+        self.app = self._start([binary, "--ui-map", self.map, "--save-as", os.path.abspath(document), *more])
         self._until(lambda: os.path.exists(self.map), "a first frame", 30)
         window = self._x("search", "--sync", "--onlyvisible", "--name", "^3dworld$").split()[0]
         self._x("windowmove", window, "0", "0", "windowsize", window, str(WIDTH), str(HEIGHT))

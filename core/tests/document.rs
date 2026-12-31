@@ -415,6 +415,9 @@ impl GeometryKernel for Assembling {
     ) -> w3d_core::kernel::Result<Body> {
         self.inner.loft(profiles, planes)
     }
+    fn stack(&mut self, runs: &[Vec<(Profile, SketchPlane)>]) -> w3d_core::kernel::Result<Body> {
+        self.inner.stack(runs)
+    }
     fn shell(
         &mut self,
         body: Body,

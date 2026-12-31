@@ -86,6 +86,10 @@ impl RawProfile {
     /// one's sweeper happens to do with it.
     fn new(profile: &Profile, plane: &SketchPlane) -> Result<(Self, Vec<f64>)> {
         profile.validate()?;
+        Ok(Self::of(profile, plane))
+    }
+
+    fn of(profile: &Profile, plane: &SketchPlane) -> (Self, Vec<f64>) {
         let (kind, p1, p2, flat) = match profile {
             Profile::Rectangle { width, height } => (0, *width, *height, Vec::new()),
             Profile::Circle { radius } => (1, *radius, 0.0, Vec::new()),
@@ -99,6 +103,16 @@ impl RawProfile {
                 0.0,
                 vertices.iter().flat_map(|(u, v)| [*u, *v]).collect(),
             ),
+            Profile::Outline { vertices, along } => (
+                4,
+                0.0,
+                0.0,
+                vertices
+                    .iter()
+                    .zip(along)
+                    .flat_map(|((u, v), c)| [*u, *v, *c])
+                    .collect(),
+            ),
         };
         let raw = Self {
             kind,
@@ -109,12 +123,28 @@ impl RawProfile {
             } else {
                 flat.as_ptr()
             },
-            vertex_count: u32::try_from(flat.len() / 2).unwrap_or(0),
+            vertex_count: u32::try_from(flat.len() / if kind == 4 { 3 } else { 2 }).unwrap_or(0),
             origin: [plane.origin.x, plane.origin.y, plane.origin.z],
             x_axis: [plane.x_axis.x, plane.x_axis.y, plane.x_axis.z],
             y_axis: [plane.y_axis.x, plane.y_axis.y, plane.y_axis.z],
         };
-        Ok((raw, flat))
+        (raw, flat)
+    }
+
+    /// One for each section, which have been validated, and the vertices they point into, which have to be
+    /// kept for as long as they are used.
+    fn all<'a>(
+        sections: impl Iterator<Item = (&'a Profile, &'a SketchPlane)>,
+    ) -> (Vec<Self>, Vec<Vec<f64>>) {
+        let mut raws = Vec::new();
+        let mut buffers = Vec::new();
+        for (profile, plane) in sections {
+            // What it points at does not move when the vector itself does.
+            let (raw, vertices) = Self::of(profile, plane);
+            raws.push(raw);
+            buffers.push(vertices);
+        }
+        (raws, buffers)
     }
 }
 
@@ -249,6 +279,13 @@ unsafe extern "C" {
         ctx: *mut Context,
         profiles: *const RawProfile,
         profile_count: u32,
+        out: *mut u32,
+    ) -> i32;
+    fn w3d_occt_stack(
+        ctx: *mut Context,
+        profiles: *const RawProfile,
+        counts: *const u32,
+        run_count: u32,
         out: *mut u32,
     ) -> i32;
     fn w3d_occt_topology(ctx: *mut Context, body: u32, out4: *mut u32) -> i32;
@@ -589,32 +626,52 @@ impl GeometryKernel for OcctKernel {
         if planes.len() < profiles.len() {
             return Err(KernelError::Degenerate("a loft needs a plane per profile"));
         }
-        // The vertex buffers are collected first and kept until the call
-        // returns: each descriptor borrows one.
-        let mut buffers = Vec::with_capacity(profiles.len());
-        let mut raws = Vec::with_capacity(profiles.len());
-        for (profile, plane) in profiles.iter().zip(planes) {
-            let (raw, vertices) = RawProfile::new(profile, plane)?;
-            buffers.push(vertices);
-            raws.push(raw);
+        for profile in profiles {
+            profile.validate()?;
         }
-        // The pointers were taken before the buffers moved into `buffers`, so
-        // they are rebuilt here against their final addresses.
-        for (raw, buffer) in raws.iter_mut().zip(&buffers) {
-            raw.vertices = if buffer.is_empty() {
-                core::ptr::null()
-            } else {
-                buffer.as_ptr()
-            };
-        }
+        let (raws, _buffers) = RawProfile::all(profiles.iter().zip(planes));
         let mut id = 0u32;
-        // SAFETY: every descriptor's `vertices` points into `buffers`, which
+        // SAFETY: every descriptor's `vertices` points into `_buffers`, which
         // outlives the call.
         check_new(unsafe {
             w3d_occt_loft(
                 self.ctx,
                 raws.as_ptr(),
                 u32::try_from(raws.len()).unwrap_or(u32::MAX),
+                &mut id,
+            )
+        })?;
+        Ok(Body::from_raw(id))
+    }
+
+    fn stack(&mut self, runs: &[Vec<(Profile, SketchPlane)>]) -> Result<Body> {
+        if runs.is_empty() || runs.iter().any(|run| run.len() < 2) {
+            return Err(KernelError::Degenerate(
+                "a loft needs at least two sections",
+            ));
+        }
+        let outline = |(p, _): &(Profile, SketchPlane)| matches!(p, Profile::Outline { .. });
+        if !runs.iter().flatten().all(outline) {
+            return Err(KernelError::Degenerate("a stack is made of outlines"));
+        }
+        let sections = runs
+            .iter()
+            .flatten()
+            .map(|(profile, plane)| (profile, plane));
+        let (raws, _buffers) = RawProfile::all(sections);
+        let counts: Vec<u32> = runs
+            .iter()
+            .map(|run| u32::try_from(run.len()).unwrap_or(u32::MAX))
+            .collect();
+        let mut id = 0u32;
+        // SAFETY: every descriptor's `vertices` points into `_buffers`, which
+        // outlives the call, and there are as many as `counts` adds up to.
+        check_new(unsafe {
+            w3d_occt_stack(
+                self.ctx,
+                raws.as_ptr(),
+                counts.as_ptr(),
+                u32::try_from(counts.len()).unwrap_or(u32::MAX),
                 &mut id,
             )
         })?;

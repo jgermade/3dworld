@@ -727,6 +727,17 @@ impl<K: GeometryKernel> Document<K> {
         Ok(self.insert("Add Loft", Node::new(name, body)))
     }
 
+    /// One solid through runs of outlines that stand one on another.
+    pub fn add_stack(
+        &mut self,
+        name: impl Into<String>,
+        runs: &[Vec<(w3d_kernel::Profile, w3d_kernel::SketchPlane)>],
+    ) -> Result<NodeId> {
+        let body = self.kernel.stack(runs)?;
+        let body = self.track(body);
+        Ok(self.insert("Copy", Node::new(name, body)))
+    }
+
     fn solid_of(&mut self, sections: &Sections, place: &Mat4) -> Result<Body> {
         let (profiles, planes) = sections.profiles();
         let mut body = self.kernel.loft(&profiles, &planes)?;
@@ -1572,6 +1583,14 @@ impl<K: GeometryKernel> Document<K> {
         let shape = self.node(id)?.shape.clone();
         let mesh = self.mesh(id)?;
         Ok(crate::snap::snap_points(mesh, shape.as_deref(), near))
+    }
+
+    /// What this solid looks like, when something else has worked it out at this
+    /// document's quality from the same outlines.
+    pub fn know_mesh(&mut self, id: NodeId, mesh: Mesh) -> Result<()> {
+        let body = self.node(id)?.body;
+        self.meshes.insert(body.raw(), mesh);
+        Ok(())
     }
 
     pub fn cached_mesh_count(&self) -> usize {
