@@ -103,6 +103,9 @@ impl Tried {
     }
 }
 
+/// A piece of more triangles than this takes up to a minute for each way.
+const LARGE: usize = 10_000;
+
 /// A copy that is nowhere further off than this is taken there and then.
 const GOOD: f64 = 0.1;
 
@@ -172,7 +175,12 @@ fn try_all<K: GeometryKernel + Default>(
 ) -> usize {
     let next = Arc::new(AtomicUsize::new(0));
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let all = Arc::new(ways(piece));
+    let mut all = ways(piece);
+    if piece.triangles.len() > LARGE {
+        // The likeliest: every one of the rest is minutes, to no end as a rule.
+        all.truncate(all.len() / MEET.len());
+    }
+    let all = Arc::new(all);
     // One is left for the window.
     for _ in 0..cores.saturating_sub(1).clamp(1, 4) {
         let (piece, all, next) = (piece.clone(), all.clone(), next.clone());
@@ -410,7 +418,10 @@ impl<K: GeometryKernel> Editor<K> {
 
     pub(super) fn copy_pieces(&mut self) -> Result<String, String> {
         let all = 0..self.reference()?.pieces.len();
-        let left: Vec<usize> = all.filter(|i| self.copy_of(*i).is_none()).collect();
+        let mut left: Vec<usize> = all.filter(|i| self.copy_of(*i).is_none()).collect();
+        // What takes long after what does not.
+        let r = self.reference()?;
+        left.sort_by_key(|i| r.pieces[*i].piece.triangles.len());
         self.copy_these(left)
     }
 
@@ -509,8 +520,7 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
             });
         } else if let Some(i) = r.waiting.pop_front() {
             let quality = self.doc.quality();
-            // Each way of one of these is a minute's work.
-            let large = r.pieces[i].piece.triangles.len() > 10_000;
+            let large = r.pieces[i].piece.triangles.len() > LARGE;
             let of = try_all::<K>(&r.pieces[i].piece, quality, &stop, &news_out);
             r.work = Some(Work {
                 piece: i,
@@ -519,7 +529,7 @@ impl<K: GeometryKernel + Default + 'static> Editor<K> {
                     why: String::new(),
                     waiting: BTreeMap::new(),
                     next: 0,
-                    look: of / MEET.len() / if large { 4 } else { 2 },
+                    look: if large { of / 4 } else { of / MEET.len() / 2 },
                 },
                 news,
                 stop,

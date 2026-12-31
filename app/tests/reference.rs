@@ -93,8 +93,11 @@ fn every_piece_is_copied_to_within_what_it_was_drawn_to() {
 
     // One step each, and what has no copy is seen again.
     e.try_run(Command::Undo).unwrap();
-    assert!(e.copy_of(1).is_none() && e.sees_piece(1));
-    assert!(e.copy_of(0).is_some() && !e.sees_piece(0));
+    // What has most in it is copied last.
+    let much = |i: usize| e.referring().unwrap().pieces[i].piece.triangles.len();
+    let (first, last) = if much(0) < much(1) { (0, 1) } else { (1, 0) };
+    assert!(e.copy_of(last).is_none() && e.sees_piece(last));
+    assert!(e.copy_of(first).is_some() && !e.sees_piece(first));
     e.try_run(Command::Undo).unwrap();
     assert!(e.document().is_empty());
 }

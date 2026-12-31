@@ -1392,7 +1392,59 @@ int32_t w3d_occt_bounds(W3dOcctContext *ctx, uint32_t body, double *out6) {
     // solid's bounds". The contract asks for the geometry; a caller that wants
     // slack can add its own, and one that cannot tell the difference cannot
     // implement snapping.
-    BRepBndLib::AddOptimal(*s, box, Standard_False, Standard_False);
+    //
+    // It searches each curved face for its furthest point, and a copied piece
+    // has hundreds: minutes for a model. A face is no larger than its control
+    // polygon, so one whose polygon is within what is known already is let be.
+    struct Curved {
+      TopoDS_Face face;
+      Bnd_Box polygon;
+      double past;
+    };
+    std::vector<Curved> curved;
+    bool faces = false;
+    for (TopExp_Explorer exp(*s, TopAbs_FACE); exp.More(); exp.Next(), faces = true) {
+      const TopoDS_Face face = TopoDS::Face(exp.Current());
+      TopLoc_Location loc;
+      const auto surface =
+          Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(face, loc));
+      if (surface.IsNull()) {
+        BRepBndLib::AddOptimal(face, box, Standard_False, Standard_False);
+        continue;
+      }
+      Curved one{face, {}, 0.0};
+      for (Standard_Integer u = 1; u <= surface->NbUPoles(); ++u) {
+        for (Standard_Integer v = 1; v <= surface->NbVPoles(); ++v) {
+          one.polygon.Add(surface->Pole(u, v).Transformed(loc.Transformation()));
+        }
+      }
+      for (TopExp_Explorer v(face, TopAbs_VERTEX); v.More(); v.Next()) {
+        box.Add(BRep_Tool::Pnt(TopoDS::Vertex(v.Current())));
+      }
+      curved.push_back(std::move(one));
+    }
+    if (!faces) {
+      BRepBndLib::AddOptimal(*s, box, Standard_False, Standard_False);
+    }
+    const auto past = [&](const Bnd_Box &polygon) {
+      const gp_Pnt a = polygon.CornerMin(), b = polygon.CornerMax();
+      const gp_Pnt c = box.CornerMin(), d = box.CornerMax();
+      double most = 0.0;
+      for (int axis = 1; axis <= 3; ++axis) {
+        most = std::max({most, c.Coord(axis) - a.Coord(axis), b.Coord(axis) - d.Coord(axis)});
+      }
+      return most;
+    };
+    for (Curved &one : curved) {
+      one.past = past(one.polygon);
+    }
+    std::stable_sort(curved.begin(), curved.end(),
+                     [](const Curved &a, const Curved &b) { return a.past > b.past; });
+    for (const Curved &one : curved) {
+      if (past(one.polygon) > 1.0e-9) {
+        BRepBndLib::AddOptimal(one.face, box, Standard_False, Standard_False);
+      }
+    }
     if (box.IsVoid()) {
       return fail("empty bounding box");
     }
