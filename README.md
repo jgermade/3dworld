@@ -8,8 +8,8 @@ WebAssembly and on the desktop from the same Rust core.
 
 **There is a modeller.** `cargo run -p w3d-app --features occt -- --demo` opens a window with a
 box, a cylinder and a real OpenCASCADE difference between them: drag to orbit, middle-drag to pan,
-wheel to zoom, click to select. The viewport also runs in a browser, on WebGL2, where a click
-names a face.
+wheel to zoom, click to select. The same modeller runs in a browser, on WebGL2:
+[try it](https://jgermade.github.io/3dworld/).
 
 **It makes figures that move.** Shapes are pulled out of clay with a brush, with symmetry; parts are joined by balls
 in sockets and by hinges meant to print in place, covered with armour, and posed. *Work from a 3MF* copies the pieces of a model
@@ -44,8 +44,8 @@ import path — its XDE layer, its units, its document model — is a real thing
 thing still missing. A program built on Parasolid or ACIS saying the same would be, and none of
 them runs in CI.
 
-It is early. The browser draws and picks and does not have the modeller's interface; the default build
-has no fillets, no sections and no copying, which need OpenCASCADE; and WebGPU has never drawn anything.
+It is early. The default build and the browser
+have no fillets, no sections and no copying, which need OpenCASCADE; and WebGPU has never drawn anything.
 [What is not built yet](RECORD/2026-08-25_21h59.what-is-not-built-yet.md) is the roadmap.
 
 ```

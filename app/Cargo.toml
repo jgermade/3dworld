@@ -23,7 +23,13 @@ w3d-format = { path = "../format" }
 w3d-kernel-fake = { path = "../kernel-fake" }
 
 egui = "0.36"
-egui-wgpu = "0.36"
+# Its defaults are `wgpu`'s own, which would bring every backend; what each side
+# draws with is said below, as in `w3d-render`.
+egui-wgpu = { version = "0.36", default-features = false, features = ["fragile-send-sync-non-atomic-wasm"] }
+
+# The window. A page in a browser has none of these: it is `w3d-web` there, and
+# `src/page.rs` is what `egui-winit` is here.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 egui-winit = { version = "0.36", default-features = false, features = ["wayland", "x11"] }
 winit = "0.30"
 pollster = "0.4"
@@ -35,6 +41,14 @@ wgpu = { version = "30", default-features = false, features = [
     "vulkan",
     "metal",
     "dx12",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = [
+    "std",
+    "wgsl",
+    "webgpu",
+    "webgl",
 ] }
 
 # Drives the Ribbon with no window and no GPU: it reads egui's AccessKit tree,

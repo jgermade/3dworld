@@ -19,6 +19,8 @@ use w3d_render::{Camera, Pick};
 
 use w3d_core::sections::Sections;
 
+use crate::files;
+
 mod armouring;
 mod fitting;
 mod jointing;
@@ -669,6 +671,14 @@ impl<K: GeometryKernel> Editor<K> {
 
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
+    }
+
+    /// How many times as wide as it is high the view is.
+    fn aspect(&self) -> f64 {
+        match self.viewport() {
+            (_, 0) | (0, _) => 1.0,
+            (w, h) => f64::from(w) / f64::from(h),
+        }
     }
 
     pub fn viewport(&self) -> (u32, u32) {
@@ -1593,7 +1603,7 @@ impl<K: GeometryKernel> Editor<K> {
                 if bounds.is_empty() {
                     Ok(String::from("nothing to frame"))
                 } else {
-                    self.camera.fit(&bounds);
+                    self.camera.fit(&bounds, self.aspect());
                     Ok(String::from("framed"))
                 }
             }
@@ -1603,7 +1613,7 @@ impl<K: GeometryKernel> Editor<K> {
                     Some((_, piece)) => piece.piece.bounds(),
                     None => self.selection_bounds()?,
                 };
-                self.camera.fit(&bounds);
+                self.camera.fit(&bounds, self.aspect());
                 Ok(String::from("framed what is selected"))
             }
             Command::ToggleSnap => {
@@ -2211,7 +2221,7 @@ impl<K: GeometryKernel> Editor<K> {
             None => PathBuf::from("untitled.w3d"),
         };
         let bytes = w3d_format::save(&self.doc).map_err(|e| format!("could not save: {e}"))?;
-        std::fs::write(&target, bytes)
+        files::write(&target, bytes)
             .map_err(|e| format!("could not write {}: {e}", target.display()))?;
         let message = format!("saved {}", target.display());
         self.path = Some(target);
@@ -2227,14 +2237,14 @@ impl<K: GeometryKernel> Editor<K> {
     /// merge.
     pub fn open(&mut self, path: PathBuf, kernel: K) -> Result<String, String> {
         let bytes =
-            std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            files::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let doc = w3d_format::load(kernel, &bytes).map_err(|e| e.to_string())?;
         self.doc = doc;
         self.forget_copies();
         self.measured.borrow_mut().clear();
         self.drag = None;
         self.camera = Camera::default();
-        self.camera.fit(&self.doc.visible_bounds());
+        self.camera.fit(&self.doc.visible_bounds(), self.aspect());
         // Bodies and groups counted apart, because since version 2 a file can
         // hold both and "opened 28 bodies" for eighteen parts in ten
         // assemblies is a number a user cannot check against anything. The
@@ -2914,7 +2924,7 @@ impl<K: GeometryKernel> Editor<K> {
             .doc
             .export_step(&ids)
             .map_err(|e| format!("could not export STEP: {e}"))?;
-        std::fs::write(&target, bytes)
+        files::write(&target, bytes)
             .map_err(|e| format!("could not write {}: {e}", target.display()))?;
         let message = format!(
             "exported {} {} to {}",
@@ -2962,7 +2972,7 @@ impl<K: GeometryKernel> Editor<K> {
             Some(path) => path.with_extension("3mf"),
             None => PathBuf::from("untitled.3mf"),
         });
-        std::fs::write(&target, packed.bytes)
+        files::write(&target, packed.bytes)
             .map_err(|e| format!("could not write {}: {e}", target.display()))?;
         let mut message = format!("exported {} part(s) to {}", ids.len(), target.display());
         if !packed.open.is_empty() {
@@ -2979,7 +2989,7 @@ impl<K: GeometryKernel> Editor<K> {
     /// nothing in it to replace a document with.
     pub fn import_step(&mut self, path: PathBuf) -> Result<String, String> {
         let bytes =
-            std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            files::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let name = path.file_stem().map_or_else(
             || String::from("Imported"),
             |s| s.to_string_lossy().into_owned(),
@@ -2997,7 +3007,7 @@ impl<K: GeometryKernel> Editor<K> {
         // arrives outside the camera's view is indistinguishable from an
         // import that did nothing.
         if was_empty {
-            self.camera.fit(&self.doc.visible_bounds());
+            self.camera.fit(&self.doc.visible_bounds(), self.aspect());
         }
         let message = format!(
             "imported {} {} from {}",
@@ -3023,7 +3033,7 @@ impl<K: GeometryKernel> Editor<K> {
                 // camera knows where it is, and "I added a box and nothing
                 // happened" is not a bug report anyone should have to file.
                 if self.doc.len() == 1 {
-                    self.camera.fit(&self.doc.visible_bounds());
+                    self.camera.fit(&self.doc.visible_bounds(), self.aspect());
                 }
                 Ok(format!("added {name}"))
             }

@@ -185,6 +185,20 @@ web: web-scene
 	wasm-bindgen --target web --no-typescript --out-dir $(WASM_OUT) \
 	    target/$(WASM_TARGET)/release/w3d_web.wasm
 	$(call optimise,$(WASM_OUT)/w3d_web_bg.wasm)
+	@$(MAKE) --no-print-directory web-modeller
+
+## The modeller, which is what `web/index.html` opens: the same crate with the
+## desktop's interface in it, as a module of its own so that the viewer and its
+## worker do not download one. See `web/src/modeller.rs`. A target directory of
+## its own, or each build would undo the other's dependencies.
+.PHONY: web-modeller
+web-modeller:
+	rustup target add $(WASM_TARGET)
+	$(CARGO) build -p w3d-web --release --features modeller --target $(WASM_TARGET) \
+	    --target-dir target/modeller
+	wasm-bindgen --target web --no-typescript --out-dir $(WASM_OUT)/modeller \
+	    --out-name w3d_modeller target/modeller/$(WASM_TARGET)/release/w3d_web.wasm
+	$(call optimise,$(WASM_OUT)/modeller/w3d_modeller_bg.wasm)
 	@$(MAKE) --no-print-directory web-notice
 
 ## The second entry in the build matrix: the same crate, compiled to a module
@@ -449,6 +463,7 @@ freecad-check:
 ## to be dispatched to: without it `browser.mjs` still runs and still asserts,
 ## but what it asserts is that the build is missing.
 web-test: web-both
+	node web/test/modeller.mjs
 	node web/test/browser.mjs
 
 .PHONY: xarch

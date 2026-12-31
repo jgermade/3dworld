@@ -6,7 +6,6 @@
 //! pan with their middle and zoom with the distance between them.
 
 use w3d_core::kernel::GeometryKernel;
-use winit::event::TouchPhase;
 
 use crate::editor::{Button, Editor, Input, Reaction};
 
@@ -16,6 +15,14 @@ pub struct Held {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -32,14 +39,14 @@ impl Fingers {
     pub fn event<K: GeometryKernel + Default>(
         &mut self,
         editor: &mut Editor<K>,
-        phase: TouchPhase,
+        phase: Phase,
         id: u64,
         (x, y): (f64, f64),
         held: Held,
         on_card: bool,
     ) -> Reaction {
         match phase {
-            TouchPhase::Started => {
+            Phase::Started => {
                 if on_card || self.down.len() == 2 {
                     return Reaction::Nothing;
                 }
@@ -68,7 +75,7 @@ impl Fingers {
                 });
                 Reaction::Redraw
             }
-            TouchPhase::Moved => {
+            Phase::Moved => {
                 let before = self.span();
                 let Some(finger) = self.down.iter_mut().find(|(i, _)| *i == id) else {
                     return Reaction::Nothing;
@@ -90,13 +97,13 @@ impl Fingers {
                     _ => editor.input(Input::Move { x, y }),
                 }
             }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
+            Phase::Ended | Phase::Cancelled => {
                 let before = self.down.len();
                 self.down.retain(|(i, _)| *i != id);
                 if self.down.len() == before {
                     return Reaction::Nothing;
                 }
-                let reaction = if self.pinched || phase == TouchPhase::Cancelled {
+                let reaction = if self.pinched || phase == Phase::Cancelled {
                     editor.cancel_drag();
                     Reaction::Redraw
                 } else {
@@ -135,7 +142,7 @@ mod tests {
         e
     }
 
-    use TouchPhase::{Ended, Moved, Started};
+    use Phase::{Ended, Moved, Started};
 
     #[test]
     fn one_finger_orbits_and_with_shift_locked_it_pans() {

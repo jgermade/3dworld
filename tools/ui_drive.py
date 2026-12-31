@@ -222,7 +222,13 @@ class Ui:
         self.find("Button", name)
 
     def find_name_field(self):
-        return next(n for r, n, _, _ in self.widgets() if r == "TextInput")
+        # A frame after the status bar has said what was made: see `find`.
+        for _ in range(12):
+            for r, n, _, _ in self.widgets():
+                if r == "TextInput":
+                    return n
+            self.frames(1)
+        raise Refused("nothing is selected that has a name")
 
     def vector(self, what, xyz):
         # The kernel measures a squashed sphere to about half a percent.

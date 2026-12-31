@@ -1421,6 +1421,12 @@ impl<K: GeometryKernel> Document<K> {
 
     // ---- history ------------------------------------------------------
 
+    /// A number that is another after every edit, undo and redo: the document is
+    /// as it was saved while this is what it was then.
+    pub fn changes(&self) -> u64 {
+        self.history.changes()
+    }
+
     pub fn undo(&mut self) -> Option<&'static str> {
         self.history.undo(&mut self.nodes)
     }
