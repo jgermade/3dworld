@@ -59,7 +59,7 @@ class Ui:
         # `--save-as` names the file, so that Ctrl+S has somewhere to write: a
         # display with no desktop on it has no file dialogue to ask with.
         self.app = self._start([binary, "--ui-map", self.map, "--save-as", os.path.abspath(document), *more])
-        self._until(lambda: os.path.exists(self.map), "a first frame", 30)
+        self._until(lambda: os.path.exists(self.map), "a first frame", 120)
         window = self._x("search", "--sync", "--onlyvisible", "--name", "^3dworld$").split()[0]
         self._x("windowmove", window, "0", "0", "windowsize", window, str(WIDTH), str(HEIGHT))
         self._x("windowactivate", "--sync", window)

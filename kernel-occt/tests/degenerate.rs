@@ -7,9 +7,7 @@
 //! never crashing, panicking, or corrupting memory.
 
 use w3d_core::Document;
-use w3d_core::kernel::{
-    BooleanOp, Facets, GeometryKernel, Mat4, Mesh, Profile, Quality, Tolerance, Vec3,
-};
+use w3d_core::kernel::{BooleanOp, Facets, GeometryKernel, Mat4, Mesh, Quality, Tolerance, Vec3};
 use w3d_kernel_occt::OcctKernel;
 
 #[test]
