@@ -92,6 +92,19 @@ def show(ui, piece):
     raise Refused(f"{piece} is not in the list")
 
 
+def press(ui, piece):
+    """By where it is: its copy has the same name in the list of parts."""
+    for _ in range(4):
+        ui.click_at(LIST_X, rows(ui)[piece])
+        ui.frames(2)
+        if ui.status() == piece:
+            return
+        # A row at the edge of the list is half under it.
+        ui.wheel(-1, LIST_X, max(rows(ui).values()) - 40)
+        show(ui, piece)
+    raise Refused(f"{piece} cannot be pressed")
+
+
 def main():
     binary, model, out = sys.argv[1:4]
     display = sys.argv[4] if len(sys.argv) > 4 else ":87"
@@ -115,8 +128,7 @@ def main():
         table = []
         for piece in reversed(pieces):
             show(ui, piece)
-            # By where it is: its copy has the same name in the list of parts.
-            ui.click_at(LIST_X, rows(ui)[piece])
+            press(ui, piece)
             table.append((piece, *(read(ui, piece) or (None, None, None))))
         table.reverse()
         ui.click("Colour by how far off")

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use w3d_kernel::{Aabb, Mesh, SketchPlane, Vec3};
+use w3d_kernel::{Aabb, Mat4, Mesh, SketchPlane, Vec3};
 
 /// One closed line, in the two directions of the plane it lies on.
 pub type Loop = Vec<(f64, f64)>;
@@ -110,6 +110,14 @@ pub(crate) fn nearest_on([a, b, c]: [Vec3; 3], p: Vec3) -> Vec3 {
     a + ab * (vb * all) + ac * (vc * all)
 }
 
+/// Whether a line from a point goes through a triangle.
+fn crosses([a, b, c]: [Vec3; 3], from: Vec3, way: Vec3) -> bool {
+    let side = |p: Vec3, q: Vec3| way.dot((p - from).cross(q - from)) >= 0.0;
+    let all = [side(a, b), side(b, c), side(c, a)];
+    let facing = (b - a).cross(c - a);
+    all[0] == all[1] && all[1] == all[2] && (a - from).dot(facing) * way.dot(facing) > 0.0
+}
+
 impl Piece {
     pub fn new(name: impl Into<String>, points: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
         let corners = |t: &[u32; 3]| t.map(|i| points[i as usize]);
@@ -175,6 +183,12 @@ impl Piece {
         Self::new(self.name, points, self.triangles)
     }
 
+    #[must_use]
+    pub fn moved(self, m: &Mat4) -> Self {
+        let points = self.points.iter().map(|p| m.transform_point(*p)).collect();
+        Self::new(self.name, points, self.triangles)
+    }
+
     pub fn corners(&self, triangle: usize) -> [Vec3; 3] {
         self.triangles[triangle].map(|i| self.points[i as usize])
     }
@@ -189,6 +203,37 @@ impl Piece {
             a.dot(b.cross(c))
         };
         (0..self.triangles.len()).map(six).sum::<f64>() / 6.0
+    }
+
+    /// Whether a point is in it, and further than that from its surface.
+    pub fn holds(&self, p: Vec3, deep: f64) -> bool {
+        // A direction that is along nothing that anybody draws.
+        let way = Vec3::new(0.5377, 0.2718, 0.7982);
+        let mut through = 0;
+        let mut left = vec![0];
+        while let Some(i) = left.pop() {
+            let Some((around, inside)) = self.tree.boxes.get(i) else {
+                continue;
+            };
+            let (mut from, mut to) = (0.0, f64::INFINITY);
+            for axis in 0..3 {
+                let at = |v: Vec3| (v.axis(axis) - p.axis(axis)) / way.axis(axis);
+                from = f64::max(from, at(around.min));
+                to = f64::min(to, at(around.max));
+            }
+            if from > to {
+                continue;
+            }
+            match *inside {
+                Inside::Two(second) => left.extend([second, i + 1]),
+                Inside::These(a, b) => {
+                    for &t in &self.tree.order[a..b] {
+                        through += usize::from(crosses(self.corners(t as usize), p, way));
+                    }
+                }
+            }
+        }
+        through % 2 == 1 && !self.is_near(p, deep)
     }
 
     /// Whether any of it is so near a point, which is quicker to say than where.

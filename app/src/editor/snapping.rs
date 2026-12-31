@@ -83,7 +83,7 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     /// Where in the view a place is, in pixels, and how far ahead of the eye.
-    fn seen_at(&self, p: Vec3) -> Option<((f64, f64), f64)> {
+    pub(super) fn seen_at(&self, p: Vec3) -> Option<((f64, f64), f64)> {
         let (width, height) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let eye = self.camera.eye();
         let forward = (self.camera.target - eye).normalize(0.0)?;
@@ -124,6 +124,7 @@ impl<K: GeometryKernel> Editor<K> {
             || self.jointing.is_some()
             || self.armouring.is_some()
             || self.lining.is_some()
+            || self.fitting.is_some()
         {
             return Vec::new();
         }

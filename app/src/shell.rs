@@ -597,6 +597,7 @@ fn map_key(key: &Key, modifiers: ModifiersState) -> Option<Command> {
             ("n", false, _) => Some(Command::StartSections),
             ("e", false, _) => Some(Command::Sculpt),
             ("x", false, _) => Some(Command::ToggleSymmetry),
+            ("t", false, _) => Some(Command::StartFitting),
             ("j", false, _) => Some(Command::StartJoint),
             ("a", false, _) => Some(Command::StartArmour),
             ("g", false, _) => Some(Command::StartLine),
@@ -712,6 +713,9 @@ impl<K: GeometryKernel + Default + 'static> Live<K> {
     fn frame(&mut self) {
         self.collect_pick();
         self.editor.attend();
+        if self.editor.attend_fitting() {
+            self.window.request_redraw();
+        }
 
         let failures = self.scene.sync(
             &self.gpu.device,
@@ -1177,6 +1181,48 @@ fn chrome<K: GeometryKernel + Default>(
             .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
     }
 
+    // 4.66. Where parts go on each other.
+    let right = editor.camera_right().unwrap_or(w3d_core::kernel::Vec3::X);
+    for mark in editor.fit_marks() {
+        let edge = mark.at + right * mark.radius;
+        let (Some(at), Some(edge)) = (project_3d(mark.at), project_3d(edge)) else {
+            continue;
+        };
+        let wide = (edge - at).length().max(7.0);
+        // Said as well as drawn, for who cannot see it.
+        let around = egui::Rect::from_center_size(at, egui::Vec2::splat(wide * 2.0));
+        let id = egui::Id::new(("w3d_fit", &mark.part, at.x.to_bits(), at.y.to_bits()));
+        let kind = if mark.hollow { "Hollow" } else { "Ball" };
+        root.interact(around, id, egui::Sense::hover())
+            .widget_info(|| {
+                let name = format!("{kind} of {}", mark.part);
+                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name)
+            });
+        let color = if mark.hollow {
+            egui::Color32::WHITE
+        } else {
+            ui::MARK
+        };
+        if mark.chosen || mark.over {
+            root.painter()
+                .circle_filled(at, wide, color.gamma_multiply(0.35));
+        }
+        let thick = if mark.chosen || mark.over { 3.5 } else { 1.8 };
+        root.painter()
+            .circle_stroke(at, wide, egui::Stroke::new(thick, color));
+        if mark.hollow {
+            root.painter()
+                .circle_stroke(at, wide * 0.6, egui::Stroke::new(1.2, color));
+        }
+    }
+    if let Some((from, (x, y))) = editor.fit_line()
+        && let Some(from) = project_3d(from)
+    {
+        let to = egui::pos2(x as f32, y as f32) / root.ctx().pixels_per_point();
+        root.painter()
+            .line_segment([from, to], egui::Stroke::new(2.5, ui::MARK));
+    }
+
     // 4.7. The ball joint that is being placed, over the parts it is inside.
     for (i, ring) in editor.joint_rings().iter().enumerate() {
         let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
@@ -1419,6 +1465,7 @@ fn chrome<K: GeometryKernel + Default>(
         || editor.jointing().is_some()
         || editor.armouring().is_some()
         || editor.lining().is_some()
+        || editor.fitting().is_some()
     {
         // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {

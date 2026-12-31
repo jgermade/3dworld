@@ -845,6 +845,13 @@ impl<K: GeometryKernel> Document<K> {
         let before = self.node(id)?.clone();
         let body = self.kernel.transform(before.body, m)?;
         let body = self.track(body);
+        // It looks the same from where it went: a finger that is bent is not
+        // worked out again.
+        if m.is_rigid(self.tolerance.linear)
+            && let Some(mesh) = self.meshes.get(&before.body.raw())
+        {
+            self.meshes.insert(body.raw(), mesh.moved(m));
+        }
         let after = Node {
             body,
             shape: before.shape.clone().map(|s| Box::new(s.moved(m))),

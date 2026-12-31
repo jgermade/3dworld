@@ -2241,6 +2241,27 @@ fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     } else if let Some(turn) = numbers(ui, "Turn by", Vec3::ZERO, -360.0..=360.0) {
         execute_command(editor, Command::RotateBy(turn));
     }
+    let hinges = editor.document().closed(&editor.selection());
+    if let Some((many, share)) = hinges.filter(|(many, _)| *many > 1) {
+        let kept = ui.id().with("w3d_close");
+        let now = share * 100.0;
+        let mut at = ui.data(|d| d.get_temp(kept)).unwrap_or(now);
+        ui.spacing_mut().slider_width = 170.0;
+        let slider = egui::Slider::new(&mut at, 0.0..=100.0)
+            .custom_formatter(|v, _| format!("{v:.0} %"))
+            .text("Close");
+        let slid = ui
+            .add(slider)
+            .on_hover_text(format!("All {many} hinges that hang from here, together"));
+        if slid.dragged() {
+            ui.data_mut(|d| d.insert_temp(kept, at));
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(kept));
+            if (at - now).abs() > 1.0e-6 {
+                execute_command(editor, Command::CloseLimb(at / 100.0));
+            }
+        }
+    }
     let about = editor.pivot_name();
     ui.horizontal(|ui| {
         ui.label(muted("About"));
@@ -2369,6 +2390,20 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         ui.label(muted("Choose how thick it is, and put it on"));
         return;
     }
+    if let Some(fitting) = editor.fitting() {
+        ui.label(muted(if fitting.has_first() {
+            "Press where it goes, or drag it there · Esc: another part"
+        } else {
+            "Press a ball or a hollow of the part to bring · Beside it: turn the view"
+        }));
+        if fitting.left() > 0 {
+            ui.label(muted(format!("{} parts to look at", fitting.left())));
+        }
+        if action(ui, CHECK, "Done", "").clicked() {
+            execute_command(editor, Command::EndFitting);
+        }
+        return;
+    }
     if editor.lining().is_some() {
         ui.label(muted(
             "Drag on a part: cut a line · Beside it, or with Ctrl: turn the view",
@@ -2420,6 +2455,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         }
         upright(ui);
         line_action(ui, editor);
+        if editor.document().len() > 1 && action(ui, JOINT, "Put together", "T").clicked() {
+            execute_command(editor, Command::StartFitting);
+        }
         return;
     }
 

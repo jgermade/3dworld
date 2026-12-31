@@ -235,9 +235,49 @@ impl Closing<'_> {
     }
 }
 
+/// Leaves out what is there twice, facing both ways: it has nothing in it.
+fn without_flaps(triangles: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    let from_least = |[a, b, c]: [u32; 3]| {
+        if a < b && a < c {
+            [a, b, c]
+        } else if b < c {
+            [b, c, a]
+        } else {
+            [c, a, b]
+        }
+    };
+    let mut many: HashMap<[u32; 3], i32> = HashMap::new();
+    for t in &triangles {
+        *many.entry(from_least(*t)).or_default() += 1;
+    }
+    let mut out = triangles;
+    out.retain(|t| {
+        // Those the other way are taken from them, and never the reverse.
+        let [a, b, c] = from_least(*t);
+        let back = many.get(&[a, c, b]).copied().unwrap_or(0);
+        let Some(left) = many.get_mut(&[a, b, c]).filter(|n| **n > back) else {
+            return false;
+        };
+        *left -= 1;
+        true
+    });
+    out
+}
+
 /// Gives each sheet of a surface that touches itself points of its own, and says
 /// which are in one place with another. `None` when it does not close.
 fn part(points: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>) -> Option<Vec<bool>> {
+    let mut fixed = vec![false; points.len()];
+    while !parted(points, triangles, &mut fixed)? {}
+    Some(fixed)
+}
+
+/// Does what it can in one go, and says whether that was all.
+fn parted(
+    points: &mut Vec<Vec3>,
+    triangles: &mut Vec<[u32; 3]>,
+    fixed: &mut Vec<bool>,
+) -> Option<bool> {
     let mut sides: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for (i, t) in triangles.iter().enumerate() {
         for k in 0..3 {
@@ -260,20 +300,29 @@ fn part(points: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>) -> Option<Vec<boo
             let to = points[far.unwrap_or(a) as usize] - p;
             to - along * to.dot(along)
         };
+        if let ([t], [o]) = (&ours[..], &theirs[..]) {
+            over.insert((*t, a), *o);
+            continue;
+        }
+        let mut turns = Vec::new();
         for &t in ours {
             let from = out(t);
             // Into the solid from there.
             let inward = from.cross(along);
-            let turn = |o: &usize| {
-                let to = out(*o);
+            for &o in theirs {
+                let to = out(o);
                 let angle = to.dot(inward).atan2(to.dot(from));
-                angle.rem_euclid(core::f64::consts::TAU)
-            };
-            let next = match theirs[..] {
-                [one] => one,
-                _ => *theirs.iter().min_by(|x, y| turn(x).total_cmp(&turn(y)))?,
-            };
-            over.insert((t, a), next);
+                turns.push((angle.rem_euclid(core::f64::consts::TAU), t, o));
+            }
+        }
+        turns.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Each has one, and is had by one.
+        let mut had = HashSet::new();
+        for (_, t, o) in turns {
+            if !had.contains(&o) && !over.contains_key(&(t, a)) {
+                had.insert(o);
+                over.insert((t, a), o);
+            }
         }
     }
     // Round each point from one triangle to the next, and what is left has a
@@ -283,7 +332,6 @@ fn part(points: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>) -> Option<Vec<boo
         t.iter().for_each(|p| at[*p as usize].push(i));
     }
     let was = triangles.to_vec();
-    let mut fixed = vec![false; points.len()];
     for (p, mut left) in at.into_iter().enumerate() {
         let here = u32::try_from(p).ok()?;
         let mut first = true;
@@ -325,11 +373,25 @@ fn part(points: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>) -> Option<Vec<boo
         .filter(|all| all.len() > 1)
         .map(|all| all[0])
         .collect();
+    let mut done = true;
+    let mut cut = HashSet::new();
     for (a, b) in shared {
         let has = |t: &[u32; 3], a, b| (0..3).position(|k| t[k] == a && t[(k + 1) % 3] == b);
         let ours: Vec<usize> = (0..triangles.len())
             .filter(|t| has(&triangles[*t], a, b).is_some())
             .collect();
+        // One that was cut already is not the one that was looked at.
+        let over_it = |t: &usize| {
+            let k = has(&triangles[*t], a, b)?;
+            over.get(&(*t, was.get(*t)?[k])).copied()
+        };
+        let theirs: Vec<Option<usize>> = ours.iter().map(over_it).collect();
+        let all = ours.iter().copied().map(Some).chain(theirs);
+        if all.clone().any(|t| t.is_none_or(|t| cut.contains(&t))) {
+            done = false;
+            continue;
+        }
+        cut.extend(all.flatten());
         for t in ours {
             // Who is over that side was said by the points as they were.
             let k = has(&triangles[t], a, b)?;
@@ -348,7 +410,7 @@ fn part(points: &mut Vec<Vec3>, triangles: &mut Vec<[u32; 3]>) -> Option<Vec<boo
         fixed[a as usize] = true;
         fixed[b as usize] = true;
     }
-    Some(fixed)
+    Some(done)
 }
 
 /// The same surface with fewer triangles, none of it further than that from
@@ -374,7 +436,10 @@ fn fewer(piece: &Piece, near: f64) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
         .map(|t| t.map(|i| which[i as usize]))
         .filter(|[a, b, c]| a != b && b != c && c != a)
         .collect();
-    let mut triangles = triangles;
+    let mut triangles = without_flaps(triangles);
+    if triangles.is_empty() {
+        return None;
+    }
     let fixed = part(&mut points, &mut triangles)?;
     let mut edges: Vec<(u32, u32)> = triangles
         .iter()
@@ -385,7 +450,9 @@ fn fewer(piece: &Piece, near: f64) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
     let mut planes = vec![Planes::default(); points.len()];
     let mut on = vec![Vec::new(); triangles.len()];
     for (p, t) in points.iter().zip(first_of(&triangles, points.len())) {
-        on[t].push(*p);
+        if let Some(t) = t {
+            on[t].push(*p);
+        }
     }
     // What is thin may have a corner at each end and nothing in between. Where
     // corners are close to each other they say enough.
@@ -447,17 +514,18 @@ fn fewer(piece: &Piece, near: f64) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
 }
 
 /// A triangle that each point is of.
-fn first_of(triangles: &[[u32; 3]], points: usize) -> Vec<usize> {
-    let mut out = vec![0; points];
+fn first_of(triangles: &[[u32; 3]], points: usize) -> Vec<Option<usize>> {
+    let mut out = vec![None; points];
     for (i, t) in triangles.iter().enumerate() {
-        t.iter().for_each(|p| out[*p as usize] = i);
+        t.iter().for_each(|p| out[*p as usize] = Some(i));
     }
     out
 }
 
 /// The flat faces of a piece, none of it further than `near` from where it was.
 pub fn facets(piece: &Piece, near: f64) -> Option<Facets> {
-    let (points, triangles) = fewer(piece, near)?;
+    let (points, mut triangles) = fewer(piece, near)?;
+    widen(&points, &mut triangles);
     Some(merged(&points, &triangles))
 }
 
@@ -471,6 +539,57 @@ fn thin(of: [Vec3; 3]) -> bool {
     let long = [(a, b), (b, c), (c, a)].map(|(p, q)| (p - q).length());
     let long = long.into_iter().fold(0.0, f64::max);
     (b - a).cross(c - a).length() <= FLAT * long
+}
+
+/// Takes the point that is on the side of another triangle into it, so that there
+/// is nothing of no width between the two. A spike in the outline of a face is
+/// what comes of it otherwise.
+fn widen(points: &[Vec3], triangles: &mut [[u32; 3]]) {
+    let of = |t: [u32; 3]| t.map(|i| points[i as usize]);
+    let mut beside: HashMap<(u32, u32), usize> = HashMap::new();
+    for (i, t) in triangles.iter().enumerate() {
+        for k in 0..3 {
+            beside.insert((t[k], t[(k + 1) % 3]), i);
+        }
+    }
+    let mut left: Vec<usize> = (0..triangles.len())
+        .filter(|i| thin(of(triangles[*i])))
+        .collect();
+    // One may leave another behind it, along a side with more than one on it.
+    let mut most = left.len() * 8;
+    while let Some(i) = left.pop().filter(|_| most > 0) {
+        most -= 1;
+        let t = triangles[i];
+        let long = |k: &usize| {
+            let [p, q] = [t[*k], t[(k + 1) % 3]].map(|i| points[i as usize]);
+            (p - q).length()
+        };
+        let Some(k) = (0..3).max_by(|a, b| long(a).total_cmp(&long(b))) else {
+            continue;
+        };
+        let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+        let Some(&o) = beside.get(&(b, a)) else {
+            continue;
+        };
+        let far = triangles[o].into_iter().find(|p| *p != a && *p != b);
+        let Some(d) = far.filter(|d| *d != c && !beside.contains_key(&(c, *d))) else {
+            continue;
+        };
+        if beside.contains_key(&(d, c)) {
+            continue;
+        }
+        beside.remove(&(a, b));
+        beside.remove(&(b, a));
+        for (i, new) in [(i, [a, d, c]), (o, [d, b, c])] {
+            triangles[i] = new;
+            for k in 0..3 {
+                beside.insert((new[k], new[(k + 1) % 3]), i);
+            }
+            if thin(of(new)) {
+                left.push(i);
+            }
+        }
+    }
 }
 
 fn merged(points: &[Vec3], triangles: &[[u32; 3]]) -> Facets {
@@ -648,6 +767,33 @@ mod tests {
         }
     }
 
+    /// Two blocks that share a side of three stretches, and are joined at both
+    /// ends of it: a ring round a slot with no width.
+    #[test]
+    fn what_touches_itself_and_is_joined_beside_that_still_closes() {
+        let one = Vec3::new(1.0, 1.0, 3.0);
+        let two = [Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0)].map(|at| block(at, one, 3));
+        // A cap on both ends, out of the same squares, and without what it is on.
+        let caps = [-1.0, 3.0].map(|z| block(Vec3::new(0.0, 0.0, z), Vec3::new(2.0, 2.0, 1.0), 6));
+        let whole = piece(two.into_iter().chain(caps));
+        let middle = |t: &[u32; 3]| {
+            let sum = t
+                .iter()
+                .fold(Vec3::ZERO, |a, i| a + whole.points[*i as usize]);
+            [sum.x, sum.y, sum.z].map(|v| (v * 1000.0).round() as i64)
+        };
+        let mut many = HashMap::new();
+        for t in &whole.triangles {
+            *many.entry(middle(t)).or_insert(0) += 1;
+        }
+        let kept = whole.triangles.iter().filter(|t| many[&middle(t)] == 1);
+        let kept = Piece::new("", whole.points.clone(), kept.copied().collect());
+        let size = kept.volume();
+        assert!((size - 14.0).abs() < 1.0e-9, "{size}");
+        let all = facets(&kept, 0.01).unwrap();
+        all.validate().unwrap();
+    }
+
     /// Thinner than what a copy may be off by from side to side, and a hundred
     /// times as tall: it is not flattened.
     #[test]
@@ -656,6 +802,15 @@ mod tests {
         let copy = facets(&piece([fin]), 0.01).unwrap();
         let top = copy.points.iter().map(|p| p.z).fold(0.0, f64::max);
         assert!(top > 0.98, "{top}");
+    }
+
+    #[test]
+    fn a_flap_with_nothing_in_it_is_left_out() {
+        let (points, mut triangles) = block(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 2);
+        let [a, b, c] = triangles[0];
+        triangles.extend([[a, b, c], [a, c, b]]);
+        let all = facets(&Piece::new("", points, triangles), 0.01).unwrap();
+        assert_eq!(all.faces.len(), 6);
     }
 
     #[test]

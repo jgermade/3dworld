@@ -332,6 +332,20 @@ pub struct FaceMetrics {
 }
 
 impl Mesh {
+    /// The same after something only turned and moved it ([`Mat4::is_rigid`]).
+    #[must_use]
+    pub fn moved(&self, m: &Mat4) -> Self {
+        let big = |p: &[f32; 3]| Vec3::new(p[0].into(), p[1].into(), p[2].into());
+        let place = |p: &[f32; 3]| m.transform_point(big(p)).to_f32();
+        let way = |p: &[f32; 3]| m.transform_vector(big(p)).to_f32();
+        Self {
+            positions: self.positions.iter().map(place).collect(),
+            normals: self.normals.iter().map(way).collect(),
+            line_positions: self.line_positions.iter().map(place).collect(),
+            ..self.clone()
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }

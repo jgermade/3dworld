@@ -12,11 +12,13 @@ mod bench;
 pub mod document;
 pub mod face;
 pub mod facets;
+pub mod fitting;
 pub mod fold;
 pub mod history;
 pub mod joint;
 pub mod line;
 pub mod reference;
+pub mod round;
 pub mod sections;
 pub mod snap;
 

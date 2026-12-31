@@ -20,6 +20,7 @@ use w3d_render::{Camera, Pick};
 use w3d_core::sections::Sections;
 
 mod armouring;
+mod fitting;
 mod jointing;
 mod lining;
 mod referring;
@@ -27,6 +28,7 @@ mod sculpt;
 mod snapping;
 mod symmetry;
 pub use armouring::Armouring;
+pub use fitting::{FitMark, Fitting};
 pub use jointing::{JointKind, Jointing};
 pub use lining::Lining;
 pub use referring::{FIRST_PIECE, Measured, Referred, Referring};
@@ -92,6 +94,11 @@ pub enum Command {
     StartLine,
     SetLineWidth(f64),
     EndLine,
+    /// Parts put on one another where they fit, until it is ended.
+    StartFitting,
+    EndFitting,
+    /// Every hinge at and under what is selected, from none of the way to all.
+    CloseLimb(f64),
     StartJoint,
     SetJoint(BallJoint),
     SetJointKind(JointKind),
@@ -383,6 +390,7 @@ pub struct Editor<K: GeometryKernel> {
     joint_kind: JointKind,
     armouring: Option<Armouring>,
     lining: Option<Lining>,
+    fitting: Option<Fitting>,
     referring: Option<Referring>,
     snapping: Snapping,
     symmetry: bool,
@@ -431,6 +439,7 @@ impl<K: GeometryKernel> Editor<K> {
             joint_kind: JointKind::default(),
             armouring: None,
             lining: None,
+            fitting: None,
             referring: None,
             snapping: Snapping::default(),
             symmetry: false,
@@ -510,6 +519,7 @@ impl<K: GeometryKernel> Editor<K> {
         let busy = self.sections.is_some()
             || self.sketch_state.active
             || self.lining.is_some()
+            || self.fitting.is_some()
             || self.jointing.is_some()
             || self.armouring.is_some();
         let hit = pick.hit().filter(|_| !busy);
@@ -711,7 +721,10 @@ impl<K: GeometryKernel> Editor<K> {
                     return Reaction::Redraw;
                 }
                 if button == Button::Left
-                    && (self.grab_ball(&drag) || self.start_line(&drag) || self.grab_point(&drag))
+                    && (self.grab_fit(&drag)
+                        || self.grab_ball(&drag)
+                        || self.start_line(&drag)
+                        || self.grab_point(&drag))
                 {
                     self.drag = Some(drag);
                     return Reaction::Redraw;
@@ -729,12 +742,14 @@ impl<K: GeometryKernel> Editor<K> {
                         self.hover_shape(x, y);
                         return Reaction::Redraw;
                     }
+                    self.hover_fit(x, y);
                     if self.lining.is_some() || self.jointing.is_some() {
                         self.hover_line(x, y);
                         self.hover_ball(x, y);
                     }
                     if self.sketch_state.active
                         || self.lining.is_some()
+                        || self.fitting.is_some()
                         || self.jointing.is_some()
                         || self.armouring.is_some()
                     {
@@ -795,7 +810,11 @@ impl<K: GeometryKernel> Editor<K> {
                     return Reaction::Redraw;
                 }
                 let (start, moved, now) = (drag.start, drag.moved, (x, y));
-                if self.drag_ball(start, now) || self.draw_line(x, y) || self.carry_to(x, y) {
+                if self.drag_fit(x, y)
+                    || self.drag_ball(start, now)
+                    || self.draw_line(x, y)
+                    || self.carry_to(x, y)
+                {
                     return Reaction::Redraw;
                 }
                 if !moved {
@@ -831,8 +850,11 @@ impl<K: GeometryKernel> Editor<K> {
             Input::Up { button } => {
                 // A face dragged in the viewport is applied here, once, however
                 // many frames the drag took.
-                let stroked =
-                    self.end_stroke() | self.drop_ball() | self.end_line() | self.drop_point();
+                let stroked = self.end_stroke()
+                    | self.drop_fit()
+                    | self.drop_ball()
+                    | self.end_line()
+                    | self.drop_point();
                 let pulled = self.on_both_sides(Self::commit_pending_pull);
                 let Some(drag) = self.drag.take() else {
                     return if pulled {
@@ -848,6 +870,7 @@ impl<K: GeometryKernel> Editor<K> {
                 if self.sections.is_some()
                     || self.jointing.is_some()
                     || self.lining.is_some()
+                    || self.fitting.is_some()
                     || self.armouring.is_some()
                 {
                     return Reaction::Nothing;
@@ -1269,6 +1292,19 @@ impl<K: GeometryKernel> Editor<K> {
                 self.lining = None;
                 Ok(String::from("done drawing"))
             }
+            Command::StartFitting => self.start_fitting(),
+            Command::EndFitting => {
+                self.fitting = None;
+                Ok(String::from("done putting together"))
+            }
+            Command::CloseLimb(share) => {
+                let ids = self.selection();
+                let share = share.clamp(0.0, 1.0);
+                self.doc
+                    .close(&ids, share)
+                    .map(|()| format!("closed {:.0} %", share * 100.0))
+                    .map_err(|e| e.to_string())
+            }
             Command::StartJoint => self.start_jointing(),
             Command::SetJoint(joint) => match &mut self.jointing {
                 Some(made) => {
@@ -1448,6 +1484,10 @@ impl<K: GeometryKernel> Editor<K> {
                     Ok(String::from("joint given up"))
                 } else if self.armouring.take().is_some() {
                     Ok(String::from("armour given up"))
+                } else if self.fitting.as_ref().is_some_and(Fitting::has_first) {
+                    self.start_fitting()
+                } else if self.fitting.take().is_some() {
+                    Ok(String::from("done putting together"))
                 } else if self.lining.take().is_some() {
                     Ok(String::from("done drawing"))
                 } else if self.sections.take().is_some() {
@@ -2506,6 +2546,12 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     /// The ray under a pixel: where it starts and which way it goes.
+    /// Across the view, to the right.
+    pub fn camera_right(&self) -> Option<Vec3> {
+        let forward = (self.camera.target - self.camera.eye()).normalize(0.0)?;
+        forward.cross(Vec3::Z).normalize(0.0)
+    }
+
     fn ray_at(&self, x: f64, y: f64) -> Option<(Vec3, Vec3)> {
         let (width, height) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         if width <= 0.0 || height <= 0.0 {
