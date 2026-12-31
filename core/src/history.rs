@@ -25,8 +25,8 @@ pub(crate) enum Edit {
     },
     Replace {
         id: NodeId,
-        before: Node,
-        after: Node,
+        before: Box<Node>,
+        after: Box<Node>,
     },
 }
 
@@ -41,7 +41,7 @@ impl Edit {
             }
             Self::Replace { id, before, .. } => {
                 if let Some(slot) = nodes.get_mut(*id) {
-                    *slot = before.clone();
+                    slot.clone_from(before);
                 }
             }
         }
@@ -57,7 +57,7 @@ impl Edit {
             }
             Self::Replace { id, after, .. } => {
                 if let Some(slot) = nodes.get_mut(*id) {
-                    *slot = after.clone();
+                    slot.clone_from(after);
                 }
             }
         }

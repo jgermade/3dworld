@@ -110,12 +110,16 @@ pub(crate) fn nearest_on([a, b, c]: [Vec3; 3], p: Vec3) -> Vec3 {
     a + ab * (vb * all) + ac * (vc * all)
 }
 
-/// Whether a line from a point goes through a triangle.
-fn crosses([a, b, c]: [Vec3; 3], from: Vec3, way: Vec3) -> bool {
+/// How far along a line from a point goes through a triangle, if it does.
+fn crossed([a, b, c]: [Vec3; 3], from: Vec3, way: Vec3) -> Option<f64> {
     let side = |p: Vec3, q: Vec3| way.dot((p - from).cross(q - from)) >= 0.0;
     let all = [side(a, b), side(b, c), side(c, a)];
+    if all[0] != all[1] || all[1] != all[2] {
+        return None;
+    }
     let facing = (b - a).cross(c - a);
-    all[0] == all[1] && all[1] == all[2] && (a - from).dot(facing) * way.dot(facing) > 0.0
+    let far = (a - from).dot(facing) / way.dot(facing);
+    (far > 0.0).then_some(far)
 }
 
 impl Piece {
@@ -210,16 +214,46 @@ impl Piece {
         // A direction that is along nothing that anybody draws.
         let way = Vec3::new(0.5377, 0.2718, 0.7982);
         let mut through = 0;
+        self.along(p, way, f64::INFINITY, |_| {
+            through += 1;
+            f64::INFINITY
+        });
+        through % 2 == 1 && !self.is_near(p, deep)
+    }
+
+    /// How far it is from a point to the surface that way, if it is no further
+    /// than that: `way` being one long.
+    pub fn hit(&self, from: Vec3, way: Vec3, within: f64) -> Option<f64> {
+        let mut near = None;
+        self.along(from, way, within, |far| {
+            let best = near.map_or(far, |n: f64| n.min(far));
+            near = Some(best);
+            best
+        });
+        near
+    }
+
+    /// Every triangle that way, until as far as each of them says.
+    fn along(&self, p: Vec3, way: Vec3, within: f64, mut met: impl FnMut(f64) -> f64) {
+        let mut within = within;
         let mut left = vec![0];
         while let Some(i) = left.pop() {
             let Some((around, inside)) = self.tree.boxes.get(i) else {
                 continue;
             };
-            let (mut from, mut to) = (0.0, f64::INFINITY);
+            let (mut from, mut to) = (0.0, within);
             for axis in 0..3 {
+                if way.axis(axis) == 0.0 {
+                    if p.axis(axis) < around.min.axis(axis) || p.axis(axis) > around.max.axis(axis)
+                    {
+                        to = -1.0;
+                    }
+                    continue;
+                }
                 let at = |v: Vec3| (v.axis(axis) - p.axis(axis)) / way.axis(axis);
-                from = f64::max(from, at(around.min));
-                to = f64::min(to, at(around.max));
+                let (a, b) = (at(around.min), at(around.max));
+                from = f64::max(from, a.min(b));
+                to = f64::min(to, a.max(b));
             }
             if from > to {
                 continue;
@@ -228,12 +262,14 @@ impl Piece {
                 Inside::Two(second) => left.extend([second, i + 1]),
                 Inside::These(a, b) => {
                     for &t in &self.tree.order[a..b] {
-                        through += usize::from(crosses(self.corners(t as usize), p, way));
+                        let far = crossed(self.corners(t as usize), p, way);
+                        if let Some(far) = far.filter(|f| *f <= within) {
+                            within = met(far);
+                        }
                     }
                 }
             }
         }
-        through % 2 == 1 && !self.is_near(p, deep)
     }
 
     /// Whether any of it is so near a point, which is quicker to say than where.

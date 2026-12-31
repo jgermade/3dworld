@@ -288,6 +288,13 @@ struct JointEntry {
     /// Of a hinge: how far it closes, in degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folds: Option<f64>,
+    /// And how far the other way.
+    #[serde(default, skip_serializing_if = "is_nought")]
+    back: f64,
+}
+
+fn is_nought(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// `#rrggbb` and nothing else.
@@ -385,6 +392,7 @@ pub fn save_with_options<K: GeometryKernel>(
                     z,
                     pose,
                     folds: j.folds,
+                    back: j.back,
                 }
             }),
             shape: node.shape.as_deref().map(ShapeEntry::new),
@@ -568,6 +576,7 @@ pub fn load_with_metadata<K: GeometryKernel>(
                         z,
                         pose,
                         folds: j.folds,
+                        back: j.back,
                     };
                     if entry.geometry.is_some() || !joint.is_sound() {
                         return Err(FormatError::Malformed(format!(

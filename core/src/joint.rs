@@ -23,6 +23,8 @@ pub struct Joint {
     pub pose: Vec3,
     /// A hinge: it turns about X alone, from straight to this many degrees.
     pub folds: Option<f64>,
+    /// How many degrees a hinge goes the other way from straight.
+    pub back: f64,
 }
 
 impl Joint {
@@ -33,6 +35,7 @@ impl Joint {
             z: Vec3::Z,
             pose: Vec3::ZERO,
             folds: None,
+            back: 0.0,
         }
     }
 
@@ -43,7 +46,13 @@ impl Joint {
             .iter()
             .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
         let folds = self.folds.is_none_or(|f| f.is_finite() && f > 0.0);
-        numbers && folds && self.x.cross(self.z).length() > 0.0
+        let back = self.back.is_finite() && self.back >= 0.0;
+        numbers && folds && back && self.x.cross(self.z).length() > 0.0
+    }
+
+    /// Whether it is one that closes, as a finger does: from straight, one way.
+    pub fn closes(&self) -> bool {
+        self.folds.is_some() && self.back == 0.0
     }
 
     fn rest(&self) -> Mat4 {
@@ -60,9 +69,9 @@ impl Joint {
     /// the limb there from where it is.
     /// A hinge goes as near to it as it can.
     pub fn posed(&self, pose: Vec3) -> (Self, Mat4) {
-        let pose = self
-            .folds
-            .map_or(pose, |most| Vec3::new(pose.x.clamp(0.0, most), 0.0, 0.0));
+        let pose = self.folds.map_or(pose, |most| {
+            Vec3::new(pose.x.clamp(-self.back, most), 0.0, 0.0)
+        });
         let turn = self
             .rest()
             .mul(&rotation(pose))
@@ -121,6 +130,7 @@ impl Joint {
             z,
             pose,
             folds: self.folds,
+            back: self.back,
         }
     }
 }

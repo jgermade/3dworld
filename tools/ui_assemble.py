@@ -4,9 +4,21 @@
 
 PLAN has a line for each part to bring, as `hollow of piece 33 > ball of piece 3
 @ 2`: what is dragged, where it is let go, and, of several there that are alike,
-which one from the left (or, with `down`, from the top) as seen from above. `close piece 3 80` afterwards presses
-that part, selects the whole of it and slides *Close* so far. It writes
-`assembled.w3d` and a picture of each stage.
+which one from the left (or, with `down`, from the top) as it is seen; what is
+dragged may say which as well. Among them, in their order:
+
+    view Bottom               looks from there
+    faces 940 760 > 645 535   drags the part at one point of the window onto the
+                              one at the other, to where their faces fit
+    round                     turns the last one round
+
+And after all of them:
+
+    bend piece 3 limb Twist 180           slides that joint there
+    bend piece 3 limb Fold 20 in -40 90   the same of one that goes so far
+    close piece 3 limb 80                 slides *Close* of the whole of it
+
+It writes `assembled.w3d` and a picture of each stage.
 """
 
 import os
@@ -19,7 +31,7 @@ from ui_replica import picture
 
 def marks(ui, name, down=False):
     """Where that is, from the left or from the top; there may be several."""
-    kind, part = re.fullmatch(r"((?:ball|hollow)(?: pins)?) of (.+)", name).groups()
+    kind, part = re.fullmatch(r"([a-z ]+?) of (.+)", name).groups()
     wanted = f"{kind.capitalize()} of {part}"
     found = [box for _, n, _, box in ui.widgets() if n == wanted]
     middles = [((x0 + x1) / 2, (y0 + y1) / 2) for x0, y0, x1, y1 in found]
@@ -72,6 +84,29 @@ def close(ui, limb, share):
     picture(ui, "closed.png")
 
 
+def chosen(ui, limb):
+    """Presses it in the list, which may be longer than its card."""
+    ui.wheel(-60, 120, 700)
+    for _ in range(80):
+        row = next((b for r, n, _, b in ui.widgets() if r == "Button" and n == limb), None)
+        if row and 340 < row[1] and row[3] < 890:
+            return ui.click_at((row[0] + row[2]) / 2, (row[1] + row[3]) / 2)
+        ui.wheel(2, 120, 700)
+    raise Refused(f"{limb} is not in the list")
+
+
+def bend(ui, limb, name, degrees, least=-180, most=180):
+    chosen(ui, limb)
+    value, (x0, y0, x1, y1) = next(
+        (v, b) for r, n, v, b in ui.widgets() if r == "Slider" and n == name
+    )
+    y, begin, end = (y0 + y1) / 2, x0 + 8, x0 + 162
+    degrees = min(max(degrees, least), most)
+    at = lambda d: begin + (end - begin) * (d - least) / (most - least)
+    drag(ui, (at(float(value or 0)), y), (at(degrees), y))
+    print(limb, ui.status(), flush=True)
+
+
 def main():
     binary, document, out, plan = sys.argv[1:5]
     display = sys.argv[5] if len(sys.argv) > 5 else ":87"
@@ -87,14 +122,34 @@ def main():
         settled(ui)
         picture(ui, "fits.png")
         for line in lines:
-            joined = re.fullmatch(r"(.+?) > (.+?)(?: @ (\d+)( down)?)?", line)
+            if view := re.fullmatch(r"view (.+)", line):
+                other = {"Back": "Front", "Left": "Right", "Bottom": "Top"}.get(view[1])
+                ui.click(other or view[1], hold=["ctrl"] if other else [])
+                ui.key("f")
+                ui.frames(4)
+                continue
+            if line == "round":
+                ui.click("Turn round")
+                print(ui.status(), flush=True)
+                settled(ui)
+                continue
+            if faces := re.fullmatch(r"faces (\d+) (\d+) > (\d+) (\d+)", line):
+                x0, y0, x1, y1 = map(int, faces.groups())
+                picture(ui, "before-faces.png")
+                drag(ui, (x0, y0), (x1, y1))
+                print(ui.status(), flush=True)
+                if "is held on" not in ui.status():
+                    raise Refused(line)
+                settled(ui)
+                continue
+            joined = re.fullmatch(r"(.+?)(?: @ (\d+)( down)?)? > (.+?)(?: @ (\d+)( down)?)?", line)
             if not joined:
                 continue
-            ours, theirs, which, down = joined.groups()
-            first, there = marks(ui, ours), marks(ui, theirs, bool(down))
+            ours, mine, over, theirs, which, down = joined.groups()
+            first, there = marks(ui, ours, bool(over)), marks(ui, theirs, bool(down))
             if not first or not there:
                 raise Refused(f"{line}: {len(first)} and {len(there)} of them")
-            drag(ui, first[0], there[int(which or 1) - 1])
+            drag(ui, first[int(mine or 1) - 1], there[int(which or 1) - 1])
             print(ui.status(), flush=True)
             if "could not" in ui.status():
                 raise Refused(line)
@@ -103,6 +158,8 @@ def main():
         ui.click("Done")
         ui.click("3D")
         for line in lines:
+            if bent := re.fullmatch(r"bend (.+) (\w+) (-?\d+)(?: in (-?\d+) (\d+))?", line):
+                bend(ui, bent[1], bent[2], *(int(v) for v in bent.groups()[2:] if v))
             closed = re.fullmatch(r"close (.+) (\d+)", line)
             if closed:
                 close(ui, closed[1], int(closed[2]))

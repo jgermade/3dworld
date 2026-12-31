@@ -97,6 +97,8 @@ pub enum Command {
     /// Parts put on one another where they fit, until it is ended.
     StartFitting,
     EndFitting,
+    /// What was put together last, the other way round.
+    TurnRound,
     /// Every hinge at and under what is selected, from none of the way to all.
     CloseLimb(f64),
     StartJoint,
@@ -216,6 +218,9 @@ pub enum ViewDirection {
     Top,
     Front,
     Right,
+    Bottom,
+    Back,
+    Left,
     Iso,
 }
 
@@ -611,6 +616,21 @@ impl<K: GeometryKernel> Editor<K> {
                 self.camera.yaw = 0.0;
                 self.camera.pitch = 0.0;
                 self.status = String::from("view: right");
+            }
+            ViewDirection::Bottom => {
+                self.camera.yaw = -std::f64::consts::FRAC_PI_2;
+                self.camera.pitch = 1e-4 - std::f64::consts::FRAC_PI_2;
+                self.status = String::from("view: bottom");
+            }
+            ViewDirection::Back => {
+                self.camera.yaw = std::f64::consts::FRAC_PI_2;
+                self.camera.pitch = 0.0;
+                self.status = String::from("view: back");
+            }
+            ViewDirection::Left => {
+                self.camera.yaw = std::f64::consts::PI;
+                self.camera.pitch = 0.0;
+                self.status = String::from("view: left");
             }
             ViewDirection::Iso => {
                 self.camera.yaw = -std::f64::consts::FRAC_PI_4;
@@ -1293,6 +1313,7 @@ impl<K: GeometryKernel> Editor<K> {
                 Ok(String::from("done drawing"))
             }
             Command::StartFitting => self.start_fitting(),
+            Command::TurnRound => self.turn_round(),
             Command::EndFitting => {
                 self.fitting = None;
                 Ok(String::from("done putting together"))
@@ -3512,6 +3533,9 @@ mod tests {
             (e.camera().eye() - e.camera().target) * (1.0 / e.camera().distance)
         };
         assert!(from(ViewDirection::Top).z > 0.99);
+        assert!(from(ViewDirection::Bottom).z < -0.99);
+        assert!(from(ViewDirection::Back).y > 0.99);
+        assert!(from(ViewDirection::Left).x < -0.99);
         assert!(from(ViewDirection::Front).y < -0.99);
         assert!(from(ViewDirection::Right).x > 0.99);
         let iso = from(ViewDirection::Iso);

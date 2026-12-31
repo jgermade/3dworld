@@ -4,8 +4,10 @@
 use super::{Drag, Editor};
 use std::collections::HashMap;
 use w3d_core::NodeId;
-use w3d_core::fitting::{Seat, folding, placed, seats};
-use w3d_core::kernel::{Body, GeometryKernel, Vec3};
+use w3d_core::fitting::{Hold, How, Placed, Seat, placed, seats, ways};
+use w3d_core::joint::Joint;
+use w3d_core::kernel::{Body, GeometryKernel, Mat4, Vec3};
+use w3d_core::nest::{back, nested};
 use w3d_core::reference::Piece;
 
 /// A place on a part.
@@ -17,10 +19,26 @@ pub struct Fitting {
     /// The part that is to go somewhere.
     first: Option<Place>,
     over: Option<Place>,
+    /// The part that is dragged by itself, to where its faces fit.
+    whole: Option<NodeId>,
     /// Pressed, and where the pointer is.
     held: Option<(f64, f64)>,
     /// How many parts have still to be looked at.
     left: usize,
+    /// What was put together last, which may go there another way as well.
+    last: Option<Last>,
+}
+
+/// A part that was put on another.
+#[derive(Clone, Debug)]
+struct Last {
+    ours: Place,
+    theirs: Place,
+    limb: NodeId,
+    /// Every way that it goes there, from how it was put, once they were asked for;
+    /// and which of them it is.
+    ways: Vec<Placed>,
+    way: usize,
 }
 
 impl Fitting {
@@ -42,8 +60,10 @@ pub struct FitMark {
     pub radius: f64,
     pub chosen: bool,
     pub over: bool,
-    /// Two pins it folds on, and not a ball.
-    pub pins: bool,
+    /// What it is: a ball, a peg, two pins.
+    pub kind: &'static str,
+    /// Between two pins, that way and so far apart.
+    pub pins: Option<(Vec3, f64)>,
     /// Where a part goes in, and not what goes in it.
     pub hollow: bool,
 }
@@ -54,6 +74,15 @@ const NEAR: f64 = 16.0;
 impl<K: GeometryKernel> Editor<K> {
     pub fn fitting(&self) -> Option<&Fitting> {
         self.fitting.as_ref()
+    }
+
+    /// Whether what was put together last can be turned round: not if it was taken
+    /// back.
+    pub fn can_turn_round(&self) -> bool {
+        let last = self.fitting.as_ref().and_then(|f| f.last.as_ref());
+        last.is_some_and(|l| {
+            self.doc.parent_of(l.ours.0) == Some(l.limb) && self.doc.parent_of(l.limb).is_some()
+        })
     }
 
     pub(super) fn start_fitting(&mut self) -> Result<String, String> {
@@ -70,7 +99,7 @@ impl<K: GeometryKernel> Editor<K> {
             left: self.seen().len(),
             ..Fitting::default()
         });
-        Ok(String::from("press a part by a ball or a hollow of it"))
+        Ok(String::from("press a part by where it goes on another"))
     }
 
     /// Looks at one more part, and says whether there are more. Asked every
@@ -112,7 +141,6 @@ impl<K: GeometryKernel> Editor<K> {
             .nodes()
             .filter_map(|(_, n)| n.joint.map(|j| j.at))
             .collect();
-        let taken = |s: &Seat| joints.iter().any(|j| (*j - s.at).length() < s.radius * 0.2);
         let mut all = Vec::new();
         for id in self.seen() {
             let Some(found) = self
@@ -124,17 +152,47 @@ impl<K: GeometryKernel> Editor<K> {
                 continue;
             };
             let whole = self.doc.whole_of(id);
-            let free = found.iter().enumerate().filter(|(_, s)| !taken(s));
-            all.extend(free.map(|(i, s)| ((id, i), whole, *s)));
+            all.extend(found.iter().enumerate().map(|(i, s)| ((id, i), whole, *s)));
         }
-        let first = fitting.first.and_then(|p| Some((p, self.seat(p)?)));
-        let goes = |(place, whole, seat): &(Place, NodeId, Seat)| match first {
-            Some((p, _)) if p == *place => true,
-            Some((p, s)) => self.doc.whole_of(p.0) != *whole && s.fits(seat),
-            None => all.iter().any(|(_, w, s)| w != whole && s.fits(seat)),
+        type There = (Place, NodeId, Seat);
+        let straight =
+            |a: &There, b: &There| a.0.0 != b.0.0 && a.2.goes(&b.2) == Some(How::Straight);
+        // Something is made only for what nothing here was made for.
+        let made_for: Vec<bool> = all
+            .iter()
+            .map(|a| all.iter().any(|b| straight(a, b)))
+            .collect();
+        let taken = |a: &There| {
+            joints.iter().any(|j| a.2.is_taken(*j))
+                || all
+                    .iter()
+                    .any(|b| a.1 == b.1 && a.2.is_taken(b.2.at) && straight(a, b))
         };
-        let open = all.iter().filter(|s| goes(s));
-        open.map(|(place, _, seat)| (*place, *seat)).collect()
+        let free: Vec<(There, bool)> = all
+            .iter()
+            .zip(&made_for)
+            .filter(|(a, _)| !taken(a))
+            .map(|(a, made)| (*a, *made))
+            .collect();
+        let goes = |(a, a_made): &(There, bool), (b, b_made): &(There, bool)| {
+            a.1 != b.1
+                && match a.2.goes(&b.2) {
+                    Some(How::Straight) => true,
+                    Some(How::With(_)) => !a_made && !b_made,
+                    None => false,
+                }
+        };
+        let first = fitting
+            .first
+            .and_then(|p| free.iter().find(|(a, _)| a.0 == p));
+        let shown = |a: &(There, bool)| match first {
+            Some(f) => a.0.0 == f.0.0 || goes(f, a),
+            None => free.iter().any(|b| goes(a, b)),
+        };
+        free.iter()
+            .filter(|a| shown(a))
+            .map(|((place, _, seat), _)| (*place, *seat))
+            .collect()
     }
 
     pub fn fit_marks(&self) -> Vec<FitMark> {
@@ -149,7 +207,11 @@ impl<K: GeometryKernel> Editor<K> {
                 radius: seat.radius,
                 chosen: fitting.first == Some(place),
                 over: fitting.over == Some(place),
-                pins: seat.hinge.is_some(),
+                kind: seat.kind(),
+                pins: match seat.hold {
+                    Hold::Pins(p) => Some((p.axis, p.apart)),
+                    _ => None,
+                },
                 hollow: seat.hollow,
             })
             .collect()
@@ -158,7 +220,11 @@ impl<K: GeometryKernel> Editor<K> {
     /// From what is dragged to the pointer.
     pub fn fit_line(&self) -> Option<(Vec3, (f64, f64))> {
         let fitting = self.fitting.as_ref()?;
-        Some((self.seat(fitting.first?)?.at, fitting.held?))
+        let from = match fitting.whole {
+            Some(id) => self.doc.bounds(id).ok()?.center(),
+            None => self.seat(fitting.first?)?.at,
+        };
+        Some((from, fitting.held?))
     }
 
     fn seat_under(&self, x: f64, y: f64) -> Option<Place> {
@@ -190,12 +256,19 @@ impl<K: GeometryKernel> Editor<K> {
         if self.fitting.is_none() {
             return false;
         }
-        self.hover_fit(drag.start.0, drag.start.1);
+        let (x, y) = drag.start;
+        self.hover_fit(x, y);
+        let part = self.find_closest_face(x, y).map(|(id, _)| id);
         let Some(fitting) = &mut self.fitting else {
             return false;
         };
         let Some(over) = fitting.over else {
-            return false;
+            if fitting.first.is_some() || part.is_none() {
+                return false;
+            }
+            fitting.whole = part;
+            fitting.held = Some(drag.start);
+            return true;
         };
         fitting.held = Some(drag.start);
         if fitting.first.is_none() {
@@ -222,8 +295,19 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(fitting) = &mut self.fitting else {
             return false;
         };
-        if fitting.held.take().is_none() {
+        let Some((x, y)) = fitting.held.take() else {
             return false;
+        };
+        if let Some(part) = fitting.whole.take() {
+            let on = self.find_closest_face(x, y).map(|(id, _)| id);
+            self.status = match on.filter(|on| self.doc.whole_of(*on) != self.doc.whole_of(part)) {
+                Some(on) => match self.nest(part, on) {
+                    Ok(said) => said,
+                    Err(why) => format!("could not put them together: {why}"),
+                },
+                None => String::from("drag it onto the part that its faces go on"),
+            };
+            return true;
         }
         match (fitting.first, fitting.over) {
             (Some(first), Some(over)) if first != over => {
@@ -278,38 +362,151 @@ impl<K: GeometryKernel> Editor<K> {
         out
     }
 
+    /// Takes a part to where its faces go on those of another.
+    fn nest(&mut self, part: NodeId, on: NodeId) -> Result<String, String> {
+        let mut fixed = |id| self.doc.fixed(id).map_err(|e| e.to_string());
+        let (mine, its) = (fixed(part)?, fixed(on)?);
+        let m = nested(&mine, &its)
+            .ok_or_else(|| String::from("their faces do not say where one goes on the other"))?;
+        if let Some(fitting) = &mut self.fitting {
+            fitting.last = None;
+        }
+        let put = Placed {
+            m,
+            joint: None,
+            made: None,
+        };
+        self.put_there(part, on, &put)?;
+        // What was turned has its places elsewhere, and is looked at again.
+        self.doc.settle(part).map_err(|e| e.to_string())?;
+        let (a, b) = (self.name_of(part), self.name_of(on));
+        Ok(format!("{a} is held on {b}, by their faces"))
+    }
+
+    /// Turns what was put together last to the next way that it goes there.
+    pub(super) fn turn_round(&mut self) -> Result<String, String> {
+        let gone = || String::from("nothing was put together just now");
+        let last = self.fitting.as_mut().and_then(|f| f.last.take());
+        let mut last = last.ok_or_else(gone)?;
+        if last.ways.is_empty() {
+            let (Some(ours), Some(theirs)) = (self.seat(last.ours), self.seat(last.theirs)) else {
+                return Err(gone());
+            };
+            let joint = self.doc.node(last.limb).map_err(|_| gone())?.joint;
+            let mut fixed = |id| self.doc.fixed(id).map_err(|e| e.to_string());
+            let (mine, its) = (fixed(last.ours.0)?, fixed(last.theirs.0)?);
+            last.ways = ways(&ours, &mine, &theirs, &its, joint);
+        }
+        let next = (last.way + 1) % last.ways.len();
+        let put = Placed {
+            m: last.ways[next].m.mul(&back(&last.ways[last.way].m)),
+            ..last.ways[next].clone()
+        };
+        let was = self.bodies_of(last.limb);
+        self.doc
+            .put_round(last.limb, &put)
+            .map_err(|e| e.to_string())?;
+        self.known_moved(was, &put.m);
+        last.way = next;
+        let of = last.ways.len();
+        let name = self.name_of(last.ours.0);
+        if let Some(fitting) = &mut self.fitting {
+            fitting.last = Some(last);
+        }
+        let said = format!("{name} turned round: {} of the {of} ways it goes", next + 1);
+        Ok(
+            match put.joint.filter(Joint::closes).and_then(|j| j.folds) {
+                Some(most) => format!("{said}, folds {most:.0}°"),
+                None => said,
+            },
+        )
+    }
+
+    fn bodies_of(&self, id: NodeId) -> Vec<(NodeId, Body)> {
+        let all = self.doc.bodies_under(&[id]).into_iter();
+        all.filter_map(|id| Some((id, self.doc.node(id).ok()?.body)))
+            .collect()
+    }
+
+    /// What was found on solids that went somewhere went with them.
+    fn known_moved(&mut self, was: Vec<(NodeId, Body)>, m: &Mat4) {
+        for (id, was) in was {
+            let now = self.doc.node(id).map(|n| n.body);
+            if let (Ok(now), Some(fitting)) = (now, &mut self.fitting)
+                && let Some(found) = fitting.known.get(&was)
+            {
+                let moved = found.iter().map(|s| s.moved(m)).collect();
+                fitting.known.insert(now, moved);
+            }
+        }
+    }
+
+    /// Does it, and has what was known of the part go with it. Gives back what was
+    /// made to go between.
+    fn put_there(
+        &mut self,
+        part: NodeId,
+        on: NodeId,
+        put: &Placed,
+    ) -> Result<Option<NodeId>, String> {
+        let inside = self.held_in(part);
+        let was = self.bodies_of(self.doc.whole_of(part));
+        let (_, made) = self
+            .doc
+            .put_on(part, on, &inside, put)
+            .map_err(|e| e.to_string())?;
+        self.known_moved(was, &put.m);
+        // Nothing else goes on what was made for these two.
+        if let Some(body) = made.and_then(|id| Some(self.doc.node(id).ok()?.body))
+            && let Some(fitting) = &mut self.fitting
+        {
+            fitting.known.insert(body, Vec::new());
+        }
+        Ok(made)
+    }
+
     fn put_together(&mut self, first: Place, over: Place) -> Result<String, String> {
         let none = || String::from("one of them is not there any more");
         let ours = self.seat(first).ok_or_else(none)?;
         let theirs = self.seat(over).ok_or_else(none)?;
-        let (m, mut joint) = placed(&ours, &theirs);
-        if ours.hinge.is_some() {
-            let mut piece = |id| {
-                let mesh = self.doc.mesh(id).map_err(|e| e.to_string())?;
-                Ok::<_, String>(Piece::of_mesh(mesh))
-            };
-            let (mine, its) = (piece(first.0)?, piece(over.0)?);
-            joint = folding(joint, &mine.moved(&m), &its, &theirs);
+        let how = ours
+            .goes(&theirs)
+            .ok_or_else(|| String::from("one does not go on the other"))?;
+        // With what is fixed to each: it is in the way as well.
+        let mut fixed = |id| self.doc.fixed(id).map_err(|e| e.to_string());
+        let (mine, its) = (fixed(first.0)?, fixed(over.0)?);
+        let mut put = placed(&ours, &mine, &theirs, &its, how);
+        let limb = self.doc.parent_of(over.0);
+        let before = limb.and_then(|l| self.doc.node(l).ok()?.joint);
+        if let Some(before) = before {
+            put = put.folding_as(&before, &ours, mine, &theirs, &its);
         }
-        let inside = self.held_in(first.0);
-        let was = self.doc.node(first.0).map(|n| n.body);
-        self.doc
-            .put_on(first.0, over.0, &inside, &m, joint)
-            .map_err(|e| e.to_string())?;
-        // What it has is where it was, moved with it.
-        if let (Ok(was), Ok(now), Some(fitting)) = (
-            was,
-            self.doc.node(first.0).map(|n| n.body),
-            &mut self.fitting,
-        ) && let Some(found) = fitting.known.get(&was)
-        {
-            let moved = found.iter().map(|s| s.moved(&m)).collect();
-            fitting.known.insert(now, moved);
+        let made = self.put_there(first.0, over.0, &put)?;
+        let once = matches!(theirs.hold, Hold::Pins(p) if !p.in_line());
+        let limb = self
+            .doc
+            .parent_of(first.0)
+            .filter(|_| made.is_none() && !once);
+        if let Some(fitting) = &mut self.fitting {
+            fitting.last = limb.map(|limb| Last {
+                ours: first,
+                theirs: over,
+                limb,
+                ways: Vec::new(),
+                way: 0,
+            });
         }
         let (a, b) = (self.name_of(first.0), self.name_of(over.0));
-        Ok(match joint.folds {
-            Some(most) => format!("{a} folds on {b}, {most:.0}°"),
-            None => format!("{a} turns on {b}"),
+        let does = match put.joint {
+            Some(joint) if joint.closes() => {
+                format!("folds on {b}, {:.0}°", joint.folds.unwrap_or_default())
+            }
+            Some(_) => format!("turns on {b}"),
+            None => format!("is held on {b}"),
+        };
+        Ok(match made {
+            Some(id) => format!("{a} {does}, with {} made to go between", self.name_of(id)),
+            None => format!("{a} {does}"),
         })
     }
 }

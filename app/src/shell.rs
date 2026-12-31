@@ -1192,15 +1192,9 @@ fn chrome<K: GeometryKernel + Default>(
         // Said as well as drawn, for who cannot see it.
         let around = egui::Rect::from_center_size(at, egui::Vec2::splat(wide * 2.0));
         let id = egui::Id::new(("w3d_fit", &mark.part, at.x.to_bits(), at.y.to_bits()));
-        let kind = match (mark.hollow, mark.pins) {
-            (false, false) => "Ball",
-            (true, false) => "Hollow",
-            (false, true) => "Ball pins",
-            (true, true) => "Hollow pins",
-        };
         root.interact(around, id, egui::Sense::hover())
             .widget_info(|| {
-                let name = format!("{kind} of {}", mark.part);
+                let name = format!("{} of {}", mark.kind, mark.part);
                 egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name)
             });
         let color = if mark.hollow {
@@ -1218,6 +1212,13 @@ fn chrome<K: GeometryKernel + Default>(
         if mark.hollow {
             root.painter()
                 .circle_stroke(at, wide * 0.6, egui::Stroke::new(1.2, color));
+        }
+        if let Some((axis, apart)) = mark.pins {
+            let ends = [apart / 2.0, -apart / 2.0].map(|k| project_3d(mark.at + axis * k));
+            if let [Some(a), Some(b)] = ends {
+                root.painter()
+                    .line_segment([a, b], egui::Stroke::new(1.2, color));
+            }
         }
     }
     if let Some((from, (x, y))) = editor.fit_line()

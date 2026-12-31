@@ -895,12 +895,23 @@ fn top_bar<K: GeometryKernel + Default>(
                 }
             }
             upright(ui);
-            for (view, name) in [
-                (ViewDirection::Front, "Front"),
-                (ViewDirection::Right, "Right"),
-                (ViewDirection::Top, "Top"),
-                (ViewDirection::Iso, "3D"),
-            ] {
+            // From the other side while Ctrl is down.
+            let views = if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                [
+                    (ViewDirection::Back, "Back"),
+                    (ViewDirection::Left, "Left"),
+                    (ViewDirection::Bottom, "Bottom"),
+                    (ViewDirection::Iso, "3D"),
+                ]
+            } else {
+                [
+                    (ViewDirection::Front, "Front"),
+                    (ViewDirection::Right, "Right"),
+                    (ViewDirection::Top, "Top"),
+                    (ViewDirection::Iso, "3D"),
+                ]
+            };
+            for (view, name) in views {
                 let galley = ui.painter().layout_no_wrap(
                     name.to_owned(),
                     egui::FontId::proportional(12.5),
@@ -914,7 +925,9 @@ fn top_bar<K: GeometryKernel + Default>(
                     ink,
                 );
                 if response
-                    .on_hover_text(format!("Look from: {name}"))
+                    .on_hover_text(format!(
+                        "Look from: {name}. With Ctrl, from the other side."
+                    ))
                     .clicked()
                 {
                     execute_command(editor, Command::SetView(view));
@@ -2220,7 +2233,7 @@ fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         let kept = ui.id().with("w3d_fold");
         let mut at = ui.data(|d| d.get_temp(kept)).unwrap_or(joint.pose.x);
         ui.spacing_mut().slider_width = 170.0;
-        let slider = egui::Slider::new(&mut at, 0.0..=most)
+        let slider = egui::Slider::new(&mut at, -joint.back..=most)
             .custom_formatter(|v, _| format!("{v:.0}°"))
             .text("Fold");
         let slid = ui.add(slider);
@@ -2237,6 +2250,27 @@ fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         // that can be read, changed, and put back.
         if let Some(pose) = numbers(ui, "Bend", joint.pose, -360.0..=360.0) {
             execute_command(editor, Command::Pose(pose));
+        }
+        // The same three, to be done without a number.
+        ui.spacing_mut().slider_width = 170.0;
+        for (axis, name) in ["Raise", "Swing", "Twist"].into_iter().enumerate() {
+            let kept = ui.id().with(("w3d_bend", axis));
+            let was = joint.pose.axis(axis);
+            let mut at = ui.data(|d| d.get_temp(kept)).unwrap_or(was);
+            let slider = egui::Slider::new(&mut at, -180.0..=180.0)
+                .custom_formatter(|v, _| format!("{v:.0}°"))
+                .text(name);
+            let slid = ui.add(slider);
+            if slid.dragged() {
+                ui.data_mut(|d| d.insert_temp(kept, at));
+            } else {
+                ui.data_mut(|d| d.remove::<f64>(kept));
+                if slid.drag_stopped() && (at - was).abs() > 1.0e-9 {
+                    let mut to = [joint.pose.x, joint.pose.y, joint.pose.z];
+                    to[axis] = at;
+                    execute_command(editor, Command::Pose(Vec3::new(to[0], to[1], to[2])));
+                }
+            }
         }
     } else if let Some(turn) = numbers(ui, "Turn by", Vec3::ZERO, -360.0..=360.0) {
         execute_command(editor, Command::RotateBy(turn));
@@ -2394,10 +2428,14 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         ui.label(muted(if fitting.has_first() {
             "Press where it goes, or drag it there · Esc: another part"
         } else {
-            "Press a ball or a hollow of the part to bring · Beside it: turn the view"
+            "Drag from a mark to where it goes, or a part onto another by its faces · Beside them: turn the view"
         }));
         if fitting.left() > 0 {
             ui.label(muted(format!("{} parts to look at", fitting.left())));
+        }
+        if editor.can_turn_round() && action(ui, MIRROR, "Turn round", "").clicked() {
+            execute_command(editor, Command::TurnRound);
+            return;
         }
         if action(ui, CHECK, "Done", "").clicked() {
             execute_command(editor, Command::EndFitting);
@@ -3012,6 +3050,33 @@ mod tests {
         assert_eq!(pose(&harness), Vec3::new(90.0, 45.0, 0.0));
         click(&mut harness, "Straighten");
         assert_eq!(pose(&harness), Vec3::ZERO);
+
+        // And with no number: dragged to its end, it is half a turn.
+        let slider = |h: &Harness<'_, Bench<FakeKernel>>| {
+            let all: Vec<_> = h.get_all_by_label("Twist").map(|n| n.rect()).collect();
+            all.into_iter()
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap()
+        };
+        let track = slider(&harness);
+        let from = egui::pos2(track.left() + 85.0, track.center().y);
+        let to = egui::pos2(track.left() + 200.0, from.y);
+        harness.event(egui::Event::PointerMoved(from));
+        harness.run();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.event(button(from, true));
+        harness.run();
+        harness.event(egui::Event::PointerMoved(to));
+        harness.run();
+        assert_eq!(pose(&harness), Vec3::ZERO, "not before it is let go");
+        harness.event(button(to, false));
+        harness.run();
+        assert_eq!(pose(&harness), Vec3::new(0.0, 0.0, 180.0));
     }
 
     /// The browser's and the default desktop build's backend, through the

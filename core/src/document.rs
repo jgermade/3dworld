@@ -646,6 +646,7 @@ impl<K: GeometryKernel> Document<K> {
         if let Some(slot) = self.nodes.get_mut(id) {
             *slot = after.clone();
         }
+        let (before, after) = (Box::new(before), Box::new(after));
         self.history.record(Edit::Replace { id, before, after });
     }
 
@@ -1236,6 +1237,7 @@ impl<K: GeometryKernel> Document<K> {
         if let Some(slot) = self.nodes.get_mut(id) {
             *slot = after.clone();
         }
+        let (before, after) = (Box::new(before), Box::new(after));
         self.history.record(Edit::Replace { id, before, after });
         self.history.commit();
     }
