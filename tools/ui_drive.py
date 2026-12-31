@@ -98,8 +98,11 @@ class Ui:
     # ---- reading ------------------------------------------------------
 
     def frames(self, n=3):
-        """Waits for frames drawn after now."""
-        for _ in range(n):
+        """Waits for frames that saw what was done before now.
+
+        One more than is asked for: what is on screen is written down once a
+        frame is painted, and the next has by then been told what happened."""
+        for _ in range(n + 1):
             was = os.stat(self.map).st_mtime_ns if os.path.exists(self.map) else 0
             self._until(
                 lambda: os.path.exists(self.map) and os.stat(self.map).st_mtime_ns != was,
