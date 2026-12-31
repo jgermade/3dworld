@@ -84,11 +84,15 @@ def names(ui):
 
 def show(ui, piece):
     """Rolls the list until that piece is well inside it."""
+    way, last = -3, None
     for _ in range(80):
         here = rows(ui)
         if piece in here:
             return
-        ui.wheel(-3, LIST_X, max(here.values()) - 40)
+        if list(here) == last:
+            way = -way
+        last = list(here)
+        ui.wheel(way, LIST_X, max(here.values()) - 40)
     raise Refused(f"{piece} is not in the list")
 
 

@@ -1,7 +1,7 @@
 //! A model that something is made like: triangles to look at, cut through and
 //! measure against, and never part of what is made.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use w3d_kernel::{Aabb, Mat4, Mesh, SketchPlane, Vec3};
 
@@ -400,6 +400,52 @@ impl Piece {
     }
 }
 
+/// Fewer flat faces than this are a shape somebody drew, however many sides it has.
+const MANY: usize = 400;
+
+/// To be drawn, what a solid of flat faces is. One with very many, of a triangle
+/// or two each, is a round one said in them, as a copy is: it shades as that, and
+/// has lines only where it turns sharply.
+pub fn eased(mesh: Mesh) -> Mesh {
+    let faces: HashSet<u32> = mesh.face_of_triangle.iter().copied().collect();
+    if faces.len() < MANY || mesh.triangle_count() > faces.len() * 4 {
+        return mesh;
+    }
+    let key = |p: &[f32; 3]| p.map(|v| (v + 0.0).to_bits());
+    let mut ids: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut points = Vec::new();
+    let mut id = |p: &[f32; 3]| {
+        *ids.entry(key(p)).or_insert_with(|| {
+            points.push(Vec3::new(p[0].into(), p[1].into(), p[2].into()));
+            points.len() as u32 - 1
+        })
+    };
+    let own: Vec<u32> = mesh.positions.iter().map(&mut id).collect();
+    let ends: Vec<u32> = mesh.line_positions.iter().map(&mut id).collect();
+    let each = mesh.indices.as_chunks::<3>().0;
+    let triangles = each.iter().map(|t| t.map(|i| own[i as usize])).collect();
+    let mut shown = Piece::new("", points, triangles).shown();
+    let mut sharp: HashSet<[[u32; 3]; 2]> = HashSet::new();
+    for l in shown.line_positions.as_chunks::<2>().0 {
+        let [a, b] = [key(&l[0]), key(&l[1])];
+        sharp.extend([[a, b], [b, a]]);
+    }
+    shown.line_positions.clear();
+    shown.line_indices.clear();
+    shown.face_of_triangle = mesh.face_of_triangle;
+    for (i, l) in mesh.line_indices.as_chunks::<2>().0.iter().enumerate() {
+        let at = l.map(|i| mesh.line_positions[i as usize]);
+        if ends[l[0] as usize] == ends[l[1] as usize] || !sharp.contains(&at.map(|p| key(&p))) {
+            continue;
+        }
+        let n = shown.line_positions.len() as u32;
+        shown.line_indices.extend([n, n + 1]);
+        shown.line_positions.extend(at);
+        shown.edge_of_line.extend(mesh.edge_of_line.get(i));
+    }
+    shown
+}
+
 /// How far off is still as good as the last, in millimetres. Printers with a
 /// 0.4 nozzle are right to about 0.1.
 pub const BANDS: [f64; 4] = [0.02, 0.05, 0.1, 0.25];
@@ -579,5 +625,47 @@ mod tests {
         assert!(same.worst < 1.0e-12);
         let on = a.nearest(Vec3::new(12.0, 5.0, 5.0)).unwrap();
         assert!((on - Vec3::new(10.0, 5.0, 5.0)).length() < 1.0e-12);
+    }
+
+    /// A drum of that many sides, two triangles each and none on its ends, said as
+    /// a kernel says it: a face and its own corners for each triangle.
+    fn drum(sides: u32) -> Mesh {
+        let mut mesh = Mesh::default();
+        let at = |i: u32, z: f32| {
+            let turn = f64::from(i % sides) / f64::from(sides) * core::f64::consts::TAU;
+            [turn.cos() as f32, turn.sin() as f32, z]
+        };
+        for i in 0..sides {
+            let [a, b, c, d] = [at(i, 0.0), at(i + 1, 0.0), at(i + 1, 1.0), at(i, 1.0)];
+            for t in [[a, b, c], [a, c, d]] {
+                for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    let n = mesh.line_positions.len() as u32;
+                    mesh.edge_of_line.push(n / 2);
+                    mesh.line_indices.extend([n, n + 1]);
+                    mesh.line_positions.extend([p, q]);
+                }
+                let n = mesh.positions.len() as u32;
+                mesh.face_of_triangle.push(n / 3);
+                mesh.indices.extend([n, n + 1, n + 2]);
+                mesh.positions.extend(t);
+                mesh.normals.extend([[0.0, 0.0, 1.0]; 3]);
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    fn what_is_round_in_many_flat_faces_is_drawn_round() {
+        let few = drum(24);
+        assert_eq!(eased(few.clone()), few);
+        let many = drum(300);
+        let seen = eased(many.clone());
+        assert_eq!(seen.positions, many.positions);
+        assert_eq!(seen.face_of_triangle, many.face_of_triangle);
+        assert!(seen.line_indices.is_empty() && seen.edge_of_line.is_empty());
+        for (p, n) in seen.positions.iter().zip(&seen.normals) {
+            let out = p[0] * n[0] + p[1] * n[1];
+            assert!(out > 0.999, "{p:?} {n:?}");
+        }
     }
 }

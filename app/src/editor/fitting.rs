@@ -42,6 +42,8 @@ pub struct FitMark {
     pub radius: f64,
     pub chosen: bool,
     pub over: bool,
+    /// Two pins it folds on, and not a ball.
+    pub pins: bool,
     /// Where a part goes in, and not what goes in it.
     pub hollow: bool,
 }
@@ -147,6 +149,7 @@ impl<K: GeometryKernel> Editor<K> {
                 radius: seat.radius,
                 chosen: fitting.first == Some(place),
                 over: fitting.over == Some(place),
+                pins: seat.hinge.is_some(),
                 hollow: seat.hollow,
             })
             .collect()
@@ -237,6 +240,44 @@ impl<K: GeometryKernel> Editor<K> {
         true
     }
 
+    /// The parts that are in no group and that a part which goes with this one
+    /// has wholly inside it, as a pin that was cast into it: they go too.
+    fn held_in(&mut self, id: NodeId) -> Vec<NodeId> {
+        let whole = self.doc.whole_of(id);
+        let ours = self.doc.bodies_under(&[whole]);
+        let mut loose = self.seen();
+        loose.retain(|id| self.doc.whole_of(*id) == *id && *id != whole);
+        let mut out = Vec::new();
+        for holder in ours {
+            let Ok(around) = self.doc.bounds(holder) else {
+                continue;
+            };
+            let within = |b: &w3d_core::kernel::Aabb| {
+                let axis =
+                    |k| b.min.axis(k) >= around.min.axis(k) && b.max.axis(k) <= around.max.axis(k);
+                (0..3).all(axis)
+            };
+            let mut maybe = loose.clone();
+            maybe.retain(|id| !out.contains(id) && self.doc.bounds(*id).is_ok_and(|b| within(&b)));
+            if maybe.is_empty() {
+                continue;
+            }
+            let Ok(solid) = self.doc.mesh(holder).map(Piece::of_mesh) else {
+                continue;
+            };
+            for id in maybe {
+                let Ok(points) = self.doc.mesh(id).map(|m| Piece::of_mesh(m).points) else {
+                    continue;
+                };
+                let step = (points.len() / 24).max(1);
+                if points.iter().step_by(step).all(|p| solid.holds(*p, 0.0)) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
     fn put_together(&mut self, first: Place, over: Place) -> Result<String, String> {
         let none = || String::from("one of them is not there any more");
         let ours = self.seat(first).ok_or_else(none)?;
@@ -250,9 +291,10 @@ impl<K: GeometryKernel> Editor<K> {
             let (mine, its) = (piece(first.0)?, piece(over.0)?);
             joint = folding(joint, &mine.moved(&m), &its, &theirs);
         }
+        let inside = self.held_in(first.0);
         let was = self.doc.node(first.0).map(|n| n.body);
         self.doc
-            .put_on(first.0, over.0, &m, joint)
+            .put_on(first.0, over.0, &inside, &m, joint)
             .map_err(|e| e.to_string())?;
         // What it has is where it was, moved with it.
         if let (Ok(was), Ok(now), Some(fitting)) = (

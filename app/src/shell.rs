@@ -1192,7 +1192,12 @@ fn chrome<K: GeometryKernel + Default>(
         // Said as well as drawn, for who cannot see it.
         let around = egui::Rect::from_center_size(at, egui::Vec2::splat(wide * 2.0));
         let id = egui::Id::new(("w3d_fit", &mark.part, at.x.to_bits(), at.y.to_bits()));
-        let kind = if mark.hollow { "Hollow" } else { "Ball" };
+        let kind = match (mark.hollow, mark.pins) {
+            (false, false) => "Ball",
+            (true, false) => "Hollow",
+            (false, true) => "Ball pins",
+            (true, true) => "Hollow pins",
+        };
         root.interact(around, id, egui::Sense::hover())
             .widget_info(|| {
                 let name = format!("{kind} of {}", mark.part);

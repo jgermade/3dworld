@@ -523,7 +523,18 @@ fn first_of(triangles: &[[u32; 3]], points: usize) -> Vec<Option<usize>> {
 }
 
 /// The flat faces of a piece, none of it further than `near` from where it was.
+/// One that a file has inside out is given the right way round: its balls would
+/// be taken for hollows, and its hollows for balls.
 pub fn facets(piece: &Piece, near: f64) -> Option<Facets> {
+    if piece.volume() < 0.0 {
+        let triangles = piece.triangles.iter().map(|[a, b, c]| [*a, *c, *b]);
+        let turned = Piece::new("", piece.points.clone(), triangles.collect());
+        return facets_of(&turned, near);
+    }
+    facets_of(piece, near)
+}
+
+fn facets_of(piece: &Piece, near: f64) -> Option<Facets> {
     let (points, mut triangles) = fewer(piece, near)?;
     widen(&points, &mut triangles);
     Some(merged(&points, &triangles))
@@ -802,6 +813,21 @@ mod tests {
         let copy = facets(&piece([fin]), 0.01).unwrap();
         let top = copy.points.iter().map(|p| p.z).fold(0.0, f64::max);
         assert!(top > 0.98, "{top}");
+    }
+
+    #[test]
+    fn what_is_inside_out_is_turned() {
+        let (points, triangles) = block(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 2);
+        let triangles = triangles.into_iter().map(|[a, b, c]| [a, c, b]);
+        let piece = Piece::new("", points, triangles.collect());
+        assert!(piece.volume() < 0.0);
+        let all = facets(&piece, 0.01).unwrap();
+        for face in &all.faces {
+            let p = |i: usize| all.points[face[0][i] as usize];
+            let out = (p(1) - p(0)).cross(p(2) - p(1));
+            let from = p(0) - Vec3::new(0.5, 0.5, 0.5);
+            assert!(out.dot(from) > 0.0);
+        }
     }
 
     #[test]

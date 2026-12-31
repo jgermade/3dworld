@@ -36,7 +36,7 @@ const HELD: f64 = 0.12;
 const IN_LINE: f64 = 0.965;
 /// How much smaller than its hollow a ball is made, and how much larger where
 /// it is to be tight.
-const FITS: core::ops::RangeInclusive<f64> = 0.95..=1.06;
+const FITS: core::ops::RangeInclusive<f64> = 0.93..=1.075;
 
 impl Seat {
     /// The same one after its part went somewhere.
@@ -109,7 +109,25 @@ pub fn seats(piece: &Piece) -> Vec<Seat> {
             }),
         });
     }
-    out.extend(left.iter().filter(|r| r.share >= HELD).map(|r| Seat {
+    // Pins are thinner than what goes round them: two sides of a ball that is a
+    // little wide of round are no pins.
+    out.retain(|s: &Seat| {
+        !left.iter().any(|r| {
+            let same = r.hollow == s.hollow && (r.at - s.at).length() < r.radius * 0.2;
+            same && r.share >= HELD && r.radius <= s.radius
+        })
+    });
+    // What goes round pins, or round what they go in, looks like a ball as well,
+    // and is none.
+    let lug = |r: &Round, s: &Seat| {
+        s.hinge.is_some_and(|p| {
+            let to = r.at - s.at;
+            let along = to.dot(p.axis);
+            along.abs() < p.apart + r.radius && (to - p.axis * along).length() < r.radius * 0.5
+        })
+    };
+    left.retain(|r| r.share >= HELD && (r.hollow || !out.iter().any(|s| lug(r, s))));
+    out.extend(left.iter().map(|r| Seat {
         at: r.at,
         radius: r.radius,
         hollow: r.hollow,
@@ -235,14 +253,23 @@ impl<K: GeometryKernel> Document<K> {
     }
 
     /// Takes a part, with all that hangs from it, to where `m` puts it on `on`,
-    /// where it turns about `joint`. Gives back the limb it is now.
-    pub fn put_on(&mut self, part: NodeId, on: NodeId, m: &Mat4, joint: Joint) -> Result<NodeId> {
+    /// where it turns about `joint`, and `inside` it whatever is held in it.
+    /// Gives back the limb it is now.
+    pub fn put_on(
+        &mut self,
+        part: NodeId,
+        on: NodeId,
+        inside: &[NodeId],
+        m: &Mat4,
+        joint: Joint,
+    ) -> Result<NodeId> {
         let (ours, theirs) = (self.whole_of(part), self.whole_of(on));
         if ours == theirs {
             return Err(KernelError::Degenerate("the two are one already").into());
         }
         // Whatever a kernel may refuse comes first.
-        let bodies = self.bodies_under(&[ours]);
+        let mut bodies = self.bodies_under(&[ours]);
+        bodies.extend(self.bodies_under(inside));
         self.begin_transaction("Put together");
         for (i, &id) in bodies.iter().enumerate() {
             if let Err(e) = self.transform(id, m) {
@@ -253,7 +280,12 @@ impl<K: GeometryKernel> Document<K> {
                 return Err(e);
             }
         }
-        let done = self.hung(ours, theirs, on, m, joint);
+        let done = self.hung(ours, theirs, on, m, joint).and_then(|limb| {
+            for id in inside {
+                self.reparent(*id, Some(limb))?;
+            }
+            Ok(limb)
+        });
         self.commit_transaction();
         done
     }
@@ -435,5 +467,61 @@ mod tests {
             .1
             .transform_vector(Vec3::X);
         assert!(tip.z < 0.0, "{tip:?}");
+    }
+
+    fn doc() -> Document<w3d_kernel_fake::FakeKernel> {
+        Document::new(w3d_kernel_fake::FakeKernel::default())
+    }
+
+    #[test]
+    fn a_part_put_on_another_hangs_from_it_and_one_undo_takes_it_off() {
+        let mut doc = doc();
+        let size = Vec3::new(2.0, 2.0, 2.0);
+        let [palm, finger, tip, pin] =
+            ["palm", "finger", "tip", "pin"].map(|n| doc.add_box(n, size).unwrap());
+        let steps = |doc: &mut Document<_>| {
+            let mut n = 0;
+            while doc.undo().is_some() {
+                n += 1;
+            }
+            (0..n).for_each(|_| assert!(doc.redo().is_some()));
+            n
+        };
+        let before = steps(&mut doc);
+        let along = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0));
+        let hinge = |x: f64| Joint {
+            folds: Some(90.0),
+            ..Joint::new(Vec3::new(x, 0.0, 0.0))
+        };
+        let end = doc.put_on(tip, finger, &[], &along, hinge(4.0)).unwrap();
+        let limb = doc
+            .put_on(finger, palm, &[pin], &along, hinge(3.0))
+            .unwrap();
+        assert_eq!(steps(&mut doc), before + 2);
+        assert_eq!(doc.whole_of(tip), doc.whole_of(palm));
+        assert_eq!(doc.parent_of(end), Some(limb));
+        assert_eq!(doc.parent_of(pin), Some(limb));
+        // What hung from it went with it, and so did what was in it.
+        let x = |doc: &Document<_>, id| doc.bounds(id).unwrap().center().x;
+        let from = x(&doc, palm);
+        assert!((x(&doc, tip) - from - 10.0).abs() < 1.0e-9);
+        assert!((x(&doc, pin) - from - 5.0).abs() < 1.0e-9);
+        assert!((doc.node(end).unwrap().joint.unwrap().at.x - 9.0).abs() < 1.0e-9);
+        assert!(doc.put_on(palm, tip, &[], &along, hinge(0.0)).is_err());
+
+        assert_eq!(doc.closed(&[limb]), Some((2, 0.0)));
+        doc.close(&[limb], 0.5).unwrap();
+        assert_eq!(steps(&mut doc), before + 3);
+        let (many, share) = doc.closed(&[limb]).unwrap();
+        assert!(many == 2 && (share - 0.5).abs() < 1.0e-9);
+        // Folded 45 degrees on the palm: its own joint is where that takes it.
+        let far = doc.node(end).unwrap().joint.unwrap().at - Vec3::new(3.0, 0.0, 0.0);
+        assert!((far.length() - 6.0).abs() < 1.0e-9);
+        doc.close(&[limb], 0.0).unwrap();
+        assert!((doc.node(end).unwrap().joint.unwrap().at.x - 9.0).abs() < 1.0e-9);
+        assert!((x(&doc, tip) - from - 10.0).abs() < 1.0e-6);
+        (0..4).for_each(|_| assert!(doc.undo().is_some()));
+        assert_eq!(doc.parent_of(finger), None);
+        assert!((x(&doc, tip) - from).abs() < 1.0e-9);
     }
 }

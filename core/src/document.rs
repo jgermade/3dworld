@@ -8,6 +8,7 @@
 use crate::arena::{Arena, Id};
 use crate::history::{Edit, History};
 use crate::joint::Joint;
+use crate::reference::eased;
 use crate::sections::{Sections, Shape};
 use std::collections::{HashMap, HashSet};
 use w3d_kernel::{
@@ -1576,7 +1577,7 @@ impl<K: GeometryKernel> Document<K> {
                 ..self.quality
             };
             let mesh = self.kernel.tessellate(body, quality)?;
-            self.meshes.insert(body.raw(), mesh);
+            self.meshes.insert(body.raw(), eased(mesh));
         }
         Ok(&self.meshes[&body.raw()])
     }
@@ -1596,7 +1597,7 @@ impl<K: GeometryKernel> Document<K> {
     /// document's quality from the same outlines.
     pub fn know_mesh(&mut self, id: NodeId, mesh: Mesh) -> Result<()> {
         let body = self.node(id)?.body;
-        self.meshes.insert(body.raw(), mesh);
+        self.meshes.insert(body.raw(), eased(mesh));
         Ok(())
     }
 
