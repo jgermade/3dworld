@@ -292,12 +292,17 @@ class Ui:
                 self.number(f"Turn by {axis}", degrees)
                 self.expect("turned")
 
+    def blank_sketch(self):
+        """Corners to be clicked on the floor, which is then seen from above."""
+        self.click("Sketch")
+        self.click("Floor")
+        self.click("Lines")
+        self.expect("click the corners")
+
     @step("sketch")
     def plate(self, name, outline, size, at, colour, turn=(90, 0, 0), **soft):
         """A polygon clicked out in the Top view, extruded, then stood up."""
-        self.click("Top")
-        self.click("Sketch")
-        self.expect("entered 2D sketch mode")
+        self.blank_sketch()
         # Two clicks to learn what a pixel is worth from here, then start over.
         marks = []
         for x, y in ((500, 800), (1100, 300)):
@@ -313,12 +318,13 @@ class Ui:
         us, vs = [u for u, _ in outline], [v for _, v in outline]
         scale = 420 / max(max(us) - min(us), max(vs) - min(vs))
         mid = (max(us) + min(us)) / 2, (max(vs) + min(vs)) / 2
-        self.click("Sketch")
+        self.blank_sketch()
         for u, v in outline:
             self.click_at(800 + (u - mid[0]) * scale, 550 - (v - mid[1]) * scale)
             self.expect("added sketch point")
-        self.click("Make solid")
-        self.expect("added Sketched Solid")
+        self.click("Close")
+        self.click("Done")
+        self.expect("added Sketch ")
         for step in [turn] if isinstance(turn[0], (int, float)) else turn:
             self.turn(step)
         self.finish(name, size, at, colour, **soft)

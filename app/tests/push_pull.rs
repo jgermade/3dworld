@@ -13,7 +13,7 @@
 #![cfg(any(feature = "truck", feature = "occt"))]
 
 use w3d_core::Document;
-use w3d_core::kernel::{Mesh, Vec3};
+use w3d_core::kernel::{Mesh, Profile, Vec3};
 
 #[cfg(feature = "occt")]
 use w3d_kernel_occt::OcctKernel as Kernel;
@@ -51,9 +51,43 @@ fn face_pointing(d: &mut Document<Kernel>, id: w3d_core::NodeId, axis: Vec3) -> 
 }
 
 #[test]
-fn pulling_the_top_of_a_box_makes_a_taller_box() {
+fn pulling_a_side_of_what_was_drawn_changes_the_drawing() {
     let mut d = Document::new(Kernel::default());
     let id = d.add_box("Base", Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    for (axis, by) in [
+        (Vec3::Z, 4.0),
+        (Vec3::Z * -1.0, 2.0),
+        (Vec3::X, -3.0),
+        (Vec3::Y * -1.0, 1.0),
+    ] {
+        let face = face_pointing(&mut d, id, axis);
+        let done = d.push_pull_face(id, face, by).unwrap();
+        assert!(done.is_exact(), "{axis:?}");
+    }
+    let now = d.bounds(id).unwrap();
+    assert!(
+        (now.min - Vec3::new(-5.0, -6.0, -7.0)).length() < 1.0e-2,
+        "{now:?}"
+    );
+    assert!(
+        (now.max - Vec3::new(2.0, 5.0, 9.0)).length() < 1.0e-2,
+        "{now:?}"
+    );
+    let v = volume(d.mesh(id).unwrap());
+    assert!((v - 7.0 * 11.0 * 16.0).abs() < 1.0e-3, "{v}");
+    assert!(d.node(id).unwrap().sketch.is_some());
+}
+
+#[test]
+fn pulling_the_top_of_a_box_makes_a_taller_box() {
+    let mut d = Document::new(Kernel::default());
+    // Not `add_box`: that one knows what it was drawn as, and pulling it only
+    // changes the drawing.
+    let square = Profile::Rectangle {
+        width: 10.0,
+        height: 10.0,
+    };
+    let id = d.add_extrude("Base", &square, 10.0).unwrap();
     let before = d.bounds(id).unwrap();
     let v0 = volume(d.mesh(id).unwrap());
     let top = face_pointing(&mut d, id, Vec3::Z);

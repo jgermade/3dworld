@@ -949,7 +949,11 @@ impl GeometryKernel for TruckKernel {
         // result, and it is returned as a failure rather than as anything a
         // caller could mistake for geometry. The stub this replaced answered
         // every call, which is why the conformance suite passed it.
+        //
+        // Nor is a solid of no faces geometry. A cylinder that touches a box
+        // along a line, taken from it, came back as one.
         built
+            .filter(|solid| solid.boundaries().iter().any(|shell| !shell.is_empty()))
             .map(|solid| self.alloc(solid))
             .ok_or_else(|| KernelError::Failed(format!("{op:?} failed at a tolerance of {t}")))
     }

@@ -54,18 +54,22 @@ impl Shape {
     /// From the document into the shape's own axes; `None` for one that was
     /// flattened, which has no way back.
     pub fn inwards(&self) -> Option<Mat4> {
-        let m = &self.place;
-        let column = |v| m.transform_vector(v);
-        let (x, y, z) = (column(Vec3::X), column(Vec3::Y), column(Vec3::Z));
-        let volume = x.dot(y.cross(z));
-        if volume == 0.0 || !volume.is_finite() {
-            return None;
-        }
-        let rows = [y.cross(z), z.cross(x), x.cross(y)].map(|r| r * (1.0 / volume));
-        let from = m.transform_point(Vec3::ZERO);
-        let [a, b, c] = rows.map(|r| [r.x, r.y, r.z, -r.dot(from)]);
-        Some(Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]))
+        inverse(&self.place)
     }
+}
+
+/// The way back from where `m` takes things; `None` from one that flattens them.
+pub fn inverse(m: &Mat4) -> Option<Mat4> {
+    let column = |v| m.transform_vector(v);
+    let (x, y, z) = (column(Vec3::X), column(Vec3::Y), column(Vec3::Z));
+    let volume = x.dot(y.cross(z));
+    if volume == 0.0 || !volume.is_finite() {
+        return None;
+    }
+    let rows = [y.cross(z), z.cross(x), x.cross(y)].map(|r| r * (1.0 / volume));
+    let from = m.transform_point(Vec3::ZERO);
+    let [a, b, c] = rows.map(|r| [r.x, r.y, r.z, -r.dot(from)]);
+    Some(Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]))
 }
 
 /// One touch of the brush, in the shape's own axes.

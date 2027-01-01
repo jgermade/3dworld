@@ -176,7 +176,8 @@ impl<K: GeometryKernel> Editor<K> {
 
     /// The solid being shaped, which the shape is drawn in place of.
     pub fn shaped(&self) -> Option<NodeId> {
-        self.sections.as_ref().and(self.shaping.of)
+        self.redrawn()
+            .or_else(|| self.sections.as_ref().and(self.shaping.of))
     }
 
     /// The ring of the brush on the surface, for the view to draw.
@@ -194,6 +195,9 @@ impl<K: GeometryKernel> Editor<K> {
 
     /// What is drawn: the shape, and the one that will be opposite it.
     pub fn shape_shown(&self) -> Option<Mesh> {
+        if self.sketching.is_some() {
+            return self.sketch_mesh();
+        }
         let mut mesh = self.shape_mesh()?;
         let sections = self.sections.as_ref()?;
         if self.symmetry && !crosses(sections, &self.shaping.place) {

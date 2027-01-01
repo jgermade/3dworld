@@ -20,7 +20,8 @@ use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
 use crate::editor::{
-    Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, ViewDirection,
+    Armouring, Axis, Command, Editor, Ground, JointKind, Jointing, Kind, Lining, Sketching, Tool,
+    ViewDirection,
 };
 use crate::files::execute_command;
 use crate::scene::{BAND_COLORS, REFERENCE_COLOR};
@@ -34,6 +35,8 @@ const LINE: Color32 = Color32::from_rgb(0x36, 0x36, 0x3a);
 const TEXT: Color32 = Color32::from_rgb(0xee, 0xee, 0xee);
 const MUTED: Color32 = Color32::from_rgb(0xa9, 0xa9, 0xae);
 /// What is selected, here and in the viewport.
+/// What is being drawn when it will be cut away.
+pub const CUT: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
 pub const MARK: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3c);
 
 /// Between the cards, and between them and the window.
@@ -59,6 +62,18 @@ macro_rules! icon {
     };
 }
 
+icon!(
+    SQUARE,
+    [[
+        (2.5, 4.0),
+        (13.5, 4.0),
+        (13.5, 12.0),
+        (2.5, 12.0),
+        (2.5, 4.0)
+    ]],
+    []
+);
+icon!(CIRCLE, [], [(8.0, 8.0, 5.8)]);
 icon!(
     BOX,
     [
@@ -676,6 +691,25 @@ fn action(ui: &mut Ui, icon: Icon, name: &str, keys: &str) -> Response {
     }
 }
 
+/// One of several, of which one is on.
+fn choice(ui: &mut Ui, icon: Icon, name: &str, on: bool) -> Response {
+    let font = egui::FontId::proportional(13.0);
+    let text = ui.painter().layout_no_wrap(name.to_owned(), font, TEXT);
+    let (response, ink) = drawn(ui, vec2(text.size().x + 38.0, 30.0), name, on);
+    let left = response.rect.left_center();
+    icon.paint(
+        ui,
+        Rect::from_center_size(left + vec2(16.0, 0.0), Vec2::splat(15.0)),
+        ink,
+    );
+    ui.painter().galley_with_override_text_color(
+        left + vec2(29.0, -text.size().y / 2.0),
+        text,
+        ink,
+    );
+    response
+}
+
 fn with_keys(name: &str, keys: &str) -> String {
     if keys.is_empty() {
         name.to_owned()
@@ -854,7 +888,7 @@ pub struct Counts {
 
 /// Below this the cards at the sides, the bar between them and what is worked on
 /// do not all fit: a tablet, a phone, half a screen.
-const WIDE: f32 = 1100.0;
+const WIDE: f32 = 1150.0;
 /// And below these there is room for one card and the scene under it.
 const SINGLE: Vec2 = vec2(700.0, 560.0);
 
@@ -1027,14 +1061,14 @@ pub fn cards<K: GeometryKernel + Default>(
     );
     let mut below = room.top;
     if open.add {
-        let (before, drew) = (editor.document().changes(), editor.sketch_state().active);
+        let (before, drew) = (editor.document().changes(), editor.sketching().is_some());
         let card = add_card(ctx, room, editor);
         below = card.bottom() + GAP;
         free.min.x = card.right();
         if room.single {
             free = Rect::from_min_max(pos2(screen.left(), card.bottom()), free.max);
             // It has done what it was out for, and is over what was added.
-            if before != editor.document().changes() || drew != editor.sketch_state().active {
+            if before != editor.document().changes() || drew != editor.sketching().is_some() {
                 open.add = false;
                 ctx.request_repaint();
             }
@@ -1834,6 +1868,25 @@ const AXES: [(&str, Color32); 3] = [
     ("Y", Color32::from_rgb(0x6f, 0xcf, 0x7a)),
     ("Z", Color32::from_rgb(0x6f, 0xa8, 0xf5)),
 ];
+
+/// Like the axis that goes through it, as the views are.
+pub fn ground_colour(ground: Ground) -> Color32 {
+    AXES[match ground {
+        Ground::Side => 0,
+        Ground::Front => 1,
+        Ground::Floor => 2,
+    }]
+    .1
+}
+
+/// A few words over the view, by what they are about.
+pub fn tag(painter: &egui::Painter, at: egui::Pos2, text: &str) {
+    let font = egui::FontId::proportional(13.0);
+    let text = painter.layout_no_wrap(text.to_owned(), font, TEXT);
+    let around = Rect::from_min_size(at, text.size()).expand2(vec2(5.0, 2.0));
+    painter.rect_filled(around, 4.0, Color32::from_black_alpha(190));
+    painter.galley(at, text, TEXT);
+}
 
 /// A number that takes effect when it is finished, not while it is typed or
 /// dragged: each of these is a kernel call and an undo step.
@@ -2667,8 +2720,8 @@ fn bottom_bar<K: GeometryKernel + Default>(
                 ui.label(egui::RichText::new(editor.status()).size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let held = ui.input(|i| i.modifiers);
-                    let doing = if editor.sketch_state().active {
-                        "Click: add a point"
+                    let doing = if editor.sketching().is_some() {
+                        "Shift, drag: pan · Alt, drag: orbit · Ctrl: fine · Ctrl Z: take it back"
                     } else if held.alt {
                         "Alt · Move arrow: leave a copy · Eye: only this · Drag a face: pull"
                     } else if held.command {
@@ -2706,6 +2759,70 @@ fn bottom_bar<K: GeometryKernel + Default>(
     })
     .response
     .rect
+}
+
+/// What can be done with the sketch that is being drawn.
+fn sketch_actions<K: GeometryKernel + Default>(
+    ui: &mut Ui,
+    editor: &mut Editor<K>,
+    sketch: &Sketching,
+) {
+    if sketch.is_choosing() {
+        ui.label(muted("Choose a plane to draw on, or a flat face of a part"));
+        upright(ui);
+        for (ground, name) in Ground::ALL {
+            if text_button(ui, name, name, false).clicked() {
+                execute_command(editor, Command::SketchOn(ground));
+            }
+        }
+        upright(ui);
+    } else if sketch.has_outline() {
+        ui.label(muted(
+            "Drag the arrow or a mark · Beside them: turn the view",
+        ));
+        upright(ui);
+        if sketch.is_on_a_part()
+            && text_button(ui, "Separate", "Separate", sketch.apart)
+                .on_hover_text("A part of its own, neither added to the one below nor cut from it")
+                .clicked()
+        {
+            execute_command(editor, Command::SketchApart);
+        }
+        if action(ui, PEN, "Draw again", "").clicked() {
+            execute_command(editor, Command::SketchAgain);
+        }
+    } else {
+        for (icon, name, tool) in [
+            (SQUARE, "Rectangle", Tool::Rectangle),
+            (CIRCLE, "Circle", Tool::Circle),
+            (PEN, "Lines", Tool::Line),
+        ] {
+            if choice(ui, icon, name, sketch.tool == tool).clicked() {
+                execute_command(editor, Command::SetSketchTool(tool));
+            }
+        }
+        upright(ui);
+        let corners = sketch.corners().len();
+        ui.label(muted(match (sketch.tool, corners) {
+            (Tool::Rectangle, _) => "Drag from corner to corner".to_owned(),
+            (Tool::Circle, _) => "Drag from its middle".to_owned(),
+            (Tool::Line, 0) => "Click in the view to place the corners".to_owned(),
+            (Tool::Line, 1 | 2) => format!("{corners} of at least 3 corners"),
+            (Tool::Line, _) => format!("{corners} corners"),
+        }));
+        if corners >= 3 && action(ui, CHECK, "Close", "").clicked() {
+            execute_command(editor, Command::CloseSketch);
+        }
+    }
+    let enter = sketch.has_outline()
+        && !ui.egui_wants_keyboard_input()
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter));
+    if sketch.has_outline() && (action(ui, CHECK, "Done", "Enter").clicked() || enter) {
+        execute_command(editor, Command::FinishSketch);
+    }
+    if action(ui, CLOSE, "Cancel sketch", "Esc").clicked() {
+        execute_command(editor, Command::CancelSketch);
+    }
 }
 
 fn line_action<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
@@ -2766,19 +2883,8 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         ));
         return;
     }
-    if editor.sketch_state().active {
-        let points = editor.sketch_state().points.len();
-        ui.label(muted(match points {
-            0 => "Click in the view to place the corners".to_owned(),
-            1 | 2 => format!("{points} of at least 3 corners"),
-            _ => format!("{points} corners"),
-        }));
-        if points >= 3 && action(ui, CHECK, "Make solid", "").clicked() {
-            execute_command(editor, Command::FinishSketch);
-        }
-        if action(ui, CLOSE, "Cancel sketch", "Esc").clicked() {
-            execute_command(editor, Command::CancelSketch);
-        }
+    if let Some(sketch) = editor.sketching().cloned() {
+        sketch_actions(ui, editor, &sketch);
         return;
     }
     let solids = editor.selected_solids();
@@ -2805,11 +2911,14 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         return;
     }
     if selected == 0 {
-        ui.label(muted("Click a part to work on it, or add a shape"));
+        ui.label(muted("Click a part to work on it, or draw one"));
+        upright(ui);
+        if action(ui, PEN, "New sketch", "").clicked() {
+            execute_command(editor, Command::EnterSketchMode);
+        }
         if editor.document().is_empty() {
             return;
         }
-        upright(ui);
         line_action(ui, editor);
         if editor.document().len() > 1 && action(ui, JOINT, "Put together", "T").clicked() {
             execute_command(editor, Command::StartFitting);
@@ -2835,6 +2944,13 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         return;
     }
 
+    let part = editor.selected_edge().is_none() && editor.selected_face().is_none();
+    if part && editor.can_edit_sketch() {
+        if action(ui, PEN, "Edit sketch", "").clicked() {
+            execute_command(editor, Command::EditSketch);
+        }
+        upright(ui);
+    }
     if editor.selected_edge().is_some() {
         blend(ui, editor, true);
     } else if editor.selected_face().is_some() {
@@ -2843,7 +2959,7 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         if action(ui, PULL, "Pull 5", "P").clicked() {
             execute_command(editor, Command::PushPullFace(5.0));
         }
-        if action(ui, PEN, "Sketch here", "").clicked() {
+        if action(ui, PEN, "Draw here", "").clicked() {
             execute_command(editor, Command::EnterSketchMode);
         }
     } else if selected == 2 && solids == 2 {
@@ -3098,6 +3214,7 @@ mod tests {
     fn no_card_is_over_another_whatever_the_window() {
         for size in [
             vec2(1200.0, 800.0),
+            vec2(1150.0, 700.0),
             vec2(1100.0, 700.0),
             vec2(1024.0, 720.0),
             vec2(810.0, 1050.0),
@@ -3117,6 +3234,18 @@ mod tests {
                     click(&mut harness, card);
                     cards_out(&harness);
                 }
+            }
+            for command in [
+                Command::EditSketch,
+                Command::CancelSketch,
+                Command::EnterSketchMode,
+                Command::SketchOn(Ground::Floor),
+                Command::CancelSketch,
+                Command::SelectAll,
+            ] {
+                harness.state_mut().editor.run(command);
+                harness.run();
+                cards_out(&harness);
             }
             harness.state_mut().editor.run(Command::StartJoint);
             harness.run();

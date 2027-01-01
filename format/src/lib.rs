@@ -34,8 +34,8 @@ pub mod zip;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use w3d_core::Document;
 use w3d_core::kernel::{GeometryKernel, Quality, Tolerance, Vec3};
+use w3d_core::{Document, Outline};
 
 /// Bumped when a reader that understands version *n* could not read a file.
 /// Adding an optional field does not bump it; changing what an existing field
@@ -190,6 +190,8 @@ struct NodeEntry {
     /// Optional in version 2, and on a solid only: what it was made from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shape: Option<ShapeEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sketch: Option<SketchEntry>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -275,6 +277,56 @@ impl ShapeEntry {
             },
         };
         (shape.sections.trouble().is_none() && shape.inwards().is_some()).then_some(shape)
+    }
+}
+
+/// The outline a solid was pulled from, and how far.
+#[derive(Serialize, Deserialize)]
+struct SketchEntry {
+    /// The first three rows of the matrix from its plane to the document.
+    place: [[f64; 4]; 3],
+    height: f64,
+    outline: OutlineEntry,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OutlineEntry {
+    Rectangle { min: (f64, f64), max: (f64, f64) },
+    Circle { centre: (f64, f64), radius: f64 },
+    Lines(Vec<(f64, f64)>),
+}
+
+impl SketchEntry {
+    fn new(sketch: &w3d_core::Sketch) -> Self {
+        let [a, b, c, _] = sketch.place.0;
+        Self {
+            place: [a, b, c],
+            height: sketch.height,
+            outline: match sketch.outline.clone() {
+                Outline::Rectangle { min, max } => OutlineEntry::Rectangle { min, max },
+                Outline::Circle { centre, radius } => OutlineEntry::Circle { centre, radius },
+                Outline::Lines { corners } => OutlineEntry::Lines(corners),
+            },
+        }
+    }
+
+    /// `None` for one no solid could be pulled from.
+    fn read(&self) -> Option<w3d_core::Sketch> {
+        let [a, b, c] = self.place;
+        let sketch = w3d_core::Sketch {
+            place: w3d_core::kernel::Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]),
+            height: self.height,
+            outline: match &self.outline {
+                &OutlineEntry::Rectangle { min, max } => Outline::Rectangle { min, max },
+                &OutlineEntry::Circle { centre, radius } => Outline::Circle { centre, radius },
+                OutlineEntry::Lines(corners) => Outline::Lines {
+                    corners: corners.clone(),
+                },
+            },
+        };
+        let placed = self.place.iter().flatten().all(|v| v.is_finite());
+        (placed && sketch.trouble().is_none()).then_some(sketch)
     }
 }
 
@@ -396,6 +448,7 @@ pub fn save_with_options<K: GeometryKernel>(
                 }
             }),
             shape: node.shape.as_deref().map(ShapeEntry::new),
+            sketch: node.sketch.as_deref().map(SketchEntry::new),
             parent,
             geometry,
         });
@@ -594,6 +647,17 @@ pub fn load_with_metadata<K: GeometryKernel>(
                     Some(Box::new(shape.ok_or_else(|| {
                         FormatError::Malformed(format!(
                             "node {i} has a shape that no solid could have been made from"
+                        ))
+                    })?))
+                }
+                None => None,
+            },
+            sketch: match &entry.sketch {
+                Some(s) => {
+                    let sketch = s.read().filter(|_| entry.geometry.is_some());
+                    Some(Box::new(sketch.ok_or_else(|| {
+                        FormatError::Malformed(format!(
+                            "node {i} has a sketch that no solid could have been pulled from"
                         ))
                     })?))
                 }
