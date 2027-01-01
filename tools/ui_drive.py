@@ -302,27 +302,17 @@ class Ui:
     @step("sketch")
     def plate(self, name, outline, size, at, colour, turn=(90, 0, 0), **soft):
         """A polygon clicked out in the Top view, extruded, then stood up."""
-        self.blank_sketch()
-        # Two clicks to learn what a pixel is worth from here, then start over.
-        marks = []
-        for x, y in ((500, 800), (1100, 300)):
-            self.click_at(x, y)
-            marks.append(tuple(map(float, self.status().split("(")[1].rstrip(")").split(","))))
-        (u0, v0), (u1, v1) = marks
-        self.click("Cancel sketch")
-        # Points land on whole units, so the outline is drawn large: the size
-        # it ends up with is typed afterwards.
-        if not 150 < u1 - u0 < 600:
-            self.wheel(4 if u1 - u0 <= 150 else -4, 800, 500)
-            return self.plate(name, outline, size, at, colour, turn, **soft)
         us, vs = [u for u, _ in outline], [v for _, v in outline]
         scale = 420 / max(max(us) - min(us), max(vs) - min(vs))
         mid = (max(us) + min(us)) / 2, (max(vs) + min(vs)) / 2
         self.blank_sketch()
         for u, v in outline:
-            self.click_at(800 + (u - mid[0]) * scale, 550 - (v - mid[1]) * scale)
+            # With Ctrl, in steps of less than a pixel; the size is typed after.
+            self.click_at(800 + (u - mid[0]) * scale, 550 - (v - mid[1]) * scale, "ctrl")
             self.expect("added sketch point")
         self.click("Close")
+        # The bar is as wide as what is in it, and what is in it has changed.
+        self.frames(6)
         self.click("Done")
         self.expect("added Sketch ")
         for step in [turn] if isinstance(turn[0], (int, float)) else turn:

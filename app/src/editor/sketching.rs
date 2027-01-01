@@ -879,7 +879,7 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     /// A click, with no drag in it.
-    pub(super) fn click_sketch(&mut self, x: f64, y: f64) {
+    pub(super) fn click_sketch(&mut self, x: f64, y: f64, fine: bool) {
         let Some(s) = &self.sketching else {
             return;
         };
@@ -901,7 +901,7 @@ impl<K: GeometryKernel> Editor<K> {
         }
         match self.on_plane(x, y, 0.0) {
             Some(p) => {
-                let (u, v) = self.stepped(p, 0.0, false);
+                let (u, v) = self.stepped(p, 0.0, fine);
                 self.status = self.add_sketch_corner(u, v).unwrap_or_else(|why| why);
             }
             None => {

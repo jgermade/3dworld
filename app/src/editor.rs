@@ -900,7 +900,7 @@ impl<K: GeometryKernel> Editor<K> {
                 // While sketching, a click is about the sketch and not a question
                 // about which solid is under the cursor.
                 if self.sketching.is_some() {
-                    self.click_sketch(drag.start.0, drag.start.1);
+                    self.click_sketch(drag.start.0, drag.start.1, drag.ctrl);
                     return Reaction::Redraw;
                 }
                 Reaction::Pick {
