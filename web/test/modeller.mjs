@@ -231,7 +231,59 @@ try {
   check('on a screen with twice the pixels a press lands too',
     (await sharp.status()).startsWith('added Cylinder'), await sharp.status());
 
-  for (const [name, it] of [['first', m], ['second', other], ['sharp', sharp]]) {
+  console.log('\n-- from a sketch');
+  const d = await modeller();
+  const [mx, my] = d.middle;
+  await d.press('New sketch');
+  await d.press('Floor');
+  await d.drag([mx - 100, my - 60], [mx + 100, my + 60]);
+  check('a rectangle has volume once it is let go', (await d.status()).split('×').length === 3,
+    await d.status());
+  await d.page.keyboard.press('Enter');
+  await d.settle();
+  check('and is a part', (await d.status()) === 'added Sketch 1', await d.status());
+  const wide = await d.value('Size X');
+  await d.press('Edit sketch');
+  await d.press('Draw again');
+  await d.drag([mx - 160, my - 60], [mx + 160, my + 60]);
+  await d.press('Done');
+  check('its sketch can be drawn again', (await d.value('Size X')) > wide, await d.status());
+  await d.page.keyboard.press('Control+z');
+  await d.settle();
+  check('and Ctrl Z has the first one back', (await d.value('Size X')) === wide);
+
+  const h = await modeller();
+  await h.press('Box');
+  await h.page.mouse.click(mx - 80, my + 20);
+  await h.settle();
+  check('a second press on a part is for one of its faces', (await h.status()).includes('Face #'),
+    await h.status());
+  await h.press('Draw here');
+  await h.press('Circle');
+  await h.drag([mx, my], [mx + 60, my]);
+  // By its arrow, through the face and into the part.
+  await h.drag([550, 449], [700, 354]);
+  check('pushed in, it cuts', (await h.status()).startsWith('cuts'), await h.status());
+  await h.press('Done');
+  check('and there is a hole', (await h.status()) === 'cut Box 1', await h.status());
+  check('what was cut has no sketch to edit',
+    !(await h.map()).some((w) => w.name === 'Edit sketch'));
+
+  // Its sides are in the planes of the part's own, which is what its kernel gives
+  // up on, and in the page that would be the end of it.
+  const f = await modeller();
+  await f.press('Box');
+  await f.page.mouse.click(mx - 80, my + 20);
+  await f.settle();
+  await f.press('Draw here');
+  await f.drag([mx - 158, my - 45], [mx + 158, my + 45]);
+  check('what goes from side to side does', (await f.status()).startsWith('adds 20 ×'),
+    await f.status());
+  await f.press('Done');
+  check('and is added to the part', (await f.status()) === 'added to Box 1', await f.status());
+
+  for (const [name, it] of [['first', m], ['second', other], ['sharp', sharp], ['drawn', d],
+    ['drilled', h], ['flush', f]]) {
     check(`the ${name} page has nothing to complain of`, it.complaints.length === 0,
       it.complaints.join('\n').slice(0, 500));
   }

@@ -806,6 +806,7 @@ fn a_loaded_tree_is_built_with_its_children_lists() {
         color: None,
         joint: None,
         shape: None,
+        sketch: None,
         parent: parent.map(Uid::from_raw),
     };
 
@@ -862,6 +863,7 @@ fn a_file_that_is_not_a_tree_is_refused_entry() {
         color: None,
         joint: None,
         shape: None,
+        sketch: None,
         parent: parent.map(Uid::from_raw),
     };
     let loaded = |next_uid: u64, nodes: Vec<LoadedNode>| Loaded {
@@ -1112,4 +1114,39 @@ fn what_is_under_a_selection_is_each_solid_once() {
     assert_eq!(d.bodies_under(&[group, a]), [a]);
     assert_eq!(d.bodies_under(&[b]), [b]);
     assert!(d.bodies_under(&[]).is_empty());
+}
+
+#[test]
+fn a_solid_keeps_its_sketch_until_it_is_something_else() {
+    use w3d_core::Outline;
+    let mut doc = doc();
+    let id = doc.add_box("Box", Vec3::new(20.0, 10.0, 6.0)).unwrap();
+    let drawn = |d: &Document<FakeKernel>| d.node(id).unwrap().sketch.clone();
+    doc.transform(id, &Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+        .unwrap();
+    let mut sketch = *drawn(&doc).expect("moving it keeps it");
+    assert!((sketch.at((0.0, 0.0), 0.0) - Vec3::new(5.0, 0.0, -3.0)).length() < 1.0e-12);
+
+    sketch.outline = Outline::Rectangle {
+        min: (0.0, 0.0),
+        max: (4.0, 4.0),
+    };
+    sketch.height = -2.0;
+    doc.redraw(id, sketch.clone()).unwrap();
+    let now = doc.bounds(id).unwrap();
+    assert!(
+        (now.min - Vec3::new(5.0, 0.0, -5.0)).length() < 1.0e-9,
+        "{now:?}"
+    );
+    assert!(
+        (now.max - Vec3::new(9.0, 4.0, -3.0)).length() < 1.0e-9,
+        "{now:?}"
+    );
+
+    sketch.height = 0.0;
+    assert!(doc.redraw(id, sketch).is_err(), "nothing is flat");
+    doc.fillet(id, 0.5).unwrap();
+    assert!(drawn(&doc).is_none());
+    doc.undo();
+    assert!(drawn(&doc).is_some());
 }

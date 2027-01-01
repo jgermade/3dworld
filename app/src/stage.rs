@@ -584,15 +584,6 @@ fn map_key(key: Key, held: Held) -> Option<Command> {
             ("l", false, _) => Some(Command::SelectLimb),
             ("p", false, _) => Some(Command::PushPullFace(5.0)),
             ("h", false, _) => Some(Command::Shell(1.5)),
-            ("1", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Body,
-            )),
-            ("2", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Face,
-            )),
-            ("3", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Edge,
-            )),
             _ => None,
         },
         Key::Delete => Some(Command::DeleteSelected),
@@ -744,39 +735,48 @@ fn chrome<K: GeometryKernel + Default>(
         );
     };
 
-    // 4.5. Real-time 2D Sketch Overlay Painter
-    let sketch = editor.sketch_state();
-    if sketch.active && !sketch.points.is_empty() {
-        let painter = root.painter();
-        let screen_points: Vec<_> = sketch
-            .points
-            .iter()
-            .filter_map(|&(u, v)| {
-                let p = sketch.plane.origin + sketch.plane.x_axis * u + sketch.plane.y_axis * v;
-                project_3d(p)
-            })
-            .collect();
-
-        for i in 0..screen_points.len().saturating_sub(1) {
-            painter.line_segment(
-                [screen_points[i], screen_points[i + 1]],
-                egui::Stroke::new(2.5, egui::Color32::from_rgb(0, 220, 255)),
-            );
+    // 4.5. What is being drawn: the planes to choose from, then the outline.
+    for (ground, corners, on) in editor.grounds() {
+        let corners: Vec<_> = corners.iter().filter_map(|&p| project_3d(p)).collect();
+        if corners.len() == 4 {
+            let colour = ui::ground_colour(ground);
+            root.painter().add(egui::Shape::convex_polygon(
+                corners,
+                colour.gamma_multiply(if on { 0.45 } else { 0.16 }),
+                egui::Stroke::new(if on { 2.5 } else { 1.0 }, colour),
+            ));
         }
-        if screen_points.len() >= 3 {
-            painter.line_segment(
-                [*screen_points.last().unwrap(), screen_points[0]],
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 200, 0)),
-            );
+    }
+    let over = editor.sketching().and_then(crate::editor::Sketching::over);
+    let cutting = editor.sketching().is_some_and(|s| s.is_cutting());
+    let ink = if cutting { ui::CUT } else { ui::MARK };
+    for line in editor.sketch_lines() {
+        let on_screen: Vec<_> = line.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter().line(on_screen, egui::Stroke::new(2.0, ink));
+    }
+    if let Some([from, to]) = editor.sketch_arrow()
+        && let (Some(from), Some(to)) = (project_3d(from), project_3d(to))
+        && from.distance(to) > 13.0
+    {
+        draw_arrow_3d(
+            root.painter(),
+            from,
+            to,
+            ink,
+            4.0,
+            over == Some(crate::editor::Grip::Pull),
+        );
+    }
+    for (grip, at) in editor.sketch_marks() {
+        if let Some(at) = project_3d(at) {
+            let size = if over == Some(grip) { 6.0 } else { 4.0 };
+            root.painter()
+                .circle(at, size, egui::Color32::WHITE, egui::Stroke::new(2.0, ink));
         }
-
-        for (i, &pt) in screen_points.iter().enumerate() {
-            let color = if i == 0 {
-                egui::Color32::from_rgb(0, 255, 120)
-            } else {
-                egui::Color32::WHITE
-            };
-            painter.circle_filled(pt, 5.0, color);
+    }
+    for (text, at) in editor.sketch_sizes() {
+        if let Some(at) = project_3d(at) {
+            ui::tag(root.painter(), at + egui::vec2(14.0, 12.0), &text);
         }
     }
 
@@ -1103,6 +1103,7 @@ fn chrome<K: GeometryKernel + Default>(
         || editor.armouring().is_some()
         || editor.lining().is_some()
         || editor.fitting().is_some()
+        || editor.sketching().is_some()
     {
         // Nothing is being moved while something is being made.
     } else if let Some(bounds) = selection_bounds(editor) {

@@ -125,6 +125,66 @@ impl Default for TruckKernel {
 /// that a boolean then either takes twenty-five seconds over or gets wrong.
 const FULL_TURN: Rad<f64> = Rad(7.0);
 
+/// How many a full turn is made of, so that it is the same on both sides of each
+/// axis. `truck`'s own `rsweep` makes three.
+const QUARTERS: usize = 4;
+
+/// Where the first seam of something round is: between the axes and not on them.
+/// On them, a cylinder centred on a face of a box has a seam *in* that face, and
+/// `truck-shapeops` cannot cut along one.
+const FIRST_SEAM: Rad<f64> = Rad(std::f64::consts::FRAC_PI_4);
+
+/// [`builder::rsweep`], with a full turn in [`QUARTERS`].
+fn turned<T: ClosedSweep<Point3, Curve, Surface>>(
+    of: &T,
+    about: Point3,
+    axis: Vector3,
+    angle: Rad<f64>,
+) -> T::Swept {
+    if angle.0.abs() < 2.0 * std::f64::consts::PI {
+        return builder::rsweep(of, about, axis, angle);
+    }
+    let axis = axis * angle.0.signum();
+    let step = Rad(2.0 * std::f64::consts::PI / QUARTERS as f64);
+    let turn = Matrix4::from_translation(about.to_vec())
+        * Matrix4::from_axis_angle(axis, step)
+        * Matrix4::from_translation(-about.to_vec());
+    of.closed_sweep(
+        &move |p| turn.transform_point(*p),
+        &move |c| c.transformed(turn),
+        &move |s| s.transformed(turn),
+        &move |p, _| {
+            let centre = about + axis * (*p - about).dot(axis);
+            let out = *p - centre;
+            let on = Matrix4::from_cols(
+                out.extend(0.0),
+                axis.cross(out).extend(0.0),
+                axis.extend(0.0),
+                centre.to_homogeneous(),
+            );
+            let half = (step / 2.0).cos();
+            let mut arc = NurbsCurve::new(BSplineCurve::new(
+                KnotVec::bezier_knot(2),
+                vec![
+                    Vector4::new(1.0, 0.0, 0.0, 1.0),
+                    Vector4::new(half, (step / 2.0).sin(), 0.0, half),
+                    Vector4::new(step.cos(), step.sin(), 0.0, 1.0),
+                ],
+            ));
+            arc.transform_by(on);
+            arc.into()
+        },
+        &move |c, _| {
+            Surface::RevolutedCurve(Processor::new(RevolutedCurve::by_revolution(
+                c.clone(),
+                about,
+                axis,
+            )))
+        },
+        QUARTERS,
+    )
+}
+
 /// The fraction of the larger operand's size that a boolean is run at when the
 /// document's own tolerance is finer. See [`TruckKernel::boolean_tolerance`].
 const BOOLEAN_TOLERANCE_FRACTION: f64 = 1.0e-3;
@@ -589,8 +649,8 @@ fn profile_wire(profile: &Profile, plane: &SketchPlane) -> Result<Wire> {
         }
         Profile::Circle { radius } => {
             let normal = plane.x_axis.cross(plane.y_axis);
-            let rim = builder::vertex(at(*radius, 0.0));
-            builder::rsweep(
+            let rim = builder::vertex(at(radius * FIRST_SEAM.cos(), radius * FIRST_SEAM.sin()));
+            turned(
                 &rim,
                 Point3::new(plane.origin.x, plane.origin.y, plane.origin.z),
                 Vector3::new(normal.x, normal.y, normal.z),
@@ -757,7 +817,8 @@ impl GeometryKernel for TruckKernel {
 
         let face = builder::try_attach_plane(&[wire])
             .map_err(|e| KernelError::Failed(format!("{e:?}")))?;
-        let mut solid = builder::rsweep(
+        let face = builder::rotated(&face, Point3::origin(), Vector3::unit_z(), FIRST_SEAM);
+        let mut solid = turned(
             &face,
             Point3::origin(),
             Vector3::unit_z(),
@@ -790,8 +851,12 @@ impl GeometryKernel for TruckKernel {
         // plate; subtracting this one takes 4 and returns the plate with a hole
         // in it, of the right volume. It also comes out oriented outwards,
         // which the revolved one did not — see the record.
-        let rim = builder::vertex(Point3::new(radius, 0.0, -h2));
-        let circle = builder::rsweep(
+        let rim = builder::vertex(Point3::new(
+            radius * FIRST_SEAM.cos(),
+            radius * FIRST_SEAM.sin(),
+            -h2,
+        ));
+        let circle = turned(
             &rim,
             Point3::new(0.0, 0.0, -h2),
             Vector3::unit_z(),
@@ -884,7 +949,11 @@ impl GeometryKernel for TruckKernel {
         // result, and it is returned as a failure rather than as anything a
         // caller could mistake for geometry. The stub this replaced answered
         // every call, which is why the conformance suite passed it.
+        //
+        // Nor is a solid of no faces geometry. A cylinder that touches a box
+        // along a line, taken from it, came back as one.
         built
+            .filter(|solid| solid.boundaries().iter().any(|shell| !shell.is_empty()))
             .map(|solid| self.alloc(solid))
             .ok_or_else(|| KernelError::Failed(format!("{op:?} failed at a tolerance of {t}")))
     }
@@ -1031,13 +1100,14 @@ impl GeometryKernel for TruckKernel {
         if axis_dir.length() <= 0.0 {
             return Err(KernelError::Degenerate("revolve axis has no direction"));
         }
-        let face = profile_face(profile)?;
-        let solid = faced_outwards(builder::rsweep(
-            &face,
-            Point3::new(axis_origin.x, axis_origin.y, axis_origin.z),
-            Vector3::new(axis_dir.x, axis_dir.y, axis_dir.z),
-            Rad(angle_rad),
-        ));
+        let about = Point3::new(axis_origin.x, axis_origin.y, axis_origin.z);
+        let axis = Vector3::new(axis_dir.x, axis_dir.y, axis_dir.z);
+        let mut face = profile_face(profile)?;
+        // Only a full turn is the same wherever it starts.
+        if angle_rad.abs() >= 2.0 * std::f64::consts::PI {
+            face = builder::rotated(&face, about, axis, FIRST_SEAM);
+        }
+        let solid = faced_outwards(turned(&face, about, axis, Rad(angle_rad)));
         let body = self.alloc(solid);
         self.singular.insert(body);
         Ok(body)

@@ -10,6 +10,7 @@ use crate::history::{Edit, History};
 use crate::joint::Joint;
 use crate::reference::eased;
 use crate::sections::{Sections, Shape};
+use crate::sketch::{Outline, Sketch};
 use std::collections::{HashMap, HashSet};
 use w3d_kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, KernelError, Mat4, Mesh, Quality, Tolerance,
@@ -157,6 +158,8 @@ pub struct Node {
     /// What the solid was made from, while it is still that solid: an operation
     /// that changes the geometry any other way than by moving it leaves none.
     pub shape: Option<Box<Shape>>,
+    /// What it was drawn as, on the same terms.
+    pub sketch: Option<Box<Sketch>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -192,6 +195,7 @@ impl Node {
             color: None,
             joint: None,
             shape: None,
+            sketch: None,
             parent: None,
             children: Vec::new(),
         }
@@ -276,6 +280,21 @@ pub struct Document<K: GeometryKernel> {
 /// How far from its true surface a part may be drawn, for its size.
 const SEEN: f64 = 3.0e-4;
 
+/// Whether a backend that gives up on a boolean by panicking can be caught at
+/// it. In the page it cannot, and it takes everything with it.
+const UNWINDS: bool = cfg!(not(target_arch = "wasm32"));
+
+/// How far aside what is added or cut is made, in turn: where it is first, and
+/// then off the planes it shares with the solid. Where the first can be the end
+/// of the program, only the second.
+fn attempts(meets: bool, unwinds: bool) -> &'static [f64] {
+    if meets && !unwinds {
+        &[1.0]
+    } else {
+        &[0.0, 1.0]
+    }
+}
+
 impl<K: GeometryKernel> Document<K> {
     pub fn new(kernel: K) -> Self {
         Self {
@@ -359,6 +378,7 @@ impl<K: GeometryKernel> Document<K> {
             node.color = entry.color;
             node.joint = entry.joint;
             node.shape = entry.shape;
+            node.sketch = entry.sketch;
             node.parent = parent;
             if !node.is_group() {
                 doc.created.push(node.body);
@@ -661,7 +681,17 @@ impl<K: GeometryKernel> Document<K> {
     pub fn add_box(&mut self, name: impl Into<String>, size: Vec3) -> Result<NodeId> {
         let body = self.kernel.create_box(size)?;
         let body = self.track(body);
-        Ok(self.insert("Add box", Node::new(name, body)))
+        let mut node = Node::new(name, body);
+        let half = size * 0.5;
+        node.sketch = Some(Box::new(Sketch {
+            outline: Outline::Rectangle {
+                min: (-half.x, -half.y),
+                max: (half.x, half.y),
+            },
+            height: size.z,
+            place: Mat4::from_translation(Vec3::new(0.0, 0.0, -half.z)),
+        }));
+        Ok(self.insert("Add box", node))
     }
 
     pub fn add_sphere(&mut self, name: impl Into<String>, radius: f64) -> Result<NodeId> {
@@ -678,7 +708,16 @@ impl<K: GeometryKernel> Document<K> {
     ) -> Result<NodeId> {
         let body = self.kernel.create_cylinder(radius, height)?;
         let body = self.track(body);
-        Ok(self.insert("Add cylinder", Node::new(name, body)))
+        let mut node = Node::new(name, body);
+        node.sketch = Some(Box::new(Sketch {
+            outline: Outline::Circle {
+                centre: (0.0, 0.0),
+                radius,
+            },
+            height,
+            place: Mat4::from_translation(Vec3::new(0.0, 0.0, -height * 0.5)),
+        }));
+        Ok(self.insert("Add cylinder", node))
     }
 
     pub fn add_extrude(
@@ -776,6 +815,101 @@ impl<K: GeometryKernel> Document<K> {
         Ok(())
     }
 
+    fn pulled(&mut self, sketch: &Sketch) -> Result<Body> {
+        if let Some(why) = sketch.trouble() {
+            return Err(KernelError::Degenerate(why).into());
+        }
+        let (profile, height, place) = sketch.recipe();
+        let flat = self.kernel.extrude(&profile, height)?;
+        self.track(flat);
+        let body = self.kernel.transform(flat, &place)?;
+        Ok(self.track(body))
+    }
+
+    /// A solid pulled from an outline, which remembers it.
+    pub fn add_sketch(&mut self, name: impl Into<String>, sketch: Sketch) -> Result<NodeId> {
+        let body = self.pulled(&sketch)?;
+        let mut node = Node::new(name, body);
+        node.sketch = Some(Box::new(sketch));
+        Ok(self.insert("Sketch", node))
+    }
+
+    /// The same solid drawn another way.
+    pub fn redraw(&mut self, id: NodeId, sketch: Sketch) -> Result<()> {
+        let before = self.node(id)?.clone();
+        if before.sketch.is_none() {
+            return Err(KernelError::Degenerate("this solid has no sketch").into());
+        }
+        let body = self.pulled(&sketch)?;
+        let after = Node {
+            body,
+            sketch: Some(Box::new(sketch)),
+            ..before.clone()
+        };
+        self.replace(id, "Edit Sketch", before, after);
+        Ok(())
+    }
+
+    /// What is drawn on a face of `id` and pulled out is added to it, and what
+    /// is pushed in is cut from it.
+    pub fn sketch_onto(&mut self, id: NodeId, sketch: &Sketch) -> Result<()> {
+        if let Some(why) = sketch.trouble() {
+            return Err(KernelError::Degenerate(why).into());
+        }
+        let before = self.node(id)?.clone();
+        // Through the face and not up to it, as in `push_pull_face`.
+        let size = self.kernel.bounds(before.body)?.size();
+        let extent = size.x.max(size.y).max(size.z);
+        let through = (extent * 2.0e-3).max(self.tolerance.linear * 10.0);
+        let out = sketch.height > 0.0;
+        let op = if out {
+            BooleanOp::Union
+        } else {
+            BooleanOp::Difference
+        };
+        let skew = extent * 1.0e-4;
+        let meets = sketch.meets(self.mesh(id)?, extent * 1.0e-3);
+        if !out && meets.sides && matches!(sketch.outline, Outline::Circle { .. }) {
+            return Err(KernelError::Degenerate(
+                "the circle just touches the edge, which would leave a wall of no thickness: \
+                 make it a little smaller or larger",
+            )
+            .into());
+        }
+        let mut built = Err(KernelError::Failed(String::from("it could not be joined")));
+        for &aside in attempts(meets.sides, UNWINDS) {
+            let aside = aside * skew;
+            let Some((profile, height, place)) =
+                sketch.recipe_aside(if out { aside } else { -aside })
+            else {
+                break;
+            };
+            // Cut as far as the other side is cut through it.
+            let past = if !out && meets.end { through } else { 0.0 };
+            let (from, height) = if out {
+                (-through, height + through - aside)
+            } else {
+                (-past - aside, height + through + past + aside)
+            };
+            let place = place.mul(&Mat4::from_translation(Vec3::new(0.0, 0.0, from)));
+            built = self.swept_boolean(before.body, &profile, height, &place, op);
+            if built.is_ok() {
+                break;
+            }
+        }
+        let body = built?;
+        let body = self.track(body);
+        let after = Node {
+            body,
+            shape: None,
+            sketch: None,
+            ..before.clone()
+        };
+        let label = if out { "Draw on" } else { "Cut out" };
+        self.replace(id, label, before, after);
+        Ok(())
+    }
+
     /// Makes `twin` the reflection of `id` by `m`: its solid, its colour and
     /// whether it is seen. Its name and its place in the tree are its own.
     pub fn reflect_onto(&mut self, id: NodeId, twin: NodeId, m: &Mat4) -> Result<()> {
@@ -793,6 +927,7 @@ impl<K: GeometryKernel> Document<K> {
             color: from.color,
             joint: from.joint.map(|j| j.carried(m)),
             shape: from.shape.map(|s| Box::new(s.moved(m))),
+            sketch: from.sketch.map(|s| Box::new(s.moved(m))),
             ..before.clone()
         };
         self.replace(twin, "Reflect", before, after);
@@ -857,6 +992,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: before.shape.clone().map(|s| Box::new(s.moved(m))),
+            sketch: before.sketch.clone().map(|s| Box::new(s.moved(m))),
             ..before.clone()
         };
         self.replace(id, "Transform", before, after);
@@ -870,6 +1006,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, "Fillet", before, after);
@@ -883,6 +1020,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, "Chamfer", before, after);
@@ -901,6 +1039,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, "Fillet edge", before, after);
@@ -915,6 +1054,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, "Chamfer edge", before, after);
@@ -928,6 +1068,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, "Shell", before, after);
@@ -963,6 +1104,23 @@ impl<K: GeometryKernel> Document<K> {
         let weld = self.tolerance.linear;
         let mesh = self.mesh(id)?;
         let face = crate::face::face_loop(mesh, face_id, weld).map_err(|e| e.kernel_error())?;
+
+        // What was drawn stays what was drawn, with that side somewhere else.
+        let drawn = before.sketch.as_ref();
+        let near = self.tolerance.linear.max(f64::from(f32::EPSILON) * 4.0);
+        if let Some(sketch) = drawn.and_then(|s| s.side_moved(face.normal, distance, near)) {
+            let body = self.pulled(&sketch)?;
+            let after = Node {
+                body,
+                sketch: Some(Box::new(sketch)),
+                ..before.clone()
+            };
+            self.replace(id, "Push/Pull Face", before, after);
+            return Ok(PushPull {
+                distance,
+                slack: 0.0,
+            });
+        }
 
         // The prism and the solid must overlap in volume rather than meet at a
         // face: two coincident planes are the case every boolean tolerance is
@@ -1006,7 +1164,9 @@ impl<K: GeometryKernel> Document<K> {
         // fraction of a tolerance is still not the result that was asked for.
         let skew = face.extent.max(body_extent) * 1.0e-4;
         let mut refused = None;
-        for attempt in [0.0, skew] {
+        // Its sides are the solid's own, so they always meet.
+        for &attempt in attempts(true, UNWINDS) {
+            let attempt = attempt * skew;
             let vertices =
                 crate::face::offset_polygon(&uv, if outward { attempt } else { -attempt });
             let profile = w3d_kernel::Profile::Polygon { vertices };
@@ -1020,6 +1180,7 @@ impl<K: GeometryKernel> Document<K> {
                     let after = Node {
                         body,
                         shape: None,
+                        sketch: None,
                         ..before.clone()
                     };
                     self.replace(id, "Push/Pull Face", before, after);
@@ -1192,6 +1353,7 @@ impl<K: GeometryKernel> Document<K> {
             copy.color = from.color;
             copy.joint = from.joint.map(|j| j.carried(m));
             copy.shape = from.shape.map(|s| Box::new(s.moved(m)));
+            copy.sketch = from.sketch.map(|s| Box::new(s.moved(m)));
             plan.push((id, copy));
         }
 
@@ -1224,6 +1386,7 @@ impl<K: GeometryKernel> Document<K> {
         let after = Node {
             body,
             shape: None,
+            sketch: None,
             ..before.clone()
         };
         self.replace(id, label, before, after);
@@ -1682,6 +1845,7 @@ pub struct LoadedNode {
     pub joint: Option<Joint>,
     /// See [`Node::shape`].
     pub shape: Option<Box<Shape>>,
+    pub sketch: Option<Box<Sketch>>,
     /// The node this one sits inside, by identity, and always one that appears
     /// **earlier in the list** — see [`Loaded::validate`].
     pub parent: Option<Uid>,

@@ -119,7 +119,7 @@ impl<K: GeometryKernel> Editor<K> {
     fn held_by(&mut self) -> Vec<SnapPoint> {
         if self.selected_face.is_some()
             || self.selected_edge.is_some()
-            || self.sketch_state.active
+            || self.sketching.is_some()
             || self.sections.is_some()
             || self.jointing.is_some()
             || self.armouring.is_some()
