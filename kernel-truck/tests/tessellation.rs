@@ -138,14 +138,16 @@ const FINGERPRINTS: [(usize, usize, usize, u64, u64, u64); 3] = [
     ),
     // cylinder: a disc swept along the axis — four lateral faces and two caps,
     // and a cap triangulated over its whole disc rather than gridded over the
-    // square the disc is inscribed in, which is most of the vertex count
+    // square the disc is inscribed in, which is most of the vertex count.
+    // Re-recorded 2027-01-01, deliberately, and the plate's hole with it: a full
+    // turn is four quarters and not `truck`'s three
     (
-        3273,
-        3273,
-        18438,
-        15871330935632557431,
-        14858392254419109789,
-        7006856340508243065,
+        1164,
+        1164,
+        6156,
+        2737825981926094765,
+        4760450367282919887,
+        14430436147911595191,
     ),
     // drilled plate: six planar faces and the wall of the hole, the top and
     // bottom bounded by a circle that no parameter range describes.
@@ -154,12 +156,12 @@ const FINGERPRINTS: [(usize, usize, usize, u64, u64, u64); 3] = [
     // one x86-64 and wasm32 agree on (6292 triangles, was 6294 here). See
     // `vendor/truck-shapeops/PATCHED.md`.
     (
-        3423,
-        3423,
-        18876,
-        14486768521686904109,
-        8406372795070483751,
-        17489130983091671759,
+        1534,
+        1534,
+        7254,
+        18022469822517563548,
+        15740506873171330022,
+        968332489909545075,
     ),
 ];
 
