@@ -142,7 +142,6 @@ pub enum Command {
     /// Whether parts catch on the points of others.
     ToggleSnap,
     SetView(ViewDirection),
-    SetSelectionMode(SelectionMode),
     TranslateSelection(Vec3),
     RotateSelection {
         axis: Vec3,
@@ -224,14 +223,6 @@ pub enum ViewDirection {
     Back,
     Left,
     Iso,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SelectionMode {
-    #[default]
-    Body,
-    Face,
-    Edge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +372,6 @@ pub struct Editor<K: GeometryKernel> {
     /// The last thing that happened, for the status line. A modeller that
     /// refuses an operation silently is a modeller people think is broken.
     status: String,
-    selection_mode: SelectionMode,
     selected_face: Option<(NodeId, u32)>,
     hovered_face: Option<(NodeId, u32)>,
     hovered_body: Option<NodeId>,
@@ -423,11 +413,14 @@ impl<K: GeometryKernel> Editor<K> {
         Self {
             doc: Document::new(kernel),
             path: None,
-            camera: Camera::default(),
+            // As *3D* looks, or the first press on it would go round the model.
+            camera: Camera {
+                yaw: -std::f64::consts::FRAC_PI_4,
+                ..Camera::default()
+            },
             drag: None,
             viewport: (1, 1),
             status: String::from("ready"),
-            selection_mode: SelectionMode::Body,
             selected_face: None,
             hovered_face: None,
             hovered_body: None,
@@ -587,15 +580,6 @@ impl<K: GeometryKernel> Editor<K> {
         self.selected_face = Some((node_id, face_id));
         self.selected_edge = None;
         self.status = format!("selected face #{face_id}");
-    }
-
-    pub fn selection_mode(&self) -> SelectionMode {
-        self.selection_mode
-    }
-
-    pub fn set_selection_mode(&mut self, mode: SelectionMode) {
-        self.selection_mode = mode;
-        self.status = format!("selection mode: {mode:?}");
     }
 
     pub fn align_camera(&mut self, dir: ViewDirection) {
@@ -855,12 +839,7 @@ impl<K: GeometryKernel> Editor<K> {
                 };
                 match drag.button {
                     Button::Left => {
-                        if drag.alt
-                            || (self.selection_mode == SelectionMode::Face
-                                && self.selected_face.is_some()
-                                && !drag.additive
-                                && !drag.ctrl)
-                        {
+                        if drag.alt {
                             return self.drag_face_extrude(dx, dy);
                         } else if drag.additive {
                             // Shift + Left Drag = Pan
@@ -1626,10 +1605,6 @@ impl<K: GeometryKernel> Editor<K> {
             }
             Command::SetView(dir) => {
                 self.align_camera(dir);
-                Ok(self.status.clone())
-            }
-            Command::SetSelectionMode(mode) => {
-                self.set_selection_mode(mode);
                 Ok(self.status.clone())
             }
             Command::TranslateSelection(t) => self.move_selection(t),
@@ -3788,18 +3763,6 @@ mod tests {
     }
 
     #[test]
-    fn selection_mode_commands_switch_active_mode() {
-        let mut e = editor();
-        assert_eq!(e.selection_mode(), SelectionMode::Body);
-
-        e.run(Command::SetSelectionMode(SelectionMode::Face));
-        assert_eq!(e.selection_mode(), SelectionMode::Face);
-
-        e.run(Command::SetSelectionMode(SelectionMode::Edge));
-        assert_eq!(e.selection_mode(), SelectionMode::Edge);
-    }
-
-    #[test]
     fn gizmo_translate_selection_moves_selected_body_bounds() {
         let mut e = editor();
         e.run(Command::AddBox);
@@ -4058,13 +4021,9 @@ mod tests {
     }
 
     #[test]
-    fn subobject_face_selection_mode_and_metric_inspection() {
+    fn a_face_of_what_is_selected_is_picked_and_measured() {
         let mut e = editor();
-        assert_eq!(e.selection_mode(), SelectionMode::Body);
         assert_eq!(e.selected_face(), None);
-
-        e.run(Command::SetSelectionMode(SelectionMode::Face));
-        assert_eq!(e.selection_mode(), SelectionMode::Face);
 
         e.run(Command::AddBox);
         let id = e.selection()[0];
@@ -4118,7 +4077,8 @@ mod tests {
     #[test]
     fn interactive_face_extrude_drag_updates_geometry() {
         let mut e = editor();
-        e.run(Command::SetSelectionMode(SelectionMode::Face));
+        // From where that face goes up the screen as it is pulled.
+        e.camera.yaw = -0.75 * std::f64::consts::PI;
         e.run(Command::AddBox);
         let id = e.selection()[0];
 

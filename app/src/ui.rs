@@ -20,8 +20,7 @@ use w3d_core::NodeId;
 use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel, Vec3};
 
 use crate::editor::{
-    Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, SelectionMode,
-    ViewDirection,
+    Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, ViewDirection,
 };
 use crate::files::execute_command;
 use crate::scene::{BAND_COLORS, REFERENCE_COLOR};
@@ -491,19 +490,6 @@ icon!(
     []
 );
 icon!(CLOSE, [[(4., 4.), (12., 12.)], [(12., 4.), (4., 12.)]], []);
-icon!(
-    FACE,
-    [
-        [(8., 1.8), (13.8, 4.8), (8., 7.8), (2.2, 4.8), (8., 1.8)],
-        [(2.2, 8.), (8., 11.), (13.8, 8.)]
-    ],
-    []
-);
-icon!(
-    EDGE,
-    [[(3.4, 12.6), (12.6, 3.4)]],
-    [(2.6, 13.4, 1.2), (13.4, 2.6, 1.2)]
-);
 
 impl Icon {
     fn paint(self, ui: &Ui, rect: Rect, color: Color32) {
@@ -1100,42 +1086,22 @@ fn top_bar<K: GeometryKernel + Default>(
                 execute_command(editor, Command::Redo);
             }
             upright(ui);
-            for (mode, icon, name, key) in [
-                (SelectionMode::Body, BOX, "Select solids", "1"),
-                (SelectionMode::Face, FACE, "Select faces", "2"),
-                (SelectionMode::Edge, EDGE, "Select edges", "3"),
+            // From the other side while Ctrl is down.
+            let other = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            for (axis, near, far) in [
+                (0, ViewDirection::Right, ViewDirection::Left),
+                (1, ViewDirection::Front, ViewDirection::Back),
+                (2, ViewDirection::Top, ViewDirection::Bottom),
             ] {
-                if icon_button(ui, icon, name, key, editor.selection_mode() == mode).clicked() {
-                    execute_command(editor, Command::SetSelectionMode(mode));
+                if view_button(ui, axis, if other { far } else { near }).clicked() {
+                    execute_command(editor, Command::SetView(if other { far } else { near }));
                 }
             }
-            upright(ui);
-            // From the other side while Ctrl is down.
-            let views = if ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-                [
-                    (ViewDirection::Back, "Back"),
-                    (ViewDirection::Left, "Left"),
-                    (ViewDirection::Bottom, "Bottom"),
-                    (ViewDirection::Iso, "3D"),
-                ]
-            } else {
-                [
-                    (ViewDirection::Front, "Front"),
-                    (ViewDirection::Right, "Right"),
-                    (ViewDirection::Top, "Top"),
-                    (ViewDirection::Iso, "3D"),
-                ]
-            };
-            for (view, name) in views {
-                let response = text_button(ui, name, name, false);
-                if response
-                    .on_hover_text(format!(
-                        "Look from: {name}. With Ctrl, from the other side."
-                    ))
-                    .clicked()
-                {
-                    execute_command(editor, Command::SetView(view));
-                }
+            if text_button(ui, "3D", "3D", false)
+                .on_hover_text("Look from a corner")
+                .clicked()
+            {
+                execute_command(editor, Command::SetView(ViewDirection::Iso));
             }
             let some = !editor.selection().is_empty();
             let near = some && ui.input(|i| i.modifiers.shift);
@@ -1221,6 +1187,70 @@ fn card_buttons<K: GeometryKernel + Default>(
             _ => open.settings = !on,
         }
     }
+}
+
+/// Looks along an axis of the room: its letter, and a cube as *3D* shows it with the
+/// side that is looked at filled in, which for the far ones is behind.
+fn view_button(ui: &mut Ui, axis: usize, view: ViewDirection) -> Response {
+    // The corners of the cube on the screen from the top one round to the right,
+    // and the middle, where the nearest and the furthest are.
+    const ROUND: [(f32, f32); 6] = [
+        (8.0, 1.0),
+        (14.0, 4.5),
+        (14.0, 11.5),
+        (8.0, 15.0),
+        (2.0, 11.5),
+        (2.0, 4.5),
+    ];
+    const MIDDLE: (f32, f32) = (8.0, 8.0);
+    // Each side is the middle and three corners that follow each other.
+    let (name, from, sign, first) = match view {
+        ViewDirection::Right => ("Right", "the right", '+', 1),
+        ViewDirection::Left => ("Left", "the left", '−', 4),
+        ViewDirection::Front => ("Front", "the front", '−', 3),
+        ViewDirection::Back => ("Back", "behind", '+', 0),
+        ViewDirection::Top => ("Top", "above", '+', 5),
+        ViewDirection::Bottom => ("Bottom", "below", '−', 2),
+        ViewDirection::Iso => ("3D", "a corner", ' ', 0),
+    };
+    let (letter, colour) = AXES[axis];
+    let (response, ink) = drawn(ui, vec2(38.0, 26.0), name, false);
+    let rect = response.rect;
+    ui.painter().text(
+        rect.left_center() + vec2(10.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(12.5),
+        colour,
+    );
+    let corner = rect.right_center() - vec2(20.0, 8.0);
+    let at = |(x, y): (f32, f32)| corner + vec2(x, y);
+    let side = [
+        at(MIDDLE),
+        at(ROUND[first]),
+        at(ROUND[(first + 1) % 6]),
+        at(ROUND[(first + 2) % 6]),
+    ];
+    ui.painter().add(egui::Shape::convex_polygon(
+        side.to_vec(),
+        colour,
+        Stroke::NONE,
+    ));
+    let stroke = Stroke::new(1.2, ink);
+    ui.painter().add(egui::Shape::closed_line(
+        ROUND.iter().map(|&p| at(p)).collect(),
+        stroke,
+    ));
+    // The edges that meet in the middle: those of the nearest corner, or of the
+    // furthest when it is a side behind that is filled.
+    let behind = first % 2 == 0;
+    for i in 0..3 {
+        let to = ROUND[(2 * i + usize::from(!behind)) % 6];
+        ui.painter().line_segment([at(MIDDLE), at(to)], stroke);
+    }
+    response.on_hover_text(format!(
+        "Look from {from} ({sign}{letter}). With Ctrl, from the other side."
+    ))
 }
 
 /// A button that is only its text. `label` is what it is called where it is not
@@ -3092,6 +3122,25 @@ mod tests {
             harness.run();
             assert!(cards_out(&harness).contains(&"w3d_joint"), "{size:?}");
         }
+    }
+
+    #[test]
+    fn the_axes_look_along_themselves_and_with_ctrl_from_the_other_side() {
+        let mut harness = bench(Editor::new(w3d_kernel_truck::TruckKernel::new()));
+        harness.run();
+        let from = |h: &Harness<'_, Bench<w3d_kernel_truck::TruckKernel>>| {
+            let camera = h.state().editor.camera();
+            camera.eye() - camera.target
+        };
+        click(&mut harness, "Right");
+        assert!(from(&harness).x > 0.0);
+        click(&mut harness, "Front");
+        assert!(from(&harness).y < 0.0);
+        harness.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        harness.run();
+        assert!(harness.query_by_label("Top").is_none());
+        click_held(&mut harness, "Bottom", Modifiers::COMMAND);
+        assert!(from(&harness).z < 0.0);
     }
 
     #[test]

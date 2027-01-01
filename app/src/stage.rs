@@ -584,15 +584,6 @@ fn map_key(key: Key, held: Held) -> Option<Command> {
             ("l", false, _) => Some(Command::SelectLimb),
             ("p", false, _) => Some(Command::PushPullFace(5.0)),
             ("h", false, _) => Some(Command::Shell(1.5)),
-            ("1", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Body,
-            )),
-            ("2", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Face,
-            )),
-            ("3", false, _) => Some(Command::SetSelectionMode(
-                crate::editor::SelectionMode::Edge,
-            )),
             _ => None,
         },
         Key::Delete => Some(Command::DeleteSelected),
