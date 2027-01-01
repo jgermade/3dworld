@@ -528,7 +528,7 @@ impl<K: GeometryKernel> Editor<K> {
         let (d, e) = (up.dot(between), dir.dot(between));
         let lean = a * c - b * b;
         // Looked at along itself, it has no up on the screen.
-        (lean > 1.0e-3 * a * c).then(|| (b * e - c * d) / lean)
+        (lean > 1.0e-3 * a * c).then_some((b * e - c * d) / lean)
     }
 
     /// The arrow's two ends.
