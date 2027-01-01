@@ -181,7 +181,7 @@ async function run({
   // A document written by OpenCASCADE, which the worker must fetch the
   // OpenCASCADE module to open.
   if (occtDocument) params.push('doc=occt');
-  const target = params.length ? `${url}?${params.join('&')}` : url;
+  const target = `${url}viewer.html${params.length ? `?${params.join('&')}` : ""}`;
   const args = ['--no-sandbox', '--enable-unsafe-swiftshader'];
   if (webgpu) {
     args.push('--enable-unsafe-webgpu', '--enable-features=Vulkan');

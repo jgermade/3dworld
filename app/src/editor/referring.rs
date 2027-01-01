@@ -97,6 +97,14 @@ struct Work {
     news: Receiver<News>,
 }
 
+/// Off the thread that draws, where there is another.
+fn apart_from_this(work: impl FnOnce() + Send + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(work);
+    #[cfg(target_arch = "wasm32")]
+    work();
+}
+
 /// Makes a copy of a piece in a kernel of its own.
 fn copied<K: GeometryKernel + Default>(
     piece: &Piece,
@@ -112,7 +120,7 @@ fn copied<K: GeometryKernel + Default>(
 }
 
 fn copy<K: GeometryKernel + Default>(piece: Arc<Piece>, quality: Quality, news: Sender<News>) {
-    std::thread::spawn(move || {
+    apart_from_this(move || {
         // The file is anybody's: a piece nobody thought of has no copy, and
         // the window keeps what is in it.
         let done = catch_unwind(AssertUnwindSafe(|| copied::<K>(&piece, quality)))
@@ -122,7 +130,7 @@ fn copy<K: GeometryKernel + Default>(piece: Arc<Piece>, quality: Quality, news: 
 }
 
 fn measure(piece: Arc<Piece>, mesh: Mesh, body: Body, news: Sender<News>) {
-    std::thread::spawn(move || {
+    apart_from_this(move || {
         let solid = Piece::of_mesh(&mesh);
         let (Some(off), Some(missing)) = (apart(&solid, &piece), apart(&piece, &solid)) else {
             return;
@@ -227,8 +235,8 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     pub(super) fn open_reference(&mut self, path: PathBuf) -> Result<String, String> {
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let bytes = crate::files::read(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let read = w3d_format::three_mf::read(&bytes)
             .map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let found = read.len();
@@ -289,7 +297,7 @@ impl<K: GeometryKernel> Editor<K> {
         // piece of a model has as many outlines as it needs.
         self.doc.set_quality(TO_COPY);
         let all = self.doc.visible_bounds().union(&self.reference_bounds());
-        self.camera.fit(&all);
+        self.camera.fit(&all, self.aspect());
         Ok(message)
     }
 

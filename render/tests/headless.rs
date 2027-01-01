@@ -191,7 +191,7 @@ fn a_document_reaches_the_framebuffer() {
         .collect();
 
     let mut camera = Camera::default();
-    camera.fit(&doc.visible_bounds());
+    camera.fit(&doc.visible_bounds(), 1.0);
 
     let vp = viewport(&h.gpu);
     h.renderer
@@ -251,7 +251,7 @@ fn a_click_in_the_middle_names_the_body_under_it() {
     }];
 
     let mut camera = Camera::default();
-    camera.fit(&doc.visible_bounds());
+    camera.fit(&doc.visible_bounds(), 1.0);
 
     let vp = viewport(&h.gpu);
     let hit = h.renderer.pick(&vp, &camera, W / 2, H / 2, &objects);
@@ -313,7 +313,7 @@ fn a_body_that_crossed_the_worker_boundary_draws_the_same_picture() {
     assert_eq!(remote.deindexed, local.deindexed);
 
     let mut camera = Camera::default();
-    camera.fit(&doc.visible_bounds());
+    camera.fit(&doc.visible_bounds(), 1.0);
 
     let draw = |h: &mut Harness, mesh: &GpuMesh| {
         let (color, depth) = w3d_render::offscreen_targets(&h.gpu.device, W, H);

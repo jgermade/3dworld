@@ -11,6 +11,11 @@ publish.workspace = true
 ## member, so a default-on `threads` would put rayon into `make check` and into
 ## a `make wasm` that builds without atomics, where a pool cannot be started.
 threads = ["dep:wasm-bindgen-rayon", "dep:rayon", "w3d-kernel-truck/parallel"]
+## The desktop's modeller on a canvas: `src/modeller.rs`. A module of its own in
+## `web/dist/modeller/`, so that a page that only draws, and every worker, does
+## not download an interface. Not with `threads`: egui's painter is not made for
+## a shared memory.
+modeller = ["dep:w3d-app", "dep:egui"]
 
 # `cdylib` is what wasm-bindgen needs; `rlib` keeps `cargo check` on the host
 # meaningful, where the crate compiles to nothing at all.
@@ -39,6 +44,8 @@ w3d-wire = { path = "../wire" }
 # repository already specifies, and `w3d-format` depends on nothing that does
 # not build for wasm32 — its zip is its own. See `tessellate_document`.
 w3d-format = { path = "../format" }
+w3d-app = { path = "../app", optional = true }
+egui = { version = "0.36", optional = true }
 wasm-bindgen = "0.2.127"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

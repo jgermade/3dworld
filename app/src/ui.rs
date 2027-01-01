@@ -23,8 +23,8 @@ use crate::editor::{
     Armouring, Axis, Command, Editor, JointKind, Jointing, Kind, Lining, SelectionMode,
     ViewDirection,
 };
+use crate::files::execute_command;
 use crate::scene::{BAND_COLORS, REFERENCE_COLOR};
-use crate::shell::execute_command;
 use w3d_core::reference::BANDS;
 use w3d_core::sections::Sections;
 
@@ -41,6 +41,8 @@ pub const MARK: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3c);
 const GAP: f32 = 10.0;
 const LEFT: f32 = 236.0;
 const RIGHT: f32 = 264.0;
+/// How wide the card on the right is while something is being made.
+const MAKING: f32 = 378.0;
 
 // ---- icons -----------------------------------------------------------------
 
@@ -585,6 +587,22 @@ fn floating<R>(
         .show(ctx, |ui| card().show(ui, add).inner)
 }
 
+/// The card on the right, `wide` from edge to edge.
+fn side_card(
+    ctx: &egui::Context,
+    room: Room,
+    id: &'static str,
+    wide: f32,
+    add: impl FnOnce(&mut Ui),
+) -> Rect {
+    floating(ctx, id, room.right(), egui::Align2::RIGHT_TOP, |ui| {
+        ui.set_width(room.inside(wide));
+        room.scrolled(ui, id, add);
+    })
+    .response
+    .rect
+}
+
 /// Everything a hand-drawn button has in common: what it is called, that it is
 /// a button, and what it looks like under a pointer or with the keyboard on it.
 fn drawn(ui: &mut Ui, size: Vec2, name: &str, on: bool) -> (Response, Color32) {
@@ -769,69 +787,74 @@ pub fn locked(ctx: &egui::Context) -> Modifiers {
     ctx.plugin_or_default::<Locks>().lock().locked
 }
 
-fn keys_card(ctx: &egui::Context, screen: Rect, above: f32) {
+fn keys_card(ctx: &egui::Context, screen: Rect, above: f32) -> Rect {
     let at = pos2(screen.right() - GAP, above - GAP);
-    floating(ctx, "w3d_keys", at, egui::Align2::RIGHT_BOTTOM, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let held = ui.input(|i| i.modifiers);
-            let mut locks = locked(ctx);
-            for (name, key) in [
-                ("Shift", Modifiers::SHIFT),
-                ("Ctrl", Modifiers::CTRL | Modifiers::COMMAND),
-                ("Alt", Modifiers::ALT),
-            ] {
-                let on = locks.contains(key);
-                let (rect, response) = ui.allocate_exact_size(vec2(54.0, 40.0), Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Button,
-                        true,
-                        on,
-                        format!("Lock {name}"),
-                    )
-                });
-                let (fill, ink) = if on {
-                    (MARK, PANEL)
-                } else if response.hovered() || held.contains(key) {
-                    (RAISED, TEXT)
-                } else {
-                    (SURFACE, TEXT)
-                };
-                ui.painter().rect_filled(rect, 8.0, fill);
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        rect,
-                        8.0,
-                        Stroke::new(1.5, TEXT),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    name,
-                    egui::FontId::proportional(13.0),
-                    ink,
+    floating(ctx, "w3d_keys", at, egui::Align2::RIGHT_BOTTOM, lock_keys)
+        .response
+        .rect
+}
+
+fn lock_keys(ui: &mut Ui) {
+    let ctx = &ui.ctx().clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let held = ui.input(|i| i.modifiers);
+        let mut locks = locked(ctx);
+        for (name, key) in [
+            ("Shift", Modifiers::SHIFT),
+            ("Ctrl", Modifiers::CTRL | Modifiers::COMMAND),
+            ("Alt", Modifiers::ALT),
+        ] {
+            let on = locks.contains(key);
+            let (rect, response) = ui.allocate_exact_size(vec2(54.0, 40.0), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    true,
+                    on,
+                    format!("Lock {name}"),
+                )
+            });
+            let (fill, ink) = if on {
+                (MARK, PANEL)
+            } else if response.hovered() || held.contains(key) {
+                (RAISED, TEXT)
+            } else {
+                (SURFACE, TEXT)
+            };
+            ui.painter().rect_filled(rect, 8.0, fill);
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    8.0,
+                    Stroke::new(1.5, TEXT),
+                    egui::StrokeKind::Inside,
                 );
-                if response.clicked() {
-                    locks = Modifiers {
-                        shift: locks.shift ^ key.shift,
-                        ctrl: locks.ctrl ^ key.ctrl,
-                        command: locks.command ^ key.command,
-                        alt: locks.alt ^ key.alt,
-                        ..locks
-                    };
-                    ctx.plugin_or_default::<Locks>().lock().locked = locks;
-                    ctx.request_repaint();
-                }
-                response.on_hover_text(if on {
-                    format!("{name} is locked: press to let it go")
-                } else {
-                    format!("Keep {name} held")
-                });
             }
-        });
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                name,
+                egui::FontId::proportional(13.0),
+                ink,
+            );
+            if response.clicked() {
+                locks = Modifiers {
+                    shift: locks.shift ^ key.shift,
+                    ctrl: locks.ctrl ^ key.ctrl,
+                    command: locks.command ^ key.command,
+                    alt: locks.alt ^ key.alt,
+                    ..locks
+                };
+                ctx.plugin_or_default::<Locks>().lock().locked = locks;
+                ctx.request_repaint();
+            }
+            response.on_hover_text(if on {
+                format!("{name} is locked: press to let it go")
+            } else {
+                format!("Keep {name} held")
+            });
+        }
     });
 }
 
@@ -843,6 +866,142 @@ pub struct Counts {
     pub triangles: u32,
 }
 
+/// Below this the cards at the sides, the bar between them and what is worked on
+/// do not all fit: a tablet, a phone, half a screen.
+const WIDE: f32 = 1100.0;
+/// And below these there is room for one card and the scene under it.
+const SINGLE: Vec2 = vec2(700.0, 560.0);
+
+/// How the cards share the window.
+#[derive(Clone, Copy)]
+struct Room {
+    screen: Rect,
+    /// The bar goes from side to side with the cards under it, which can be put
+    /// away with a button each.
+    narrow: bool,
+    /// One card at a time.
+    single: bool,
+    /// Where the cards at the sides begin.
+    top: f32,
+    /// Where they have to have ended.
+    bottom: f32,
+}
+
+impl Room {
+    fn new(screen: Rect) -> Self {
+        Self {
+            screen,
+            narrow: screen.width() < WIDE,
+            single: screen.width() < SINGLE.x || screen.height() < SINGLE.y,
+            top: screen.top() + GAP,
+            bottom: screen.bottom() - GAP,
+        }
+    }
+
+    /// The middle of what the cards at the sides leave.
+    fn middle(&self) -> f32 {
+        if self.narrow {
+            self.screen.center().x
+        } else {
+            (self.screen.left() + LEFT + self.screen.right() - RIGHT) / 2.0
+        }
+    }
+
+    fn left(&self) -> egui::Pos2 {
+        pos2(self.screen.left() + GAP, self.top)
+    }
+
+    fn right(&self) -> egui::Pos2 {
+        pos2(self.screen.right() - GAP, self.top)
+    }
+
+    /// What is inside a card `wide` from edge to edge, or as wide as there is.
+    fn inside(&self, wide: f32) -> f32 {
+        wide.min(self.screen.width() - 2.0 * GAP) - 22.0
+    }
+
+    /// Scrolls what is taller than its place, where a place is short.
+    fn scrolled(&self, ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+        if !self.narrow {
+            return add(ui);
+        }
+        let tall = (self.bottom - self.top - 22.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .max_height(tall)
+            .min_scrolled_height(tall)
+            .auto_shrink([false, true])
+            .show(ui, add);
+    }
+}
+
+/// Whether what is being made has the card on the right.
+fn making<K: GeometryKernel + Default>(editor: &Editor<K>) -> bool {
+    editor.jointing().is_some()
+        || editor.armouring().is_some()
+        || editor.lining().is_some()
+        || editor.sections().is_some()
+}
+
+/// Which cards are out in a narrow window.
+#[derive(Clone, Copy, PartialEq)]
+struct Open {
+    add: bool,
+    parts: bool,
+    settings: bool,
+    /// Whether something was being made, whose card comes out as it begins.
+    making: bool,
+}
+
+impl Open {
+    const NONE: Self = Self {
+        add: false,
+        parts: false,
+        settings: false,
+        making: false,
+    };
+
+    fn id() -> egui::Id {
+        egui::Id::new("w3d_open")
+    }
+
+    /// What was out, changed by what has begun or ended since.
+    fn now<K: GeometryKernel + Default>(
+        ctx: &egui::Context,
+        editor: &Editor<K>,
+        room: Room,
+    ) -> Self {
+        let making = making(editor);
+        let mut open = ctx.data(|d| d.get_temp(Self::id())).unwrap_or(Self {
+            add: true,
+            parts: !room.single,
+            settings: !room.single,
+            making: false,
+        });
+        if room.single {
+            if making != open.making {
+                open = Self {
+                    settings: making,
+                    ..Self::NONE
+                };
+            }
+            // It may have been wider a moment ago.
+            if open.settings {
+                open = Self {
+                    settings: true,
+                    ..Self::NONE
+                };
+            } else if open.add {
+                open.parts = false;
+            }
+        } else if making {
+            open.settings = true;
+        }
+        open.making = making;
+        open
+    }
+}
+
 /// Draws every card and returns the part of the window they leave free, which
 /// is where a manipulator may be drawn and grabbed.
 pub fn cards<K: GeometryKernel + Default>(
@@ -852,32 +1011,88 @@ pub fn cards<K: GeometryKernel + Default>(
     show_lines: &mut bool,
     counts: Counts,
 ) -> Rect {
-    let screen = ctx.viewport_rect();
-    let bar = top_bar(ctx, screen, editor, show_grid, show_lines);
-    let add = add_card(ctx, screen, editor);
-    parts_card(ctx, screen, add.bottom() + GAP, editor);
-    inspector(ctx, screen, editor);
-    let bottom = bottom_bar(ctx, screen, editor, counts);
-    Rect::from_min_max(
-        pos2(screen.left() + GAP + LEFT, bar.bottom()),
-        pos2(screen.right() - GAP - RIGHT, bottom.top()),
-    )
+    let mut room = Room::new(ctx.viewport_rect());
+    let screen = room.screen;
+    if !room.narrow {
+        let bar = top_bar(ctx, room, editor, None, show_grid, show_lines);
+        let add = add_card(ctx, room, editor);
+        parts_card(ctx, room, add.bottom() + GAP, editor);
+        // The cards of what is being made are wider than the one the bar keeps
+        // clear of.
+        if bar.right() + GAP + MAKING > screen.right() - GAP && making(editor) {
+            room.top = bar.bottom() + GAP;
+        }
+        inspector(ctx, room, editor);
+        let bottom = bottom_bar(ctx, room, editor, counts);
+        return Rect::from_min_max(
+            pos2(screen.left() + GAP + LEFT, bar.bottom()),
+            pos2(screen.right() - GAP - RIGHT, bottom.top()),
+        );
+    }
+
+    let mut open = Open::now(ctx, editor, room);
+    let bar = top_bar(ctx, room, editor, Some(&mut open), show_grid, show_lines);
+    let bottom = bottom_bar(ctx, room, editor, counts);
+    room.top = bar.bottom() + GAP;
+    room.bottom = bottom.top() - GAP;
+    let mut free = Rect::from_min_max(
+        pos2(screen.left(), bar.bottom()),
+        pos2(screen.right(), bottom.top()),
+    );
+    let mut below = room.top;
+    if open.add {
+        let (before, drew) = (editor.document().changes(), editor.sketch_state().active);
+        let card = add_card(ctx, room, editor);
+        below = card.bottom() + GAP;
+        free.min.x = card.right();
+        if room.single {
+            free = Rect::from_min_max(pos2(screen.left(), card.bottom()), free.max);
+            // It has done what it was out for, and is over what was added.
+            if before != editor.document().changes() || drew != editor.sketch_state().active {
+                open.add = false;
+                ctx.request_repaint();
+            }
+        }
+    }
+    if open.parts {
+        let card = parts_card(ctx, room, below, editor);
+        if room.single {
+            free.min.y = card.bottom();
+        } else {
+            free.min.x = card.right();
+        }
+    }
+    if open.settings
+        && let Some(card) = inspector(ctx, room, editor)
+    {
+        if room.single {
+            free.min.y = card.bottom();
+        } else {
+            free.max.x = card.left();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(Open::id(), open));
+    free
 }
 
 fn top_bar<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
+    open: Option<&mut Open>,
     show_grid: &mut bool,
     show_lines: &mut bool,
 ) -> Rect {
-    let middle = (screen.left() + LEFT + screen.right() - RIGHT) / 2.0;
-    let at = pos2(middle, screen.top() + GAP);
+    let at = pos2(room.middle(), room.top);
     floating(ctx, "w3d_top", at, egui::Align2::CENTER_TOP, |ui| {
-        ui.horizontal(|ui| {
+        in_rows(ui, room, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             file_menu(ui, editor);
             upright(ui);
+            if let Some(open) = open {
+                card_buttons(ui, room, editor, open);
+                upright(ui);
+            }
             if icon_button(ui, UNDO, "Undo", "Ctrl Z", false).clicked() {
                 execute_command(editor, Command::Undo);
             }
@@ -912,18 +1127,7 @@ fn top_bar<K: GeometryKernel + Default>(
                 ]
             };
             for (view, name) in views {
-                let galley = ui.painter().layout_no_wrap(
-                    name.to_owned(),
-                    egui::FontId::proportional(12.5),
-                    MUTED,
-                );
-                let size = vec2(galley.size().x + 14.0, 26.0);
-                let (response, ink) = drawn(ui, size, name, false);
-                ui.painter().galley_with_override_text_color(
-                    response.rect.center() - galley.size() / 2.0,
-                    galley,
-                    ink,
-                );
+                let response = text_button(ui, name, name, false);
                 if response
                     .on_hover_text(format!(
                         "Look from: {name}. With Ctrl, from the other side."
@@ -968,6 +1172,71 @@ fn top_bar<K: GeometryKernel + Default>(
     })
     .response
     .rect
+}
+
+/// One row, or as many as it takes where there is no room for one.
+fn in_rows(ui: &mut Ui, room: Room, add: impl FnOnce(&mut Ui)) {
+    if room.narrow {
+        ui.set_max_width(room.inside(f32::INFINITY));
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal_wrapped(add);
+    } else {
+        ui.horizontal(add);
+    }
+}
+
+/// Brings out and puts away the cards that a wide window always shows.
+fn card_buttons<K: GeometryKernel + Default>(
+    ui: &mut Ui,
+    room: Room,
+    editor: &Editor<K>,
+    open: &mut Open,
+) {
+    let was = *open;
+    let about = was.making || !editor.selection().is_empty() || editor.chosen_piece().is_some();
+    for (name, enabled) in [("Add", true), ("Parts", true), ("Settings", about)] {
+        let on = match name {
+            "Add" => was.add,
+            "Parts" => was.parts,
+            _ => was.settings && about,
+        };
+        let pressed = ui.add_enabled_ui(enabled, |ui| {
+            text_button(ui, name, &format!("{name} card"), on)
+                .on_hover_text(if on { "Put it away" } else { "Bring it out" })
+                .on_disabled_hover_text("Select a part first")
+                .clicked()
+        });
+        if !pressed.inner {
+            continue;
+        }
+        if room.single {
+            *open = Open {
+                making: was.making,
+                ..Open::NONE
+            };
+        }
+        match name {
+            "Add" => open.add = !on,
+            "Parts" => open.parts = !on,
+            _ => open.settings = !on,
+        }
+    }
+}
+
+/// A button that is only its text. `label` is what it is called where it is not
+/// seen, for when the text alone does not say it.
+fn text_button(ui: &mut Ui, text: &str, label: &str, on: bool) -> Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.5), MUTED);
+    let size = vec2(galley.size().x + 14.0, 26.0);
+    let (response, ink) = drawn(ui, size, label, on);
+    ui.painter().galley_with_override_text_color(
+        response.rect.center() - galley.size() / 2.0,
+        galley,
+        ink,
+    );
+    response
 }
 
 fn file_menu<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
@@ -1021,85 +1290,88 @@ fn file_menu<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
 
 fn add_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
 ) -> Rect {
-    let at = screen.left_top() + vec2(GAP, GAP);
-    floating(ctx, "w3d_add", at, egui::Align2::LEFT_TOP, |ui| {
+    floating(ctx, "w3d_add", room.left(), egui::Align2::LEFT_TOP, |ui| {
         ui.set_width(LEFT - 22.0);
-        heading(ui, "Add");
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        ui.horizontal(|ui| {
-            if tile(ui, BOX, "Box", "B").clicked() {
-                add(ui, editor, Command::AddBox);
-            }
-            if tile(ui, SPHERE, "Sphere", "S").clicked() {
-                add(ui, editor, Command::AddSphere);
-            }
-            if tile(ui, CYLINDER, "Cylinder", "C").clicked() {
-                add(ui, editor, Command::AddCylinder);
-            }
-        });
-        ui.horizontal(|ui| {
-            // A loft between *two* circles, which every backend does:
-            // `MultiSectionLoft` is about a third section, so guarding this
-            // with it would grey out a control that works — the failure a
-            // capability query is supposed to remove, arriving by way of it.
-            if tile(ui, CONE, "Cone", "").clicked() {
-                add(ui, editor, Command::AddLoft);
-            }
-            if tile(ui, PEN, "Sketch", "").clicked() {
-                execute_command(editor, Command::EnterSketchMode);
-            }
-            if tile(ui, GROUP, "Group", "").clicked() {
-                execute_command(editor, Command::AddGroup);
-            }
-        });
-        ui.horizontal(|ui| {
-            // Its outline is one curve through many sections, and a build has to
-            // have both.
-            let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
-                .into_iter()
-                .find(|&cap| !editor.supports(cap));
-            if capable(
-                ui,
-                editor,
-                lacking.unwrap_or(Capability::SmoothProfile),
-                |ui| tile(ui, SECTIONS, "Sections", "N"),
-            ) {
-                execute_command(editor, Command::StartSections);
-            }
-            if tile(ui, EXTRUDE, "Extrusion", "").clicked() {
-                add(ui, editor, Command::AddExtrude);
-            }
-            if tile(ui, REVOLVE, "Revolved", "").clicked() {
-                add(ui, editor, Command::AddRevolve);
-            }
-        });
-        ui.horizontal(|ui| {
-            let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
-                .into_iter()
-                .find(|&cap| !editor.supports(cap));
-            if capable(
-                ui,
-                editor,
-                lacking.unwrap_or(Capability::SmoothProfile),
-                |ui| tile(ui, CLAY, "Clay", ""),
-            ) {
-                execute_command(editor, Command::StartClay);
-            }
-            // Gated because this path has three points and so bends. A backend
-            // that sweeps only in a straight line declines it, which is why
-            // the capability is named for the bend and not for the sweep.
-            if capable(ui, editor, Capability::BentSweep, |ui| {
-                tile(ui, SWEEP, "Sweep", "")
-            }) {
-                add(ui, editor, Command::AddSweep);
-            }
-        });
+        room.scrolled(ui, "w3d_add_all", |ui| add_tiles(ui, editor));
     })
     .response
     .rect
+}
+
+fn add_tiles<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
+    heading(ui, "Add");
+    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+    ui.horizontal(|ui| {
+        if tile(ui, BOX, "Box", "B").clicked() {
+            add(ui, editor, Command::AddBox);
+        }
+        if tile(ui, SPHERE, "Sphere", "S").clicked() {
+            add(ui, editor, Command::AddSphere);
+        }
+        if tile(ui, CYLINDER, "Cylinder", "C").clicked() {
+            add(ui, editor, Command::AddCylinder);
+        }
+    });
+    ui.horizontal(|ui| {
+        // A loft between *two* circles, which every backend does:
+        // `MultiSectionLoft` is about a third section, so guarding this
+        // with it would grey out a control that works — the failure a
+        // capability query is supposed to remove, arriving by way of it.
+        if tile(ui, CONE, "Cone", "").clicked() {
+            add(ui, editor, Command::AddLoft);
+        }
+        if tile(ui, PEN, "Sketch", "").clicked() {
+            execute_command(editor, Command::EnterSketchMode);
+        }
+        if tile(ui, GROUP, "Group", "").clicked() {
+            execute_command(editor, Command::AddGroup);
+        }
+    });
+    ui.horizontal(|ui| {
+        // Its outline is one curve through many sections, and a build has to
+        // have both.
+        let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
+            .into_iter()
+            .find(|&cap| !editor.supports(cap));
+        if capable(
+            ui,
+            editor,
+            lacking.unwrap_or(Capability::SmoothProfile),
+            |ui| tile(ui, SECTIONS, "Sections", "N"),
+        ) {
+            execute_command(editor, Command::StartSections);
+        }
+        if tile(ui, EXTRUDE, "Extrusion", "").clicked() {
+            add(ui, editor, Command::AddExtrude);
+        }
+        if tile(ui, REVOLVE, "Revolved", "").clicked() {
+            add(ui, editor, Command::AddRevolve);
+        }
+    });
+    ui.horizontal(|ui| {
+        let lacking = [Capability::SmoothProfile, Capability::MultiSectionLoft]
+            .into_iter()
+            .find(|&cap| !editor.supports(cap));
+        if capable(
+            ui,
+            editor,
+            lacking.unwrap_or(Capability::SmoothProfile),
+            |ui| tile(ui, CLAY, "Clay", ""),
+        ) {
+            execute_command(editor, Command::StartClay);
+        }
+        // Gated because this path has three points and so bends. A backend
+        // that sweeps only in a straight line declines it, which is why
+        // the capability is named for the bend and not for the sweep.
+        if capable(ui, editor, Capability::BentSweep, |ui| {
+            tile(ui, SWEEP, "Sweep", "")
+        }) {
+            add(ui, editor, Command::AddSweep);
+        }
+    });
 }
 
 /// Adds a shape, and with Shift held puts it where the selection is.
@@ -1120,17 +1392,22 @@ fn add<K: GeometryKernel + Default>(ui: &Ui, editor: &mut Editor<K>, shape: Comm
 /// fold a group and the eye to hide.
 fn parts_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    all: Room,
     top: f32,
     editor: &mut Editor<K>,
-) {
-    let room = (screen.bottom() - GAP - top - 112.0).max(60.0);
+) -> Rect {
+    let end = if all.narrow {
+        all.bottom - 52.0
+    } else {
+        all.bottom - 112.0
+    };
+    let room = (end - top).max(60.0);
     // The model that is worked from has a list of its own under this one.
     let (room, below) = match editor.referring() {
         Some(_) => (room * 0.3, room * 0.7 - 74.0),
         None => (room, 0.0),
     };
-    let at = pos2(screen.left() + GAP, top);
+    let at = pos2(all.left().x, top);
     floating(ctx, "w3d_parts", at, egui::Align2::LEFT_TOP, |ui| {
         ui.set_width(LEFT - 22.0);
         // An area is otherwise as tall as it first was.
@@ -1167,7 +1444,9 @@ fn parts_card<K: GeometryKernel + Default>(
             });
         ui.data_mut(|d| d.insert_temp(folded_id, folded));
         reference_list(ui, below, editor);
-    });
+    })
+    .response
+    .rect
 }
 
 fn shade([r, g, b]: [u8; 3]) -> Color32 {
@@ -1655,46 +1934,39 @@ const PALETTE: [(&str, [u8; 3]); 11] = [
 /// selected, group or solid.
 fn inspector<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
-) {
+) -> Option<Rect> {
     if let Some(made) = editor.jointing().copied() {
-        joint_card(ctx, screen, editor, made);
-        return;
+        return Some(joint_card(ctx, room, editor, made));
     }
     if let Some(made) = editor.armouring().cloned() {
-        armour_card(ctx, screen, editor, &made);
-        return;
+        return Some(armour_card(ctx, room, editor, &made));
     }
     if let Some(line) = editor.lining().cloned() {
-        line_card(ctx, screen, editor, &line);
-        return;
+        return Some(line_card(ctx, room, editor, &line));
     }
     if let Some(sections) = editor.sections().cloned() {
-        sections_card(ctx, screen, editor, sections);
-        return;
+        return Some(sections_card(ctx, room, editor, sections));
     }
     let selected = editor.selection();
-    let at = screen.right_top() + vec2(-GAP, GAP);
     let chosen = editor.chosen_piece();
     if let Some((i, name, size)) = chosen.map(|(i, p)| (i, p.name.clone(), p.piece.bounds().size()))
         && selected.is_empty()
     {
-        floating(ctx, "w3d_piece", at, egui::Align2::RIGHT_TOP, |ui| {
-            ui.set_width(RIGHT - 22.0);
+        let card = side_card(ctx, room, "w3d_piece", RIGHT, |ui| {
             heading(ui, &name);
             ui.label(muted("A piece of the model worked from"));
             ui.label(format!("{:.1} × {:.1} × {:.1} mm", size.x, size.y, size.z));
             ui.separator();
             deviation(ui, editor, i);
         });
-        return;
+        return Some(card);
     }
     if selected.is_empty() {
-        return;
+        return None;
     }
-    floating(ctx, "w3d_inspector", at, egui::Align2::RIGHT_TOP, |ui| {
-        ui.set_width(RIGHT - 22.0);
+    let card = side_card(ctx, room, "w3d_inspector", RIGHT, |ui| {
         if let [id] = selected[..] {
             name_field(ui, editor, id);
         } else {
@@ -1748,21 +2020,20 @@ fn inspector<K: GeometryKernel + Default>(
             deviation(ui, editor, piece);
         }
     });
+    Some(card)
 }
 
 /// The table a solid made of sections is typed into, a row for each, from the
 /// top down as they stand. Tab goes from one number to the next.
 fn sections_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
     mut made: Sections,
-) {
+) -> Rect {
     let before = made.clone();
     let (mut finish, mut cancel) = (false, false);
-    let at = screen.right_top() + vec2(-GAP, GAP);
-    floating(ctx, "w3d_sections", at, egui::Align2::RIGHT_TOP, |ui| {
-        ui.set_width(356.0);
+    let card = side_card(ctx, room, "w3d_sections", MAKING, |ui| {
         ui.horizontal(|ui| {
             heading(ui, "Shape");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1783,7 +2054,7 @@ fn sections_card<K: GeometryKernel + Default>(
             .on_hover_text("From round to square, seen from above");
         }
         if editor.numbers() {
-            numbers_table(ui, screen, &mut made);
+            numbers_table(ui, room, &mut made);
         }
         ui.add_space(4.0);
         // Under the numbers and not in the bar below, which is half a window
@@ -1818,20 +2089,19 @@ fn sections_card<K: GeometryKernel + Default>(
     } else if cancel {
         execute_command(editor, Command::CancelSections);
     }
+    card
 }
 
 /// How thick the armour is and the frame in it, before it is put on.
 fn armour_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
     made: &Armouring,
-) {
+) -> Rect {
     let mut armour = made.armour;
     let mut finish = false;
-    let at = screen.right_top() + vec2(-GAP, GAP);
-    floating(ctx, "w3d_armour", at, egui::Align2::RIGHT_TOP, |ui| {
-        ui.set_width(356.0);
+    let card = side_card(ctx, room, "w3d_armour", MAKING, |ui| {
         heading(ui, "Armour");
         ui.label(match made.parts[..] {
             [one] => format!("Over {}", editor.name_of(one)),
@@ -1867,17 +2137,16 @@ fn armour_card<K: GeometryKernel + Default>(
     {
         execute_command(editor, Command::FinishArmour);
     }
+    card
 }
 
 fn line_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
     line: &Lining,
-) {
-    let at = screen.right_top() + vec2(-GAP, GAP);
-    floating(ctx, "w3d_line", at, egui::Align2::RIGHT_TOP, |ui| {
-        ui.set_width(356.0);
+) -> Rect {
+    side_card(ctx, room, "w3d_line", MAKING, |ui| {
         heading(ui, "Line");
         ui.label(muted("Drag along a part to cut a line into it"));
         ui.spacing_mut().slider_width = 200.0;
@@ -1895,22 +2164,20 @@ fn line_card<K: GeometryKernel + Default>(
         if action(ui, CHECK, "Done drawing", "Esc").clicked() {
             execute_command(editor, Command::EndLine);
         }
-    });
+    })
 }
 
 /// What kind of joint, how large, how tight and which way it folds, while it is
 /// being placed.
 fn joint_card<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
     made: Jointing,
-) {
+) -> Rect {
     let mut joint = made.joint;
     let mut fold = made.fold;
-    let at = screen.right_top() + vec2(-GAP, GAP);
-    floating(ctx, "w3d_joint", at, egui::Align2::RIGHT_TOP, |ui| {
-        ui.set_width(356.0);
+    let card = side_card(ctx, room, "w3d_joint", MAKING, |ui| {
         let (on, under) = (editor.name_of(made.on), editor.name_of(made.under));
         let hinge = made.kind == JointKind::Hinge;
         if made.is_cut() {
@@ -2022,10 +2289,11 @@ fn joint_card<K: GeometryKernel + Default>(
     {
         execute_command(editor, Command::FinishJoint);
     }
+    card
 }
 
 /// Every section as numbers, for a shape that is known and not felt for.
-fn numbers_table(ui: &mut Ui, screen: Rect, made: &mut Sections) {
+fn numbers_table(ui: &mut Ui, room: Room, made: &mut Sections) {
     const COLUMNS: [&str; 5] = ["Height", "Width", "Depth", "Right", "Back"];
     ui.separator();
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -2045,7 +2313,7 @@ fn numbers_table(ui: &mut Ui, screen: Rect, made: &mut Sections) {
     let mut gone = None;
     let removable = made.list.len() > 2;
     // Pulling puts sections in as it needs them, more than a card can hold.
-    let tall = (screen.height() - 420.0).max(120.0);
+    let tall = (room.screen.height() - 420.0).max(120.0);
     egui::ScrollArea::vertical()
         .max_height(tall)
         .show(ui, |ui| {
@@ -2341,18 +2609,30 @@ fn turning<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
 /// happened and what the mouse does.
 fn bottom_bar<K: GeometryKernel + Default>(
     ctx: &egui::Context,
-    screen: Rect,
+    room: Room,
     editor: &mut Editor<K>,
     counts: Counts,
 ) -> Rect {
-    let middle = (screen.left() + LEFT + screen.right() - RIGHT) / 2.0;
+    let screen = room.screen;
+    let touch = ctx.input(egui::InputState::has_touch_screen);
     let hint = floating(
         ctx,
         "w3d_status",
         screen.left_bottom() + vec2(GAP, -GAP),
         egui::Align2::LEFT_BOTTOM,
         |ui| {
-            ui.set_width(screen.width() - 2.0 * GAP - 22.0);
+            ui.set_width(room.inside(f32::INFINITY));
+            if room.single {
+                // What happened, and the keys beside it: it has no room for more.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    lock_keys(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let said = egui::RichText::new(editor.status()).size(12.5);
+                        ui.add(egui::Label::new(said).truncate());
+                    });
+                });
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(editor.status()).size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2366,6 +2646,8 @@ fn bottom_bar<K: GeometryKernel + Default>(
                     } else if held.shift {
                         "Shift · Drag: pan · Click: add to the selection · Handle: snap · \
                          Add: place it there"
+                    } else if touch {
+                        "Tap: select · Drag: turn · Two fingers: move and zoom"
                     } else {
                         "Click: select · Drag: orbit · Wheel: zoom · Shift, Ctrl, Alt: more"
                     };
@@ -2378,10 +2660,16 @@ fn bottom_bar<K: GeometryKernel + Default>(
     )
     .response
     .rect;
-    keys_card(ctx, screen, hint.top());
-    let at = pos2(middle, hint.top() - GAP);
+    let mut above = hint.top();
+    if !room.single {
+        let keys = keys_card(ctx, screen, above);
+        if room.narrow {
+            above = keys.top();
+        }
+    }
+    let at = pos2(room.middle(), above - GAP);
     floating(ctx, "w3d_actions", at, egui::Align2::CENTER_BOTTOM, |ui| {
-        ui.horizontal(|ui| {
+        in_rows(ui, room, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             actions(ui, editor);
         });
@@ -2669,25 +2957,30 @@ mod tests {
 
     /// Every card, drawn with no window over `editor`.
     fn bench<K: GeometryKernel + Default>(editor: Editor<K>) -> Harness<'static, Bench<K>> {
-        let mut harness = Harness::builder()
-            .with_size(vec2(1200.0, 800.0))
-            .build_ui_state(
-                |ui, bench: &mut Bench<K>| {
-                    style(ui.ctx());
-                    cards(
-                        ui.ctx(),
-                        &mut bench.editor,
-                        &mut bench.grid,
-                        &mut bench.lines,
-                        Counts::default(),
-                    );
-                },
-                Bench {
-                    editor,
-                    grid: true,
-                    lines: true,
-                },
-            );
+        bench_of(editor, vec2(1200.0, 800.0))
+    }
+
+    fn bench_of<K: GeometryKernel + Default>(
+        editor: Editor<K>,
+        size: Vec2,
+    ) -> Harness<'static, Bench<K>> {
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            |ui, bench: &mut Bench<K>| {
+                style(ui.ctx());
+                cards(
+                    ui.ctx(),
+                    &mut bench.editor,
+                    &mut bench.grid,
+                    &mut bench.lines,
+                    Counts::default(),
+                );
+            },
+            Bench {
+                editor,
+                grid: true,
+                lines: true,
+            },
+        );
         harness.run();
         harness
     }
@@ -2727,6 +3020,98 @@ mod tests {
         harness.run();
         harness.event(egui::Event::ModifiersChanged(held));
         harness.run();
+    }
+
+    /// The cards that are out, once it is seen that each is in the window and
+    /// none is over another.
+    fn cards_out<K: GeometryKernel + Default>(
+        harness: &Harness<'_, Bench<K>>,
+    ) -> Vec<&'static str> {
+        let screen = harness.ctx.viewport_rect();
+        let out: Vec<(&str, Rect)> = [
+            "w3d_top",
+            "w3d_add",
+            "w3d_parts",
+            "w3d_inspector",
+            "w3d_joint",
+            "w3d_actions",
+            "w3d_keys",
+            "w3d_status",
+        ]
+        .into_iter()
+        .filter(|name| {
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(*name));
+            harness.ctx.memory(|m| m.areas().is_visible(&layer))
+        })
+        .filter_map(|name| {
+            let rect = harness.ctx.memory(|m| m.area_rect(egui::Id::new(name)))?;
+            Some((name, rect))
+        })
+        .collect();
+        for (i, (name, rect)) in out.iter().enumerate() {
+            assert!(
+                screen.expand(0.5).contains_rect(*rect),
+                "{name} is at {rect:?} in {screen:?}"
+            );
+            for (other, there) in &out[i + 1..] {
+                let shared = rect.intersect(*there);
+                assert!(
+                    !shared.is_positive(),
+                    "{name} {rect:?} is over {other} {there:?} in {screen:?}"
+                );
+            }
+        }
+        out.into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn no_card_is_over_another_whatever_the_window() {
+        for size in [
+            vec2(1200.0, 800.0),
+            vec2(1100.0, 700.0),
+            vec2(1024.0, 720.0),
+            vec2(810.0, 1050.0),
+            vec2(844.0, 360.0),
+            vec2(412.0, 800.0),
+            vec2(360.0, 600.0),
+        ] {
+            let mut harness = bench_of(Editor::new(w3d_kernel_truck::TruckKernel::new()), size);
+            harness.run();
+            assert!(cards_out(&harness).contains(&"w3d_add"), "{size:?}");
+            click(&mut harness, "Box");
+            cards_out(&harness);
+            for card in ["Parts card", "Settings card"] {
+                if harness.query_by_label(card).is_some() {
+                    click(&mut harness, card);
+                    cards_out(&harness);
+                    click(&mut harness, card);
+                    cards_out(&harness);
+                }
+            }
+            harness.state_mut().editor.run(Command::StartJoint);
+            harness.run();
+            assert!(cards_out(&harness).contains(&"w3d_joint"), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_shows_one_card_and_puts_it_away_once_a_shape_is_added() {
+        let mut harness = bench_of(
+            Editor::new(w3d_kernel_truck::TruckKernel::new()),
+            vec2(412.0, 800.0),
+        );
+        harness.run();
+        click(&mut harness, "Box");
+        let all = ["w3d_top", "w3d_actions", "w3d_status"];
+        assert_eq!(cards_out(&harness), all, "only the scene and its bars");
+        click(&mut harness, "Settings card");
+        assert!(cards_out(&harness).contains(&"w3d_inspector"));
+        click(&mut harness, "Parts card");
+        let out = cards_out(&harness);
+        assert!(out.contains(&"w3d_parts") && !out.contains(&"w3d_inspector"));
+        // Its keys are in the bar at the bottom.
+        click(&mut harness, "Lock Shift");
+        assert!(locked(&harness.ctx).shift);
     }
 
     /// Every control a capability guards, and whether it is in the File menu.

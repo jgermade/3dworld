@@ -1,0 +1,1912 @@
+//! Everything over the canvas that is not the window it is in.
+//!
+//! The desktop's window ([`crate::shell`]) and the browser's page (`w3d-web`)
+//! both hold one [`Stage`] and tell it what a pointer, a finger or a key did, so
+//! that there is one interface and not two. What it needs of its host is a
+//! surface, egui's input for the frame, and somebody to carry out what egui asks
+//! for in return: a cursor, the clipboard, a keyboard on the screen.
+//!
+//! **egui draws in the same render pass as the scene.** That is not a detail —
+//! it is the reason egui was chosen over a DOM framework at all, recorded in
+//! `STACK.md`: on the desktop, compositing a webview over a wgpu surface has
+//! only two answers and both are bad. One surface, one pass, nothing to
+//! composite.
+
+use w3d_core::kernel::{BooleanOp, Capability, GeometryKernel};
+use w3d_render::{Gpu, PickPending, Renderer, Viewport};
+
+use crate::editor::{Button, Command, Editor, Input, Reaction};
+use crate::files::execute_command;
+use crate::gizmo;
+use crate::scene::Scene;
+use crate::touch::{Fingers, Held, Phase};
+use crate::ui;
+
+/// What the manipulators are doing, as the window's event handling needs to
+/// know it.
+///
+/// `dragging` takes the pointer away from the camera; `open` takes only the
+/// `Escape` key, because a readout that is merely open must not stop the
+/// viewport orbiting — the version this replaced could not tell the two apart
+/// and left the mouse stuck down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GizmoStatus {
+    pub dragging: bool,
+    pub open: bool,
+    /// Its readout is to go, because of something that was not done in it.
+    pub shut: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    Select { additive: bool },
+    Hover,
+}
+
+/// What a frame leaves its host to do.
+pub struct Drawn {
+    pub platform: egui::PlatformOutput,
+    /// Over the scene. What egui wants over a card is in `platform`.
+    pub cursor: egui::CursorIcon,
+    /// How soon egui wants another.
+    pub again: std::time::Duration,
+    /// What is on the screen, if egui was asked to say. See [`ui_map`].
+    pub map: Option<String>,
+}
+
+pub struct Stage<K: GeometryKernel + Default> {
+    pub gpu: Gpu,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    depth: wgpu::Texture,
+    renderer: Renderer,
+    scene: Scene,
+    egui: egui::Context,
+    egui_renderer: egui_wgpu::Renderer,
+    pub editor: Editor<K>,
+    pending: Option<(PickPending, PendingKind)>,
+    /// What is held on the keyboard, and not what is locked on the screen.
+    keys: Held,
+    fingers: Fingers,
+    cursor: (f64, f64),
+    gizmo: GizmoStatus,
+    redraw: bool,
+    pub frames: u32,
+}
+
+impl<K: GeometryKernel + Default + 'static> Stage<K> {
+    /// `usage` is what the surface is for besides being drawn to.
+    pub fn new(
+        gpu: Gpu,
+        surface: wgpu::Surface<'static>,
+        (width, height): (u32, u32),
+        usage: wgpu::TextureUsages,
+        kernel: K,
+    ) -> Result<Self, String> {
+        let caps = surface.get_capabilities(&gpu.adapter);
+        // What the surface says it prefers.
+        let format = *caps
+            .formats
+            .first()
+            .ok_or_else(|| String::from("the surface supports no format at all"))?;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (usage & caps.usages),
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            view_formats: vec![],
+        };
+        surface.configure(&gpu.device, &config);
+        let renderer = Renderer::new(&gpu.device, format);
+        let depth = depth_texture(&gpu.device, config.width, config.height);
+        // The depth format must match the pass egui will be recorded into,
+        // and that pass is the scene's — one surface, one pass.
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            format,
+            egui_wgpu::RendererOptions {
+                depth_stencil_format: Some(w3d_render::DEPTH_FORMAT),
+                ..Default::default()
+            },
+        );
+        let egui = egui::Context::default();
+        ui::style(&egui);
+        let mut editor = Editor::new(kernel);
+        editor.set_viewport(config.width, config.height);
+        Ok(Self {
+            gpu,
+            surface,
+            config,
+            depth,
+            renderer,
+            scene: Scene::default(),
+            egui,
+            egui_renderer,
+            editor,
+            pending: None,
+            keys: Held::default(),
+            fingers: Fingers::default(),
+            cursor: (0.0, 0.0),
+            gizmo: GizmoStatus::default(),
+            redraw: true,
+            frames: 0,
+        })
+    }
+
+    pub fn egui(&self) -> &egui::Context {
+        &self.egui
+    }
+
+    pub fn config(&self) -> &wgpu::SurfaceConfiguration {
+        &self.config
+    }
+
+    pub fn wants_redraw(&mut self) {
+        self.redraw = true;
+    }
+
+    /// Whether anything changed since this was last asked, or is being waited for.
+    pub fn take_redraw(&mut self) -> bool {
+        core::mem::take(&mut self.redraw) || self.pending.is_some()
+    }
+
+    /// What is held on the keyboard or locked on the screen. A key press does
+    /// not ask this: a lock left on must not turn `d` into `Ctrl D`.
+    fn held(&self) -> Held {
+        let locked = ui::locked(&self.egui);
+        Held {
+            shift: self.keys.shift || locked.shift,
+            ctrl: self.keys.ctrl || locked.command,
+            alt: self.keys.alt || locked.alt,
+        }
+    }
+
+    fn tell_held(&mut self) -> Reaction {
+        let held = self.held();
+        self.editor.input(Input::ModifiersChanged {
+            additive: held.shift,
+            ctrl: held.ctrl,
+            alt: held.alt,
+        })
+    }
+
+    // ---- What happened. Each is told to egui first, and `consumed` is whether
+    // egui wants it for itself: a click on a button is not a click in the
+    // viewport.
+
+    pub fn hold(&mut self, keys: Held) {
+        self.keys = keys;
+        let reaction = self.tell_held();
+        self.react(reaction);
+        self.wants_redraw();
+    }
+
+    pub fn pointer_moved(&mut self, x: f64, y: f64, consumed: bool) {
+        self.cursor = (x, y);
+        let _ = self.tell_held();
+        // If a gizmo is actively dragging, cancel any editor drag and let gizmo handle movement
+        if self.gizmo.dragging {
+            self.editor.cancel_drag();
+            return;
+        }
+        // If egui consumed this movement (e.g. over a button or the outliner),
+        // do not orbit or hover-test 3D geometry, and nothing stays lit behind it.
+        if consumed {
+            self.editor.clear_hovered_face();
+            return;
+        }
+        let reaction = self.editor.input(Input::Move { x, y });
+        self.react(reaction);
+    }
+
+    pub fn pointer_button(&mut self, button: Button, pressed: bool, consumed: bool) {
+        let reaction = if !pressed {
+            // CRITICAL: Mouse release MUST ALWAYS clear editor drag,
+            // preventing clicks from getting hooked/stuck.
+            self.editor.input(Input::Up { button })
+        } else if consumed || self.gizmo.dragging {
+            self.editor.cancel_drag();
+            Reaction::Nothing
+        } else {
+            let held = self.held();
+            let (x, y) = self.cursor;
+            self.editor.input(Input::Down {
+                x,
+                y,
+                button,
+                additive: held.shift,
+                ctrl: held.ctrl,
+                alt: held.alt,
+            })
+        };
+        self.react(reaction);
+    }
+
+    pub fn touched(&mut self, phase: Phase, id: u64, at: (f64, f64)) {
+        if self.gizmo.dragging && phase == Phase::Moved {
+            self.editor.cancel_drag();
+            return;
+        }
+        // Not what egui consumed: that is about where the pointer was
+        // a frame ago, and a finger was nowhere.
+        let scale = self.egui.pixels_per_point();
+        let on_card = self
+            .egui
+            .layer_id_at(egui::pos2(at.0 as f32 / scale, at.1 as f32 / scale))
+            .is_some_and(|layer| layer.order != egui::Order::Background);
+        let held = self.held();
+        let reaction = self
+            .fingers
+            .event(&mut self.editor, phase, id, at, held, on_card);
+        self.react(reaction);
+        self.wants_redraw();
+    }
+
+    /// `lines` is how far the wheel went away from who turns it.
+    pub fn scrolled(&mut self, lines: f64, consumed: bool) {
+        if consumed {
+            return;
+        }
+        let reaction = self.editor.input(Input::Scroll(-lines));
+        self.react(reaction);
+    }
+
+    /// `None` is a key that means nothing here, or one let go.
+    pub fn key(&mut self, pressed: Option<Key>) {
+        self.wants_redraw();
+        let command = pressed.and_then(|key| map_key(key, self.keys));
+        if self.egui.egui_wants_keyboard_input() {
+            if let Some(command) = command.filter(|c| over_a_field(c, self.keys, self.gizmo.open)) {
+                // Its number is about a drag that may not be there any more.
+                self.gizmo.shut = true;
+                execute_command(&mut self.editor, command);
+            }
+            return;
+        }
+        // An open manipulator owns `Escape`: it cancels the handle, and
+        // the selection stays where it was.
+        if self.gizmo.open && pressed == Some(Key::Escape) {
+            return;
+        }
+        if let Some(command) = command {
+            execute_command(&mut self.editor, command);
+        }
+        let reaction = self.tell_held();
+        self.react(reaction);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.config.width, self.config.height) {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.gpu.device, &self.config);
+        self.depth = depth_texture(&self.gpu.device, width, height);
+        self.editor.set_viewport(width, height);
+    }
+
+    fn react(&mut self, reaction: Reaction) {
+        match reaction {
+            Reaction::Nothing => {}
+            Reaction::Redraw => self.wants_redraw(),
+            Reaction::Pick { x, y, additive } => {
+                let objects = self.scene.objects(&self.editor);
+                let vp = viewport(&self.gpu, &self.config);
+                let pending = self
+                    .renderer
+                    .pick_begin(&vp, self.editor.camera(), x, y, &objects);
+                drop(objects);
+                self.pending = Some((pending, PendingKind::Select { additive }));
+                self.wants_redraw();
+            }
+            Reaction::PickHover { x, y } => {
+                let objects = self.scene.objects(&self.editor);
+                let vp = viewport(&self.gpu, &self.config);
+                let pending = self
+                    .renderer
+                    .pick_begin(&vp, self.editor.camera(), x, y, &objects);
+                drop(objects);
+                self.pending = Some((pending, PendingKind::Hover));
+                self.wants_redraw();
+            }
+        }
+    }
+
+    fn collect_pick(&mut self) {
+        let Some((pending, kind)) = &self.pending else {
+            return;
+        };
+        if let Some(pick) = pending.collect(&self.gpu.device) {
+            let kind = *kind;
+            self.pending = None;
+            match kind {
+                PendingKind::Select { additive } => {
+                    self.editor.picked(pick, additive);
+                }
+                PendingKind::Hover => {
+                    let old_hover = self.editor.hovered_face();
+                    let old_hover_body = self.editor.hovered_body();
+                    self.editor.hover_picked(pick);
+                    if self.editor.hovered_face() != old_hover
+                        || self.editor.hovered_body() != old_hover_body
+                    {
+                        self.wants_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    /// One frame, from what egui is told has happened since the last. `capture` is
+    /// given a copy of it before it is presented.
+    pub fn frame(&mut self, raw: egui::RawInput, capture: Option<&wgpu::Texture>) -> Drawn {
+        self.collect_pick();
+        self.editor.attend();
+        if self.editor.attend_fitting() {
+            self.wants_redraw();
+        }
+
+        let failures = self.scene.sync(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            self.editor.document_mut(),
+        );
+        for (_, message) in &failures {
+            eprintln!("{message}");
+        }
+
+        self.scene.update_reference(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            &self.editor,
+        );
+        self.scene.update_shape(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            self.editor.shape_shown(),
+        );
+        let hover = self.editor.hovered_edge();
+        let hover_edge = hover.hit().map(|(_, _, p0, p1)| (p0, p1, hover.is_near()));
+        let sel_pts = self.editor.selected_edge().map(|(_, _, p0, p1)| (p0, p1));
+        self.scene.update_edge_highlight(
+            &self.gpu.device,
+            self.gpu.capabilities.max_buffer_size,
+            hover_edge,
+            sel_pts,
+        );
+
+        let over_ball = self.editor.jointing().filter(|j| j.over);
+        let cursor = if over_ball.is_some() {
+            egui::CursorIcon::Grab
+        } else if hover.is_on() || self.editor.line_is_over() {
+            egui::CursorIcon::Crosshair
+        } else if self.editor.hovered_face().is_some()
+            || self.editor.hovered_body().is_some()
+            || self.editor.referring().is_some_and(|r| r.hovered.is_some())
+        {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        };
+
+        let context = self.egui.clone();
+        let output = context.run_ui(raw, |ui| {
+            chrome(
+                ui,
+                &mut self.editor,
+                &self.scene,
+                &mut self.renderer,
+                self.keys,
+                &mut self.gizmo,
+            )
+        });
+        let jobs = context.tessellate(output.shapes, output.pixels_per_point);
+        let drawn = Drawn {
+            map: output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|update| ui_map(update, self.editor.status(), output.pixels_per_point)),
+            again: output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(std::time::Duration::MAX, |v| v.repaint_delay),
+            platform: output.platform_output,
+            cursor,
+        };
+        let descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+
+        // Texture deltas are *taken*, not borrowed: `TexturesDelta` panics on
+        // drop if its `set` list was never consumed, and there are early
+        // returns below — a surface that is not ready is a normal frame, not a
+        // reason to crash. Applying them before the surface is acquired also
+        // means the font atlas is uploaded even on a frame that never draws.
+        let mut deltas = output.textures_delta;
+        for (id, updates) in core::mem::take(&mut deltas.set) {
+            // One id can carry several deltas in a frame — a font atlas grows
+            // in pieces — and they must be applied in order.
+            for delta in &updates {
+                self.egui_renderer
+                    .update_texture(&self.gpu.device, &self.gpu.queue, id, delta);
+            }
+        }
+
+        use wgpu::CurrentSurfaceTexture as Got;
+        let frame = match self.surface.get_current_texture() {
+            Got::Success(frame) | Got::Suboptimal(frame) => frame,
+            _ => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                self.wants_redraw();
+                return drawn;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let depth_view = self.depth.create_view(&Default::default());
+
+        let objects = self.scene.objects(&self.editor);
+        let vp = viewport(&self.gpu, &self.config);
+        self.renderer.prepare(&vp, self.editor.camera(), &objects);
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+        self.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &jobs,
+            &descriptor,
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene and chrome"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.055,
+                            g: 0.059,
+                            b: 0.067,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            self.renderer.draw_into(&mut pass, &objects);
+            // Same pass, after the scene. One surface, one loop.
+            self.egui_renderer
+                .render(&mut pass.forget_lifetime(), &jobs, &descriptor);
+        }
+        drop(objects);
+        for id in core::mem::take(&mut deltas.free) {
+            self.egui_renderer.free_texture(&id);
+        }
+        if let Some(target) = capture {
+            encoder.copy_texture_to_texture(
+                frame.texture.as_image_copy(),
+                target.as_image_copy(),
+                wgpu::Extent3d {
+                    width: self.config.width,
+                    height: self.config.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.gpu.queue.submit([encoder.finish()]);
+        self.gpu.queue.present(frame);
+        self.frames += 1;
+        drawn
+    }
+}
+
+/// A key, as far as the modeller has a use for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key<'a> {
+    Text(&'a str),
+    Delete,
+    Escape,
+}
+
+/// Whether a command is carried out though a field has the keyboard.
+///
+/// A file's are, from any field. In the readout that a drag leaves behind, which
+/// nobody asked for, so are the others with Ctrl: undoing what was just dragged
+/// is the first thing that anybody does. Any other field keeps its own.
+fn over_a_field(command: &Command, held: Held, readout: bool) -> bool {
+    held.ctrl
+        && match command {
+            Command::Save | Command::SaveAs | Command::Open => true,
+            // Of what is written in it.
+            Command::SelectAll => false,
+            _ => readout,
+        }
+}
+
+fn map_key(key: Key, held: Held) -> Option<Command> {
+    let (ctrl_or_cmd, shift) = (held.ctrl, held.shift);
+    match key {
+        Key::Text(c) => match (c.to_lowercase().as_str(), ctrl_or_cmd, shift) {
+            ("z", true, false) => Some(Command::Undo),
+            ("z", true, true) | ("y", true, _) => Some(Command::Redo),
+            ("o", true, _) => Some(Command::Open),
+            ("s", true, true) => Some(Command::SaveAs),
+            ("s", true, false) => Some(Command::Save),
+            ("i", true, _) => Some(Command::ImportStep),
+            ("e", true, _) => Some(Command::ExportStep),
+            ("d", true, _) => Some(Command::Duplicate),
+            ("g", true, false) => Some(Command::GroupSelection),
+            ("g", true, true) => Some(Command::Ungroup),
+            ("b", false, _) => Some(Command::AddBox),
+            ("s", false, _) => Some(Command::AddSphere),
+            ("c", false, _) => Some(Command::AddCylinder),
+            ("f", false, false) => Some(Command::ZoomToFit),
+            ("f", false, true) => Some(Command::ZoomToSelection),
+            ("m", false, _) => Some(Command::ToggleSnap),
+            ("a", true, _) => Some(Command::SelectAll),
+            ("u", false, _) => Some(Command::Boolean(BooleanOp::Union)),
+            ("d", false, _) => Some(Command::Boolean(BooleanOp::Difference)),
+            ("i", false, _) => Some(Command::Boolean(BooleanOp::Intersection)),
+            ("r", false, _) => Some(Command::Fillet),
+            ("n", false, _) => Some(Command::StartSections),
+            ("e", false, _) => Some(Command::Sculpt),
+            ("x", false, _) => Some(Command::ToggleSymmetry),
+            ("t", false, _) => Some(Command::StartFitting),
+            ("j", false, _) => Some(Command::StartJoint),
+            ("a", false, _) => Some(Command::StartArmour),
+            ("g", false, _) => Some(Command::StartLine),
+            ("[", false, _) => Some(Command::ScaleBrush(0.8)),
+            ("]", false, _) => Some(Command::ScaleBrush(1.25)),
+            ("k", false, _) => Some(Command::SelectSameColor),
+            ("l", false, _) => Some(Command::SelectLimb),
+            ("p", false, _) => Some(Command::PushPullFace(5.0)),
+            ("h", false, _) => Some(Command::Shell(1.5)),
+            ("1", false, _) => Some(Command::SetSelectionMode(
+                crate::editor::SelectionMode::Body,
+            )),
+            ("2", false, _) => Some(Command::SetSelectionMode(
+                crate::editor::SelectionMode::Face,
+            )),
+            ("3", false, _) => Some(Command::SetSelectionMode(
+                crate::editor::SelectionMode::Edge,
+            )),
+            _ => None,
+        },
+        Key::Delete => Some(Command::DeleteSelected),
+        Key::Escape => Some(Command::Escape),
+    }
+}
+
+/// What is on screen, for a script that is going to press it: one line per
+/// widget, `role<TAB>name<TAB>value<TAB>x0 y0 x1 y1`, in pixels.
+///
+/// It is egui's own accessibility tree, so what a script finds is what a screen
+/// reader would. It says where things are and nothing else: a script still has
+/// to move a pointer and press.
+fn ui_map(update: &egui::accesskit::TreeUpdate, status: &str, scale: f32) -> String {
+    let names: std::collections::HashMap<_, _> =
+        update.nodes.iter().map(|(i, n)| (*i, n)).collect();
+    let mut out = format!("status\t{status}\t\t0 0 0 0\n");
+    for (_, node) in &update.nodes {
+        let Some(b) = node.bounds() else { continue };
+        let label = node.label().map(str::to_owned).unwrap_or_else(|| {
+            node.labelled_by()
+                .iter()
+                .filter_map(|id| names.get(id).and_then(|n| n.value().or(n.label())))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let value = node
+            .value()
+            .map(str::to_owned)
+            .or(node.numeric_value().map(|v| v.to_string()))
+            .unwrap_or_default();
+        let s = f64::from(scale);
+        out += &format!(
+            "{:?}{}\t{}\t{}\t{:.0} {:.0} {:.0} {:.0}\n",
+            node.role(),
+            if node.is_disabled() { "-off" } else { "" },
+            label.replace(['\t', '\n'], " "),
+            value.replace(['\t', '\n'], " "),
+            b.x0 * s,
+            b.y0 * s,
+            b.x1 * s,
+            b.y1 * s
+        );
+    }
+    out
+}
+
+fn chrome<K: GeometryKernel + Default>(
+    root: &mut egui::Ui,
+    editor: &mut Editor<K>,
+    scene: &Scene,
+    renderer: &mut Renderer,
+    keys: Held,
+    gizmo: &mut GizmoStatus,
+) {
+    let stage = ui::cards(
+        root.ctx(),
+        editor,
+        &mut renderer.show_grid,
+        &mut renderer.show_lines,
+        ui::Counts {
+            triangles: scene.triangles(),
+        },
+    );
+
+    // The scene is drawn over the *whole* window, with the panels on top of it,
+    // so a 3D point's place on screen is measured against the window. Named
+    // outright rather than taken from the root `Ui`, whose rect happens to be
+    // the same today and is not the thing being relied on. In points, not
+    // pixels: that part the HiDPI fix got right.
+    let screen = root.ctx().viewport_rect();
+    let sw = f64::from(screen.width());
+    let sh = f64::from(screen.height());
+    let (vw, vh) = editor.viewport();
+    let vp = if vw > 0 && vh > 0 {
+        let aspect = f64::from(vw) / f64::from(vh);
+        let proj = editor.camera().projection(aspect);
+        let view = editor.camera().view();
+        Some(proj.mul(&view))
+    } else {
+        None
+    };
+    let project_3d = move |p: w3d_core::kernel::Vec3| -> Option<egui::Pos2> {
+        let vp = vp?;
+        let (px, py, pz) = (p.x, p.y, p.z);
+        let clip_x = vp.0[0][0] * px + vp.0[0][1] * py + vp.0[0][2] * pz + vp.0[0][3];
+        let clip_y = vp.0[1][0] * px + vp.0[1][1] * py + vp.0[1][2] * pz + vp.0[1][3];
+        let clip_w = vp.0[3][0] * px + vp.0[3][1] * py + vp.0[3][2] * pz + vp.0[3][3];
+        if clip_w <= 1.0e-5 {
+            None
+        } else {
+            let sx = screen.min.x as f64 + (clip_x / clip_w + 1.0) * 0.5 * sw;
+            let sy = screen.min.y as f64 + (1.0 - clip_y / clip_w) * 0.5 * sh;
+            Some(egui::pos2(sx as f32, sy as f32))
+        }
+    };
+
+    let draw_arrow_3d = |painter: &egui::Painter,
+                         from: egui::Pos2,
+                         to: egui::Pos2,
+                         color: egui::Color32,
+                         width: f32,
+                         highlight: bool| {
+        let dir = to - from;
+        let len = dir.length();
+        if len < 4.0 {
+            return;
+        }
+        let u = dir / len;
+        let norm = egui::vec2(-u.y, u.x);
+        let head_len = 16.0f32.min(len * 0.45);
+        let head_w = head_len * 0.6;
+        let shaft_end = to - u * (head_len * 0.8);
+
+        // Dark background halo for high contrast in 3D scene
+        painter.line_segment(
+            [from, shaft_end],
+            egui::Stroke::new(width + 3.0, egui::Color32::from_black_alpha(180)),
+        );
+        // Colored Arrow Shaft
+        painter.line_segment(
+            [from, shaft_end],
+            egui::Stroke::new(if highlight { width + 2.0 } else { width }, color),
+        );
+
+        // Arrow Head triangle
+        let tip = to;
+        let p1 = to - u * head_len + norm * head_w;
+        let p2 = to - u * head_len - norm * head_w;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, p1, p2],
+            color,
+            egui::Stroke::new(
+                1.5,
+                if highlight {
+                    egui::Color32::WHITE
+                } else {
+                    color
+                },
+            ),
+        ));
+
+        // Interactive grab handle node at tip
+        painter.circle_filled(to, if highlight { 6.0 } else { 4.5 }, color);
+        painter.circle_stroke(
+            to,
+            if highlight { 8.5 } else { 6.0 },
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+    };
+
+    // 4.5. Real-time 2D Sketch Overlay Painter
+    let sketch = editor.sketch_state();
+    if sketch.active && !sketch.points.is_empty() {
+        let painter = root.painter();
+        let screen_points: Vec<_> = sketch
+            .points
+            .iter()
+            .filter_map(|&(u, v)| {
+                let p = sketch.plane.origin + sketch.plane.x_axis * u + sketch.plane.y_axis * v;
+                project_3d(p)
+            })
+            .collect();
+
+        for i in 0..screen_points.len().saturating_sub(1) {
+            painter.line_segment(
+                [screen_points[i], screen_points[i + 1]],
+                egui::Stroke::new(2.5, egui::Color32::from_rgb(0, 220, 255)),
+            );
+        }
+        if screen_points.len() >= 3 {
+            painter.line_segment(
+                [*screen_points.last().unwrap(), screen_points[0]],
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 200, 0)),
+            );
+        }
+
+        for (i, &pt) in screen_points.iter().enumerate() {
+            let color = if i == 0 {
+                egui::Color32::from_rgb(0, 255, 120)
+            } else {
+                egui::Color32::WHITE
+            };
+            painter.circle_filled(pt, 5.0, color);
+        }
+    }
+
+    // 4.6. The sections of a solid that is being made.
+    if let Some(sections) = editor.sections() {
+        // Faint, because they are drawn over the shape and not on it.
+        let stroke = egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.35));
+        let place = editor.shape_place();
+        // They are what the table has. By hand they are only lines over the edge
+        // that is being looked at.
+        for wire in sections.wires().iter().filter(|_| editor.numbers()) {
+            let on_screen: Vec<_> = wire
+                .iter()
+                .filter_map(|&p| project_3d(place.transform_point(p)))
+                .collect();
+            root.painter().line(on_screen, stroke);
+        }
+        if let Some(ring) = editor.brush_ring() {
+            let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+            root.painter()
+                .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
+        }
+    }
+
+    // 4.65. A line being drawn on a part.
+    for line in editor.line_drawn() {
+        let on_screen: Vec<_> = line.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
+    }
+
+    for ring in editor.line_rings() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(2.0, ui::MARK));
+    }
+
+    // 4.66. Where parts go on each other.
+    let right = editor.camera_right().unwrap_or(w3d_core::kernel::Vec3::X);
+    for mark in editor.fit_marks() {
+        let edge = mark.at + right * mark.radius;
+        let (Some(at), Some(edge)) = (project_3d(mark.at), project_3d(edge)) else {
+            continue;
+        };
+        let wide = (edge - at).length().max(7.0);
+        // Said as well as drawn, for who cannot see it.
+        let around = egui::Rect::from_center_size(at, egui::Vec2::splat(wide * 2.0));
+        let id = egui::Id::new(("w3d_fit", &mark.part, at.x.to_bits(), at.y.to_bits()));
+        root.interact(around, id, egui::Sense::hover())
+            .widget_info(|| {
+                let name = format!("{} of {}", mark.kind, mark.part);
+                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name)
+            });
+        let color = if mark.hollow {
+            egui::Color32::WHITE
+        } else {
+            ui::MARK
+        };
+        if mark.chosen || mark.over {
+            root.painter()
+                .circle_filled(at, wide, color.gamma_multiply(0.35));
+        }
+        let thick = if mark.chosen || mark.over { 3.5 } else { 1.8 };
+        root.painter()
+            .circle_stroke(at, wide, egui::Stroke::new(thick, color));
+        if mark.hollow {
+            root.painter()
+                .circle_stroke(at, wide * 0.6, egui::Stroke::new(1.2, color));
+        }
+        if let Some((axis, apart)) = mark.pins {
+            let ends = [apart / 2.0, -apart / 2.0].map(|k| project_3d(mark.at + axis * k));
+            if let [Some(a), Some(b)] = ends {
+                root.painter()
+                    .line_segment([a, b], egui::Stroke::new(1.2, color));
+            }
+        }
+    }
+    if let Some((from, (x, y))) = editor.fit_line()
+        && let Some(from) = project_3d(from)
+    {
+        let to = egui::pos2(x as f32, y as f32) / root.ctx().pixels_per_point();
+        root.painter()
+            .line_segment([from, to], egui::Stroke::new(2.5, ui::MARK));
+    }
+
+    // 4.7. The ball joint that is being placed, over the parts it is inside.
+    for (i, ring) in editor.joint_rings().iter().enumerate() {
+        let on_screen: Vec<_> = ring.iter().filter_map(|&p| project_3d(p)).collect();
+        let stroke = match i % 4 {
+            0 if editor.jointing().is_some_and(|j| j.over) => egui::Stroke::new(4.5, ui::MARK),
+            0 => egui::Stroke::new(2.5, ui::MARK),
+            3 => egui::Stroke::new(2.0, egui::Color32::WHITE),
+            _ => egui::Stroke::new(1.0, ui::MARK.gamma_multiply(0.6)),
+        };
+        root.painter().line(on_screen, stroke);
+    }
+
+    for path in editor.fold_path() {
+        let on_screen: Vec<_> = path.iter().filter_map(|&p| project_3d(p)).collect();
+        root.painter()
+            .line(on_screen, egui::Stroke::new(3.0, ui::MARK));
+    }
+
+    // 4.8. What a part can be held by, and where it is being put.
+    snap_marks(root, stage, editor, &project_3d);
+
+    // ---- 5. The manipulators --------------------------------------------
+    //
+    // The arithmetic is in [`crate::gizmo`], where a test can reach it. What is
+    // left here is where the handles are, what they look like, and the three
+    // moments that matter: grabbing one, letting it go, and typing a number
+    // into the box it leaves behind.
+    //
+    // Two things this does not do, both of which it used to. It does not claim
+    // the bounding box of a diagonal arrow — a press is on a handle only if it
+    // is on the *shaft*, so the viewport around a selected part still orbits
+    // and still picks. And it does not touch geometry while the mouse is
+    // moving: a drag is a number until it is let go, which is one kernel call
+    // and one undo step per drag rather than per frame.
+    let mods = gizmo::Mods {
+        snap: keys.shift || root.input(|i| i.modifiers.shift),
+        fine: keys.ctrl || root.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd),
+    };
+    // Handles belong to the viewport, not to the chrome: what the panels cover
+    // is theirs, and an arrow that runs under the ribbon is clipped there
+    // rather than drawn over a row of buttons.
+    let pointer = root
+        .input(|i| i.pointer.latest_pos())
+        .filter(|at| stage.contains(*at));
+    let held = root.input(|i| i.pointer.primary_down());
+    let pressed = root.input(|i| i.pointer.primary_pressed());
+
+    let mut session = gizmo::recall(root.ctx()).filter(|_| !core::mem::take(&mut gizmo.shut));
+
+    // 5.1. A drag in flight. It reads the cursor, draws where it would land,
+    // and applies nothing until the button comes up.
+    if let Some(state) = session.as_mut().filter(|s| s.dragging) {
+        if held {
+            if let Some(at) = pointer {
+                state.track(at, mods);
+                if let gizmo::Handle::Translate { axis } = state.handle
+                    && !(mods.snap || mods.fine)
+                    && let Some(level) =
+                        editor.level_with(axis, state.value, state.axis.points_per_unit)
+                {
+                    state.catch(level.value);
+                    let painter = root.painter().with_clip_rect(stage);
+                    let line = level.line.map(&project_3d);
+                    if let [Some(a), Some(b)] = line {
+                        painter.line_segment([a, b], egui::Stroke::new(1.5, ui::MARK));
+                        painter.circle_filled(a, 3.5, ui::MARK);
+                        painter.circle_filled(b, 3.5, ui::MARK);
+                        tag(&painter, b, level.name);
+                    }
+                }
+            }
+            root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+
+            let painter = root.painter().with_clip_rect(stage);
+            if !state.handle.is_angular() {
+                // The line the drag is constrained to, across the whole
+                // viewport, in the handle's own colour.
+                let far = 1.0e4;
+                let a = project_3d(state.anchor - state.direction * far)
+                    .unwrap_or(state.axis.origin - state.axis.dir * 4000.0);
+                let b = project_3d(state.anchor + state.direction * far)
+                    .unwrap_or(state.axis.origin + state.axis.dir * 4000.0);
+                painter.line_segment(
+                    [a, b],
+                    egui::Stroke::new(1.0, gizmo_colour(state.handle).linear_multiply(0.35)),
+                );
+            }
+        } else {
+            state.dragging = false;
+            state.focus_wanted = true;
+            // Alt when the button comes up leaves the original where it was.
+            // What is selected then is the copy, so a distance typed into the
+            // readout afterwards moves that.
+            match state.handle {
+                gizmo::Handle::Translate { axis }
+                    if state.value != 0.0 && root.input(|i| i.modifiers.alt) =>
+                {
+                    execute_command(editor, Command::DuplicateBy(axis * state.value));
+                    state.settled();
+                }
+                _ => apply_pending(editor, state),
+            }
+        }
+    }
+
+    // 5.2. The preview, for a drag that has not been applied yet.
+    if let Some(state) = session.as_ref().filter(|s| s.dragging) {
+        let colour = gizmo_colour(state.handle);
+        match state.handle {
+            gizmo::Handle::PushPull { node, face, .. } => {
+                if let Some(outline) = editor.face_outline(node, face) {
+                    let offset = state.direction * state.value;
+                    let here: Vec<_> = outline.iter().filter_map(|&p| project_3d(p)).collect();
+                    let there: Vec<_> = outline
+                        .iter()
+                        .filter_map(|&p| project_3d(p + offset))
+                        .collect();
+                    let painter = root.painter().with_clip_rect(stage);
+                    if here.len() == outline.len() && there.len() == outline.len() {
+                        for i in 0..there.len() {
+                            let j = (i + 1) % there.len();
+                            painter
+                                .line_segment([there[i], there[j]], egui::Stroke::new(2.0, colour));
+                            painter.line_segment(
+                                [here[i], there[i]],
+                                egui::Stroke::new(1.0, colour.linear_multiply(0.5)),
+                            );
+                        }
+                    }
+                }
+            }
+            gizmo::Handle::Translate { axis } => {
+                ghost_box(
+                    root,
+                    stage,
+                    editor,
+                    &project_3d,
+                    &w3d_core::kernel::Mat4::from_translation(axis * state.value),
+                    colour,
+                );
+            }
+            gizmo::Handle::Rotate { axis, .. } => {
+                let centre = state.anchor;
+                let m = w3d_core::kernel::Mat4::from_translation(centre)
+                    .mul(&w3d_core::kernel::Mat4::from_axis_angle(
+                        axis,
+                        state.value.to_radians(),
+                        1.0e-12,
+                    ))
+                    .mul(&w3d_core::kernel::Mat4::from_translation(-centre));
+                ghost_box(root, stage, editor, &project_3d, &m, colour);
+            }
+            gizmo::Handle::Fillet | gizmo::Handle::Chamfer => {}
+        }
+    }
+
+    // 5.3. The handles for whatever is selected. One set, never three at once:
+    // an edge is a blend, a face is a pull, a body is a move and a turn.
+    let mut handles: Vec<Candidate> = Vec::new();
+    let eye = editor.camera().eye();
+
+    // The blend handles are drawn only where a blend can happen. A handle a
+    // user can grab, drag and read a radius off, that then reports the build
+    // has no rolling-ball surface, is worse than no handle: it costs the
+    // gesture before it gives the answer. Both capabilities, for the reason
+    // `Editor::blend_selected_edge` gives — the gesture needs a backend that
+    // blends a named edge and one that can name the edge under the cursor.
+    let can_blend_an_edge =
+        editor.supports(Capability::Blend) && editor.supports(Capability::EdgeIdentity);
+
+    if let (true, Some((node_id, _, p0, p1))) = (can_blend_an_edge, editor.selected_edge()) {
+        let mid = w3d_core::kernel::Vec3::new(
+            f64::from(p0[0] + p1[0]) * 0.5,
+            f64::from(p0[1] + p1[1]) * 0.5,
+            f64::from(p0[2] + p1[2]) * 0.5,
+        );
+        // The tessellation's box, not the kernel's: `Document::bounds` costs a
+        // fresh tessellation on `truck`, and this runs on every frame.
+        let body_box = editor.document_mut().mesh_bounds(node_id).ok();
+        let centre = body_box.map_or(w3d_core::kernel::Vec3::ZERO, |b| b.center());
+        let out = (mid - centre)
+            .normalize(1.0e-9)
+            .unwrap_or(w3d_core::kernel::Vec3::Z);
+        let edge = (w3d_core::kernel::Vec3::new(
+            f64::from(p1[0] - p0[0]),
+            f64::from(p1[1] - p0[1]),
+            f64::from(p1[2] - p0[2]),
+        ))
+        .normalize(1.0e-9)
+        .unwrap_or(w3d_core::kernel::Vec3::X);
+        let across = edge
+            .cross(out)
+            .normalize(1.0e-9)
+            .unwrap_or(w3d_core::kernel::Vec3::Y);
+        let span = screen_span(editor, mid, &project_3d, 90.0);
+
+        handles.push(Candidate::arrow(
+            gizmo::Handle::Fillet,
+            mid,
+            out,
+            span,
+            &project_3d,
+        ));
+        handles.push(Candidate::arrow(
+            gizmo::Handle::Chamfer,
+            mid,
+            (out + across).normalize(1.0e-9).unwrap_or(across),
+            span,
+            &project_3d,
+        ));
+    } else if let Some((node_id, face_id)) = editor.selected_face() {
+        if let Some(metrics) = editor.face_metrics(node_id, face_id) {
+            let span = metrics.area.sqrt().max(5.0) * 0.8;
+            handles.push(Candidate::arrow(
+                gizmo::Handle::PushPull {
+                    node: node_id,
+                    face: face_id,
+                    outward: true,
+                },
+                metrics.centroid,
+                metrics.normal,
+                span,
+                &project_3d,
+            ));
+            handles.push(Candidate::arrow(
+                gizmo::Handle::PushPull {
+                    node: node_id,
+                    face: face_id,
+                    outward: false,
+                },
+                metrics.centroid,
+                -metrics.normal,
+                span * 0.7,
+                &project_3d,
+            ));
+        }
+    } else if editor.sections().is_some()
+        || editor.jointing().is_some()
+        || editor.armouring().is_some()
+        || editor.lining().is_some()
+        || editor.fitting().is_some()
+    {
+        // Nothing is being moved while something is being made.
+    } else if let Some(bounds) = selection_bounds(editor) {
+        let centre = bounds.center();
+        // A manipulator is the same size on screen whatever the part is: sized
+        // off the solid, it ran off the top of the window on a part the view
+        // was framed to, and shrank to nothing on an assembly. The arrows stand
+        // clear of the rings on purpose — a handle you have to aim between two
+        // others is a handle you grab the wrong one of.
+        let span = screen_span(editor, centre, &project_3d, 120.0);
+        // A turn is about the joint when one is chosen, so that is where the
+        // rings are.
+        let hinge = editor.pivot().unwrap_or(centre);
+        let ring_span = screen_span(editor, hinge, &project_3d, 78.0);
+        let room = [
+            w3d_core::kernel::Vec3::X,
+            w3d_core::kernel::Vec3::Y,
+            w3d_core::kernel::Vec3::Z,
+        ];
+        // A limb turns about its own axes, which lean as it does.
+        let limb = editor.selected_joint().map_or(room, |(_, j)| j.axes());
+        for (axis, turn) in room.into_iter().zip(limb) {
+            handles.push(Candidate::arrow(
+                gizmo::Handle::Translate { axis },
+                centre,
+                axis,
+                span,
+                &project_3d,
+            ));
+            handles.push(Candidate::ring(
+                gizmo::Handle::Rotate {
+                    axis: turn,
+                    of: axis,
+                },
+                hinge,
+                turn,
+                ring_span,
+                eye,
+                &project_3d,
+            ));
+        }
+    }
+
+    // 5.4. Hovering, and grabbing. A handle is grabbed by its shaft or its
+    // ring, never by the box around it.
+    let busy = session.as_ref().is_some_and(|s| s.dragging);
+    // A point of the part is taken before the handle that begins there, and the
+    // head of an arrow before a point that happens to be under it.
+    let scale = f64::from(editor.viewport().0) / sw;
+    let on_head = pointer.is_some_and(|at| handles.iter().any(|c| c.is_headed(at)));
+    let on_point = !busy
+        && !on_head
+        && pointer
+            .is_some_and(|at| editor.hover_point(f64::from(at.x) * scale, f64::from(at.y) * scale));
+    let hovered = pointer.filter(|_| !busy && !on_point).and_then(|at| {
+        handles
+            .iter()
+            .position(|c| c.hit(at, gizmo::GRAB_TOLERANCE))
+    });
+
+    if let Some(index) = hovered {
+        root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+        if pressed && let Some(at) = pointer {
+            let candidate = &handles[index];
+            if let Some(mut started) = candidate.session(at, eye) {
+                // The press reached the editor too — egui only learns a handle
+                // is under the cursor a frame later. Cancelling here is what
+                // keeps a grab from also orbiting the camera, and what keeps
+                // the release from being read as a click on whatever is behind.
+                editor.cancel_drag();
+                started.track(at, mods);
+                session = Some(started);
+            }
+        }
+    }
+
+    // While the cursor is on a handle, one small widget under it tells egui the
+    // pointer is spoken for, so the next press does not reach the viewport. It
+    // is the size of the cursor, not the size of the arrow's bounding box.
+    if (hovered.is_some() || busy)
+        && let Some(at) = pointer
+    {
+        let _ = root.interact(
+            egui::Rect::from_center_size(at, egui::vec2(26.0, 26.0)),
+            egui::Id::new("w3d_gizmo_grab"),
+            egui::Sense::click_and_drag(),
+        );
+    }
+
+    // 5.5. Drawing them.
+    let active = session.as_ref().map(|s| s.handle);
+    let painter = root.painter().with_clip_rect(stage);
+    for (index, candidate) in handles.iter().enumerate() {
+        let lit = hovered == Some(index) || active == Some(candidate.handle);
+        candidate.draw(&painter, &draw_arrow_3d, lit);
+    }
+
+    // 5.6. The readout: what the drag measures, and a box to type it into.
+    let mut dismiss = false;
+    if let Some(state) = session.as_mut() {
+        let colour = gizmo_colour(state.handle);
+        let area = egui::Area::new(egui::Id::new("w3d_gizmo_readout"))
+            .fixed_pos(state.readout_at)
+            .order(egui::Order::Foreground)
+            .show(root.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(egui::Color32::from_rgba_premultiplied(18, 22, 28, 240))
+                    .stroke(egui::Stroke::new(1.5, colour))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(state.handle.label())
+                                    .color(colour)
+                                    .strong(),
+                            );
+                            if mods.snap {
+                                let step = if state.handle.is_angular() {
+                                    format!("{:.0}°", gizmo::SNAP_ANGLE)
+                                } else if state.handle.is_blend() {
+                                    format!("{:.0} mm", gizmo::SNAP_DISTANCE_BLEND)
+                                } else {
+                                    format!("{:.0} mm", gizmo::SNAP_DISTANCE)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("step {step}"))
+                                        .color(egui::Color32::from_rgb(0, 255, 160))
+                                        .size(10.0),
+                                );
+                            }
+                            if mods.fine {
+                                ui.label(
+                                    egui::RichText::new("fine ×0.1")
+                                        .color(egui::Color32::from_rgb(255, 215, 0))
+                                        .size(10.0),
+                                );
+                            }
+
+                            if state.dragging {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:+.2} {}",
+                                        state.value,
+                                        state.handle.unit()
+                                    ))
+                                    .monospace()
+                                    .strong(),
+                                );
+                                Outcome::Nothing
+                            } else {
+                                let box_ = ui.add(
+                                    egui::TextEdit::singleline(&mut state.text).desired_width(56.0),
+                                );
+                                if state.focus_wanted {
+                                    box_.request_focus();
+                                    state.focus_wanted = false;
+                                }
+                                ui.label(state.handle.unit());
+                                let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.button("✔").clicked() || entered {
+                                    match state.text.trim().replace(',', ".").parse::<f64>() {
+                                        Ok(typed) => {
+                                            state.value = typed;
+                                            Outcome::Apply
+                                        }
+                                        Err(_) => Outcome::Nothing,
+                                    }
+                                } else if ui.button("✕").clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    Outcome::Cancel
+                                } else {
+                                    Outcome::Nothing
+                                }
+                            }
+                        })
+                        .inner
+                    })
+                    .inner
+            });
+
+        match area.inner {
+            Outcome::Apply => {
+                apply_pending(editor, state);
+                dismiss = true;
+            }
+            // Cancelling undoes what this session applied, and nothing else.
+            // The version this replaced undid one step unconditionally, so
+            // cancelling a handle that had done nothing ate the user's previous
+            // operation instead.
+            Outcome::Cancel => {
+                if state.touched_the_document() {
+                    execute_command(editor, Command::Undo);
+                }
+                dismiss = true;
+            }
+            Outcome::Nothing => {}
+        }
+
+        // A click anywhere else puts the readout away and belongs to the
+        // viewport, not to the gizmo.
+        if !state.dragging && pressed && pointer.is_some_and(|at| !area.response.rect.contains(at))
+        {
+            dismiss = true;
+        }
+    }
+
+    if dismiss || editor.selection().is_empty() {
+        session = None;
+    }
+
+    gizmo.dragging = session.as_ref().is_some_and(|s| s.dragging);
+    gizmo.open = session.is_some();
+    gizmo::keep(root.ctx(), session);
+}
+
+/// What the readout asked for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outcome {
+    #[default]
+    Nothing,
+    Apply,
+    Cancel,
+}
+
+/// The CAD convention, and the one the viewport's axes already use: X red,
+/// Y green, Z blue, a pull in cyan, a blend in gold.
+fn gizmo_colour(handle: gizmo::Handle) -> egui::Color32 {
+    match handle {
+        gizmo::Handle::Translate { axis } | gizmo::Handle::Rotate { of: axis, .. } => {
+            if axis.x != 0.0 {
+                egui::Color32::from_rgb(235, 80, 80)
+            } else if axis.y != 0.0 {
+                egui::Color32::from_rgb(90, 220, 110)
+            } else {
+                egui::Color32::from_rgb(90, 150, 255)
+            }
+        }
+        gizmo::Handle::PushPull { outward: true, .. } => egui::Color32::from_rgb(0, 230, 255),
+        gizmo::Handle::PushPull { outward: false, .. } => egui::Color32::from_rgb(255, 140, 30),
+        gizmo::Handle::Fillet => egui::Color32::from_rgb(80, 240, 140),
+        gizmo::Handle::Chamfer => egui::Color32::from_rgb(255, 200, 40),
+    }
+}
+
+/// One handle, placed on screen for this frame.
+struct Candidate {
+    handle: gizmo::Handle,
+    anchor: w3d_core::kernel::Vec3,
+    direction: w3d_core::kernel::Vec3,
+    world_len: f64,
+    /// An arrow's two ends, or empty for a ring.
+    ends: Option<(egui::Pos2, egui::Pos2)>,
+    /// A ring's projected outline, or empty for an arrow.
+    ring: Vec<egui::Pos2>,
+    /// A ring's centre on screen, which is what an angle is measured about.
+    centre: Option<egui::Pos2>,
+}
+
+impl Candidate {
+    fn arrow(
+        handle: gizmo::Handle,
+        anchor: w3d_core::kernel::Vec3,
+        direction: w3d_core::kernel::Vec3,
+        world_len: f64,
+        project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+    ) -> Self {
+        let ends = project(anchor).zip(project(anchor + direction * world_len));
+        Self {
+            handle,
+            anchor,
+            direction,
+            world_len,
+            ends,
+            ring: Vec::new(),
+            centre: None,
+        }
+    }
+
+    fn ring(
+        handle: gizmo::Handle,
+        centre: w3d_core::kernel::Vec3,
+        axis: w3d_core::kernel::Vec3,
+        radius: f64,
+        eye: w3d_core::kernel::Vec3,
+        project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+    ) -> Self {
+        let seed = if axis.x.abs() < 0.9 {
+            w3d_core::kernel::Vec3::X
+        } else {
+            w3d_core::kernel::Vec3::Y
+        };
+        let u = seed
+            .cross(axis)
+            .normalize(1.0e-12)
+            .unwrap_or(w3d_core::kernel::Vec3::X);
+        let v = axis.cross(u);
+        let mut ring = Vec::with_capacity(65);
+        for step in 0..=64 {
+            let t = f64::from(step) / 64.0 * std::f64::consts::TAU;
+            let p = centre + u * (radius * t.cos()) + v * (radius * t.sin());
+            // The far half of the ring is dropped rather than drawn through the
+            // solid: a handle you cannot see is a handle you grab by accident.
+            if gizmo::is_behind(eye, centre, p) {
+                ring.push(egui::Pos2::new(f32::NAN, f32::NAN));
+                continue;
+            }
+            match project(p) {
+                Some(at) => ring.push(at),
+                None => ring.push(egui::Pos2::new(f32::NAN, f32::NAN)),
+            }
+        }
+        Self {
+            handle,
+            anchor: centre,
+            direction: axis,
+            world_len: radius,
+            ends: None,
+            ring,
+            centre: project(centre),
+        }
+    }
+
+    fn hit(&self, at: egui::Pos2, tolerance: f32) -> bool {
+        if let Some((from, to)) = self.ends {
+            return gizmo::hit_segment(at, from, to, tolerance);
+        }
+        self.ring
+            .windows(2)
+            .filter(|w| w.iter().all(|p| p.x.is_finite() && p.y.is_finite()))
+            .any(|w| gizmo::hit_segment(at, w[0], w[1], tolerance))
+    }
+
+    /// Whether that is on the head of an arrow.
+    fn is_headed(&self, at: egui::Pos2) -> bool {
+        self.ends
+            .is_some_and(|(_, to)| (at - to).length() <= gizmo::GRAB_TOLERANCE * 1.6)
+    }
+
+    /// The drag this handle starts, or `None` when it is edge-on and there is
+    /// no direction to drag it in.
+    fn session(&self, at: egui::Pos2, eye: w3d_core::kernel::Vec3) -> Option<gizmo::Session> {
+        if let Some((from, to)) = self.ends {
+            let axis = gizmo::ScreenAxis::new(from, to, self.world_len)?;
+            return Some(gizmo::Session::new(
+                self.handle,
+                self.anchor,
+                self.direction,
+                axis,
+                at,
+            ));
+        }
+        let mut started = gizmo::Session::new(
+            self.handle,
+            self.anchor,
+            self.direction,
+            gizmo::ScreenAxis {
+                origin: self.centre?,
+                dir: egui::vec2(1.0, 0.0),
+                points_per_unit: 1.0,
+            },
+            at,
+        );
+        // Turning the same way the cursor goes means knowing which way the axis
+        // points: seen from behind, a ring turns the other way.
+        started.facing = if self.direction.dot(eye - self.anchor) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        Some(started)
+    }
+
+    fn draw(
+        &self,
+        painter: &egui::Painter,
+        arrow: &impl Fn(&egui::Painter, egui::Pos2, egui::Pos2, egui::Color32, f32, bool),
+        lit: bool,
+    ) {
+        let colour = if lit {
+            egui::Color32::from_rgb(255, 215, 0)
+        } else {
+            gizmo_colour(self.handle)
+        };
+        if let Some((from, to)) = self.ends {
+            arrow(painter, from, to, colour, if lit { 4.5 } else { 3.0 }, lit);
+            return;
+        }
+        for pair in self.ring.windows(2) {
+            if pair.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                continue;
+            }
+            painter.line_segment(
+                [pair[0], pair[1]],
+                egui::Stroke::new(if lit { 3.5 } else { 2.0 }, colour),
+            );
+        }
+    }
+}
+
+/// How long a handle at `at` has to be, in document units, to come out
+/// `points` long on screen.
+///
+/// Measured across the screen rather than along any one axis, so all three
+/// arrows of a triad are the same length in the world and foreshorten the way
+/// the geometry does.
+fn screen_span<K: GeometryKernel + Default>(
+    editor: &Editor<K>,
+    at: w3d_core::kernel::Vec3,
+    project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+    points: f32,
+) -> f64 {
+    let camera = editor.camera();
+    let forward = (camera.target - camera.eye())
+        .normalize(1.0e-12)
+        .unwrap_or(w3d_core::kernel::Vec3::Y);
+    let across = forward
+        .cross(w3d_render::camera::UP)
+        .normalize(1.0e-12)
+        .unwrap_or(w3d_core::kernel::Vec3::X);
+    // A unit of world, measured where the handle is: one probe, and the answer
+    // is in points per unit.
+    let Some((here, there)) = project(at).zip(project(at + across)) else {
+        return 10.0;
+    };
+    let per_unit = (there - here).length();
+    if per_unit < 1.0e-3 {
+        return 10.0;
+    }
+    f64::from(points / per_unit)
+}
+
+/// The box around everything selected, which is what the move and turn handles
+/// stand on.
+fn selection_bounds<K: GeometryKernel + Default>(
+    editor: &mut Editor<K>,
+) -> Option<w3d_core::kernel::Aabb> {
+    let mut bounds = w3d_core::kernel::Aabb::EMPTY;
+    let solids = editor.document().bodies_under(&editor.selection());
+    for id in solids {
+        // `mesh_bounds` and not `bounds`: this is asked every frame, and on
+        // `truck` the kernel's answer is a tessellation — 2.4 seconds of one,
+        // on the solid the demo builds.
+        if let Ok(b) = editor.document_mut().mesh_bounds(id) {
+            bounds = bounds.union(&b);
+        }
+    }
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+fn tag(painter: &egui::Painter, at: egui::Pos2, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let font = egui::FontId::proportional(12.5);
+    let text = painter.layout_no_wrap(name.to_owned(), font, egui::Color32::WHITE);
+    let place = egui::Rect::from_min_size(at + egui::vec2(22.0, 20.0), text.size());
+    painter.rect_filled(
+        place.expand2(egui::vec2(7.0, 4.0)),
+        6.0,
+        egui::Color32::from_black_alpha(215),
+    );
+    painter.galley(place.min, text, egui::Color32::WHITE);
+}
+
+/// The points of what is selected, the one the pointer is by, and while it is
+/// carried by one, the box of it where it would be put.
+fn snap_marks<K: GeometryKernel + Default>(
+    root: &mut egui::Ui,
+    stage: egui::Rect,
+    editor: &mut Editor<K>,
+    project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+) {
+    let painter = root.painter().with_clip_rect(stage);
+    for at in editor.snap_dots().into_iter().filter_map(project) {
+        painter.circle_filled(at, 4.0, egui::Color32::from_black_alpha(190));
+        painter.circle_filled(at, 2.6, egui::Color32::WHITE);
+    }
+    if let Some((from, by)) = editor.carried() {
+        let m = w3d_core::kernel::Mat4::from_translation(by);
+        ghost_box(root, stage, editor, project, &m, ui::MARK);
+        if let (Some(a), Some(b)) = (project(from), project(from + by)) {
+            painter.extend(egui::Shape::dashed_line(
+                &[a, b],
+                egui::Stroke::new(1.5, ui::MARK),
+                6.0,
+                5.0,
+            ));
+        }
+        root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+    }
+    let Some(mark) = editor.snap_mark() else {
+        return;
+    };
+    if let Some(at) = project(mark.at) {
+        let square = egui::Rect::from_center_size(at, egui::Vec2::splat(15.0));
+        let caught = !mark.name.is_empty();
+        let ink = if caught {
+            ui::MARK
+        } else {
+            egui::Color32::WHITE
+        };
+        for (width, ink) in [(4.5, egui::Color32::from_black_alpha(170)), (2.5, ink)] {
+            painter.rect_stroke(
+                square,
+                2.0,
+                egui::Stroke::new(width, ink),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if editor.carrying() {
+            tag(&painter, at, mark.name);
+        } else {
+            tag(&painter, at, &format!("drag by its {}", mark.name));
+        }
+        if !editor.carrying() {
+            root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+        }
+    }
+}
+
+/// The selection's box, as it would be after `m` — the preview a drag draws
+/// instead of rebuilding the solid on every frame.
+fn ghost_box<K: GeometryKernel + Default>(
+    root: &mut egui::Ui,
+    stage: egui::Rect,
+    editor: &mut Editor<K>,
+    project: &impl Fn(w3d_core::kernel::Vec3) -> Option<egui::Pos2>,
+    m: &w3d_core::kernel::Mat4,
+    colour: egui::Color32,
+) {
+    let Some(bounds) = selection_bounds(editor) else {
+        return;
+    };
+    let (lo, hi) = (bounds.min, bounds.max);
+    let corners = [
+        w3d_core::kernel::Vec3::new(lo.x, lo.y, lo.z),
+        w3d_core::kernel::Vec3::new(hi.x, lo.y, lo.z),
+        w3d_core::kernel::Vec3::new(hi.x, hi.y, lo.z),
+        w3d_core::kernel::Vec3::new(lo.x, hi.y, lo.z),
+        w3d_core::kernel::Vec3::new(lo.x, lo.y, hi.z),
+        w3d_core::kernel::Vec3::new(hi.x, lo.y, hi.z),
+        w3d_core::kernel::Vec3::new(hi.x, hi.y, hi.z),
+        w3d_core::kernel::Vec3::new(lo.x, hi.y, hi.z),
+    ];
+    let screen: Vec<_> = corners
+        .iter()
+        .map(|&c| project(m.transform_point(c)))
+        .collect();
+    let painter = root.painter().with_clip_rect(stage);
+    for (a, b) in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ] {
+        if let (Some(p), Some(q)) = (screen[a], screen[b]) {
+            painter.line_segment([p, q], egui::Stroke::new(1.5, colour.linear_multiply(0.8)));
+        }
+    }
+}
+
+/// Hands the document what a session owes it, as one operation.
+fn apply_pending<K: GeometryKernel + Default>(editor: &mut Editor<K>, state: &mut gizmo::Session) {
+    match state.pending() {
+        gizmo::Pending::Nothing => {}
+        gizmo::Pending::Add(delta) => {
+            run_handle(editor, state.handle, delta);
+            state.settled();
+        }
+        gizmo::Pending::Replace { value, undo_first } => {
+            if undo_first {
+                execute_command(editor, Command::Undo);
+            }
+            run_handle(editor, state.handle, value);
+            state.settled();
+        }
+    }
+}
+
+/// One handle, one command. Everything a manipulator does is something the
+/// keyboard and the ribbon can already do, which is what keeps a drag undoable
+/// and a status line honest.
+fn run_handle<K: GeometryKernel + Default>(
+    editor: &mut Editor<K>,
+    handle: gizmo::Handle,
+    amount: f64,
+) {
+    match handle {
+        gizmo::Handle::Translate { axis } => {
+            execute_command(editor, Command::TranslateSelection(axis * amount));
+        }
+        gizmo::Handle::Rotate { axis, .. } => {
+            execute_command(
+                editor,
+                Command::RotateSelection {
+                    axis,
+                    angle_deg: amount,
+                },
+            );
+        }
+        gizmo::Handle::PushPull { node, outward, .. } => {
+            // The face *id* is deliberately not checked: a pull rebuilds the
+            // solid and the editor re-selects the same face under a new number.
+            // What has to still hold is that the pull is on the part the handle
+            // came from.
+            if editor.selected_face().map(|(n, _)| n) != Some(node) {
+                editor.set_status("that face is no longer selected, so nothing was pulled");
+                return;
+            }
+            let distance = if outward { amount } else { -amount };
+            execute_command(editor, Command::PushPullFace(distance));
+        }
+        gizmo::Handle::Fillet | gizmo::Handle::Chamfer => {
+            if amount <= 0.0 {
+                editor.set_status("a blend needs a positive size — drag the other way");
+                return;
+            }
+            // The edge the handle was drawn on, not every edge of the solid.
+            // Until the kernel trait had `fillet_edges` these issued
+            // `FilletRadius`, which blends the whole part — the handle stood on
+            // one edge and the label said so, which was honest and was still
+            // not what a user dragging it wants.
+            if matches!(handle, gizmo::Handle::Fillet) {
+                execute_command(editor, Command::FilletSelectedEdge(amount));
+            } else {
+                execute_command(editor, Command::ChamferSelectedEdge(amount));
+            }
+        }
+    }
+}
+
+/// A free function rather than a method: borrowing the fields separately is
+/// what lets the renderer be borrowed mutably alongside the scene it draws.
+fn viewport<'a>(gpu: &'a Gpu, config: &wgpu::SurfaceConfiguration) -> Viewport<'a> {
+    Viewport {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        width: config.width,
+        height: config.height,
+    }
+}
+
+fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: w3d_render::DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gizmo::{Handle, Mods, ScreenAxis, Session};
+    use egui::pos2;
+    use w3d_core::kernel::Vec3;
+    use w3d_kernel_fake::FakeKernel;
+
+    fn editor() -> Editor<FakeKernel> {
+        let mut editor = Editor::new(FakeKernel::default());
+        editor.run(Command::AddBox);
+        editor
+    }
+
+    /// Ten screen points to the world unit, along +x.
+    fn axis() -> ScreenAxis {
+        ScreenAxis::new(pos2(100.0, 100.0), pos2(200.0, 100.0), 10.0).unwrap()
+    }
+
+    fn session(handle: Handle) -> Session {
+        Session::new(handle, Vec3::ZERO, Vec3::X, axis(), pos2(100.0, 100.0))
+    }
+
+    /// After a drag the readout has the keyboard, and Ctrl Z did nothing.
+    #[test]
+    fn what_was_dragged_can_be_undone_though_its_readout_has_the_keyboard() {
+        let ctrl = Held {
+            ctrl: true,
+            ..Held::default()
+        };
+        let goes = |key, held, readout| {
+            map_key(Key::Text(key), held).is_some_and(|c| over_a_field(&c, held, readout))
+        };
+        assert!(goes("z", ctrl, true));
+        assert!(!goes("z", ctrl, false), "a field undoes its own");
+        assert!(goes("s", ctrl, false), "a file is saved from anywhere");
+        assert!(!goes("a", ctrl, true), "its text is what is selected");
+        assert!(!goes("b", Held::default(), true), "a letter is written");
+    }
+
+    #[test]
+    fn a_move_handle_becomes_one_translation_of_what_is_selected() {
+        let mut editor = editor();
+        let id = editor.selection()[0];
+        let before = editor.document().bounds(id).unwrap();
+
+        let mut state = session(Handle::Translate { axis: Vec3::X });
+        state.track(pos2(180.0, 100.0), Mods::default());
+        apply_pending(&mut editor, &mut state);
+
+        let after = editor.document().bounds(id).unwrap();
+        assert!(
+            (after.min.x - (before.min.x + 8.0)).abs() < 1.0e-9,
+            "{after:?}"
+        );
+        assert!((after.min.y - before.min.y).abs() < 1.0e-9);
+        assert_eq!(editor.document_mut().undo(), Some("Translate"));
+        assert_eq!(editor.document().bounds(id).unwrap(), before);
+    }
+
+    #[test]
+    fn a_second_reading_applies_the_difference_and_not_the_whole_of_it() {
+        let mut editor = editor();
+        let id = editor.selection()[0];
+        let before = editor.document().bounds(id).unwrap();
+
+        let mut state = session(Handle::Translate { axis: Vec3::X });
+        state.track(pos2(130.0, 100.0), Mods::default());
+        apply_pending(&mut editor, &mut state);
+        // The number typed into the readout after the drag.
+        state.value = 5.0;
+        apply_pending(&mut editor, &mut state);
+
+        let after = editor.document().bounds(id).unwrap();
+        assert!(
+            (after.min.x - (before.min.x + 5.0)).abs() < 1.0e-9,
+            "the second reading was added to the first instead of replacing it: {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_turn_handle_becomes_one_rotation() {
+        let mut editor = editor();
+        let mut state = session(Handle::Rotate {
+            axis: Vec3::Z,
+            of: Vec3::Z,
+        });
+        state.value = 90.0;
+        apply_pending(&mut editor, &mut state);
+
+        assert!(editor.status().contains("rotated"), "{}", editor.status());
+        assert_eq!(editor.document_mut().undo(), Some("Rotate"));
+    }
+
+    #[test]
+    fn a_blend_that_the_backend_declines_says_so_and_changes_nothing() {
+        let mut editor = editor();
+        let id = editor.selection()[0];
+        let before = editor.document().bounds(id).unwrap();
+
+        let mut state = session(Handle::Fillet);
+        state.value = 1.5;
+        apply_pending(&mut editor, &mut state);
+
+        // The fake kernel fillets; what matters here is that whichever answer
+        // the backend gives reaches the status line rather than being dropped.
+        assert!(!editor.status().is_empty());
+        assert_eq!(editor.document().bounds(id).unwrap(), before);
+    }
+
+    #[test]
+    fn a_blend_dragged_backwards_is_refused_rather_than_clamped_to_a_crumb() {
+        let mut editor = editor();
+        let mut state = session(Handle::Fillet);
+        state.track(pos2(60.0, 100.0), Mods::default());
+        apply_pending(&mut editor, &mut state);
+
+        assert!(state.value < 0.0, "{}", state.value);
+        assert!(
+            editor.status().contains("positive"),
+            "a backwards drag should be refused, not rounded up: {}",
+            editor.status()
+        );
+    }
+
+    #[test]
+    fn a_session_that_applied_nothing_leaves_the_history_where_it_was() {
+        let mut editor = editor();
+        editor.document_mut().clear_history();
+
+        let mut state = session(Handle::Translate { axis: Vec3::X });
+        state.track(pos2(100.0, 140.0), Mods::default()); // across the axis: no travel along it
+        apply_pending(&mut editor, &mut state);
+
+        assert!(!state.touched_the_document());
+        assert_eq!(editor.document_mut().undo(), None);
+    }
+}

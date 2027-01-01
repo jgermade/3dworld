@@ -110,7 +110,7 @@ fn a_click_on_a_drilled_plate_names_the_face_under_the_cursor() {
     }];
 
     let mut camera = Camera::default();
-    camera.fit(&doc.visible_bounds());
+    camera.fit(&doc.visible_bounds(), 1.0);
     let picks = sweep(&mut renderer, &gpu, &camera, &objects);
 
     let hits: Vec<_> = picks.iter().filter_map(|p| p.hit()).collect();
@@ -174,7 +174,7 @@ fn every_face_of_a_drilled_plate_is_reachable_by_a_click() {
                 pitch: elevation,
                 ..Camera::default()
             };
-            camera.fit(&bounds);
+            camera.fit(&bounds, 1.0);
             seen.extend(faces(&sweep(&mut renderer, &gpu, &camera, &objects)));
         }
     }
@@ -184,7 +184,7 @@ fn every_face_of_a_drilled_plate_is_reachable_by_a_click() {
         pitch: -core::f64::consts::FRAC_PI_3,
         ..Camera::default()
     };
-    camera.fit(&bounds);
+    camera.fit(&bounds, 1.0);
     seen.extend(faces(&sweep(&mut renderer, &gpu, &camera, &objects)));
 
     let count = doc.topology(node).unwrap().faces;

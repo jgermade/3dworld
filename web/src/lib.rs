@@ -6,10 +6,11 @@
 //! asked what it can do, and the answer goes back to JS so the page can say so
 //! out loud instead of degrading quietly.
 //!
-//! It is deliberately not the modeller. The scene is a fixed document on
-//! `TruckKernel`, so the triangles on the screen are a real tessellation of a
-//! real B-rep — but a *fixed* one, and `app/` is what replaces it. The surface,
-//! the format negotiation and the pick loop stay.
+//! What is in this file is deliberately not the modeller. The scene is a fixed
+//! document on `TruckKernel`, so the triangles on the screen are a real
+//! tessellation of a real B-rep, and `viewer.html` is where a browser is asked
+//! what it can do. The modeller is `modeller`, behind a feature of that name,
+//! and is what `index.html` opens.
 //!
 //! # The two variants
 //!
@@ -27,6 +28,9 @@
 // what lets it be a default workspace member without `make test` growing a
 // toolchain requirement.
 #![cfg(target_arch = "wasm32")]
+
+#[cfg(feature = "modeller")]
+mod modeller;
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use w3d_core::Document;
@@ -578,7 +582,8 @@ impl Viewer {
         self.selected = None;
         self.pending = None;
         if !bounds.is_empty() {
-            self.camera.fit(&bounds);
+            let aspect = f64::from(self.config.width) / f64::from(self.config.height);
+            self.camera.fit(&bounds, aspect);
         }
         self.tessellate_ms = tessellate_ms;
         self.modelled = modelled;
@@ -650,7 +655,8 @@ impl Viewer {
         self.selected = None;
         self.pending = None;
         if !bounds.is_empty() {
-            self.camera.fit(&bounds);
+            let aspect = f64::from(self.config.width) / f64::from(self.config.height);
+            self.camera.fit(&bounds, aspect);
         }
         self.tessellate_ms = tessellate_ms;
         self.modelled = modelled;

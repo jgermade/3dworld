@@ -104,13 +104,22 @@ impl Camera {
     /// 0.1 and 1000, a 2 mm fillet and a 40 m assembly cannot both be
     /// depth-tested. Deriving them from the framed radius is what makes the
     /// same code serve both.
-    pub fn fit(&mut self, bounds: &Aabb) {
+    ///
+    /// `aspect` is how many times as wide as it is high the view is: one that is
+    /// higher than wide sees less from side to side, and has to stand further
+    /// away.
+    pub fn fit(&mut self, bounds: &Aabb, aspect: f64) {
         if bounds.is_empty() {
             return;
         }
         self.target = bounds.center();
         let radius = (bounds.size().length() * 0.5).max(1.0e-6);
-        self.distance = radius / (self.fov_y * 0.5).sin() * 1.2;
+        let half = if aspect < 1.0 {
+            ((self.fov_y * 0.5).tan() * aspect).atan()
+        } else {
+            self.fov_y * 0.5
+        };
+        self.distance = radius / half.sin() * 1.2;
         self.near = (self.distance - radius) * 0.1;
         self.far = (self.distance + radius) * 4.0;
     }
@@ -217,7 +226,7 @@ mod tests {
     fn fitting_frames_the_bounds_and_sets_the_depth_range_from_them() {
         let mut c = Camera::default();
         let bounds = Aabb::new(Vec3::new(10.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0));
-        c.fit(&bounds);
+        c.fit(&bounds, 1.5);
 
         assert_eq!(c.target, bounds.center());
         let radius = bounds.size().length() * 0.5;
@@ -227,6 +236,27 @@ mod tests {
         // constant: a 2 mm fillet and a 40 m assembly cannot share 0.1..1000.
         assert!(c.near > 0.0 && c.near < c.distance - radius);
         assert!(c.far > c.distance + radius);
+    }
+
+    #[test]
+    fn a_view_higher_than_wide_is_fitted_from_side_to_side() {
+        let bounds = Aabb::new(Vec3::ZERO, Vec3::new(40.0, 40.0, 40.0));
+        let mut c = Camera::default();
+        c.fit(&bounds, 1.0);
+        let square = c.distance;
+        c.fit(&bounds, 2.0);
+        assert_eq!(c.distance, square, "the height is what limits a wide one");
+        c.fit(&bounds, 0.5);
+        for i in 0..8 {
+            let along = |bit: i32| if i & bit == 0 { 0.0 } else { 40.0 };
+            let corner = Vec3::new(along(1), along(2), along(4));
+            let m = c.projection(0.5).mul(&c.view());
+            let row = |r: usize| {
+                m.0[r][0] * corner.x + m.0[r][1] * corner.y + m.0[r][2] * corner.z + m.0[r][3]
+            };
+            let (x, y) = (row(0) / row(3), row(1) / row(3));
+            assert!(x.abs() < 1.0 && y.abs() < 1.0, "{corner:?} at {x}, {y}");
+        }
     }
 
     /// A pan of the full viewport height moves the target by the height of
@@ -277,7 +307,7 @@ mod tests {
         let bounds = Aabb::new(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0));
         for notch in [1.25, 0.8] {
             let mut c = Camera::default();
-            c.fit(&bounds);
+            c.fit(&bounds, 1.5);
             let radius = bounds.size().length() * 0.5;
             for _ in 0..30 {
                 c.dolly(notch);

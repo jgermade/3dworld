@@ -82,6 +82,8 @@ pub struct History {
     undone: Vec<Transaction>,
     open: Option<Transaction>,
     limit: usize,
+    /// How many times the document has changed, back and forth.
+    changes: u64,
 }
 
 impl Default for History {
@@ -97,7 +99,12 @@ impl History {
             undone: Vec::new(),
             open: None,
             limit: limit.max(1),
+            changes: 0,
         }
+    }
+
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn can_undo(&self) -> bool {
@@ -163,6 +170,7 @@ impl History {
         if open.edits.is_empty() {
             return;
         }
+        self.changes += 1;
         self.done.push(open);
         // A new edit is what makes the redo branch unreachable, so it goes.
         self.undone.clear();
@@ -176,6 +184,7 @@ impl History {
         for edit in t.edits.iter().rev() {
             edit.undo(nodes);
         }
+        self.changes += 1;
         let label = t.label;
         self.undone.push(t);
         Some(label)
@@ -186,6 +195,7 @@ impl History {
         for edit in &t.edits {
             edit.redo(nodes);
         }
+        self.changes += 1;
         let label = t.label;
         self.done.push(t);
         Some(label)

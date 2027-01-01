@@ -158,7 +158,7 @@ impl<K: GeometryKernel> Editor<K> {
         if (at - looked_at).length() + part > half {
             let mut both = all;
             both.expand(at + Vec3::new(part, part, part));
-            self.camera.fit(&both);
+            self.camera.fit(&both, self.aspect());
         }
         sections
     }
