@@ -176,6 +176,8 @@ pub struct Renderer {
     lines: wgpu::RenderPipeline,
     grid: Grid,
     pub show_grid: bool,
+    /// Another is shown where it is, whatever `show_grid` says.
+    pub ground_hidden: bool,
     /// The wireframe over the solids. What is hovered or selected keeps its
     /// lines either way.
     pub show_lines: bool,
@@ -252,6 +254,7 @@ impl Renderer {
             lines,
             grid,
             show_grid: true,
+            ground_hidden: false,
             show_lines: true,
             globals,
             globals_group,
@@ -323,7 +326,7 @@ impl Renderer {
     /// The caller is responsible for the colour and depth attachments, and for
     /// having called [`Renderer::prepare`] with the same objects.
     pub fn draw_into(&self, pass: &mut wgpu::RenderPass<'_>, objects: &[Object<'_>]) {
-        if self.show_grid {
+        if self.show_grid && !self.ground_hidden {
             self.grid.draw(pass, &self.globals_group);
         }
         pass.set_pipeline(&self.shade);

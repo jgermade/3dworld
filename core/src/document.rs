@@ -10,7 +10,7 @@ use crate::history::{Edit, History};
 use crate::joint::Joint;
 use crate::reference::eased;
 use crate::sections::{Sections, Shape};
-use crate::sketch::{Outline, Sketch};
+use crate::sketch::{Drawing, Outline, Sketch};
 use std::collections::{HashMap, HashSet};
 use w3d_kernel::{
     Aabb, Body, BooleanOp, Capability, GeometryKernel, KernelError, Mat4, Mesh, Quality, Tolerance,
@@ -160,6 +160,8 @@ pub struct Node {
     pub shape: Option<Box<Shape>>,
     /// What it was drawn as, on the same terms.
     pub sketch: Option<Box<Sketch>>,
+    /// Outlines and no solid. Only where there is no geometry.
+    pub drawing: Option<Box<Drawing>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
 }
@@ -181,9 +183,15 @@ impl Node {
     ///
     /// Callers that walk every node and ask the kernel about each body want
     /// this: the kernel will refuse [`GROUP_BODY`], and a refusal is a worse
-    /// answer than a question not asked.
+    /// answer than a question not asked. A drawing is one by that rule, and is
+    /// told apart by [`Node::holds_parts`].
     pub fn is_group(&self) -> bool {
         self.body == GROUP_BODY
+    }
+
+    /// Whether it is there for what is inside it.
+    pub fn holds_parts(&self) -> bool {
+        self.is_group() && self.drawing.is_none()
     }
 
     pub fn new(name: impl Into<String>, body: Body) -> Self {
@@ -196,6 +204,7 @@ impl Node {
             joint: None,
             shape: None,
             sketch: None,
+            drawing: None,
             parent: None,
             children: Vec::new(),
         }
@@ -379,6 +388,7 @@ impl<K: GeometryKernel> Document<K> {
             node.joint = entry.joint;
             node.shape = entry.shape;
             node.sketch = entry.sketch;
+            node.drawing = entry.drawing;
             node.parent = parent;
             if !node.is_group() {
                 doc.created.push(node.body);
@@ -688,6 +698,7 @@ impl<K: GeometryKernel> Document<K> {
                 min: (-half.x, -half.y),
                 max: (half.x, half.y),
             },
+            holes: Vec::new(),
             height: size.z,
             place: Mat4::from_translation(Vec3::new(0.0, 0.0, -half.z)),
         }));
@@ -714,6 +725,7 @@ impl<K: GeometryKernel> Document<K> {
                 centre: (0.0, 0.0),
                 radius,
             },
+            holes: Vec::new(),
             height,
             place: Mat4::from_translation(Vec3::new(0.0, 0.0, -height * 0.5)),
         }));
@@ -819,11 +831,111 @@ impl<K: GeometryKernel> Document<K> {
         if let Some(why) = sketch.trouble() {
             return Err(KernelError::Degenerate(why).into());
         }
-        let (profile, height, place) = sketch.recipe();
-        let flat = self.kernel.extrude(&profile, height)?;
-        self.track(flat);
-        let body = self.kernel.transform(flat, &place)?;
+        let (from, height) = (sketch.height.min(0.0), sketch.height.abs());
+        let mut body = self.raised(&sketch.outline, &sketch.place, from, height)?;
+        // Through both ends and not up to them.
+        let past = height * 0.1;
+        let (low, high) = (from - past, height + past * 2.0);
+        for hole in &sketch.holes {
+            let op = BooleanOp::Difference;
+            let less = self.with_tool(op, body, hole, &sketch.place, low, high);
+            let _ = self.kernel.delete(body);
+            body = less?;
+        }
         Ok(self.track(body))
+    }
+
+    /// `body` and what is raised from an outline, which does not stay.
+    fn with_tool(
+        &mut self,
+        op: BooleanOp,
+        body: Body,
+        outline: &Outline,
+        place: &Mat4,
+        from: f64,
+        height: f64,
+    ) -> core::result::Result<Body, KernelError> {
+        let tool = self.raised(outline, place, from, height)?;
+        let built = self.kernel.boolean(op, body, tool, self.tolerance);
+        let _ = self.kernel.delete(tool);
+        built
+    }
+
+    /// An outline as a solid, from `from` over its plane to `height` above that.
+    fn raised(
+        &mut self,
+        outline: &Outline,
+        place: &Mat4,
+        from: f64,
+        height: f64,
+    ) -> core::result::Result<Body, KernelError> {
+        // A kernel's own are about their origin, and begin at it.
+        let (profile, (x, y)) = outline.profile();
+        let flat = self.kernel.extrude(&profile, height)?;
+        let to = place.mul(&Mat4::from_translation(Vec3::new(x, y, from)));
+        let solid = self.kernel.transform(flat, &to);
+        let _ = self.kernel.delete(flat);
+        solid
+    }
+
+    pub fn add_drawing(&mut self, name: impl Into<String>, drawing: Drawing) -> Result<NodeId> {
+        if !drawing.is_sound() {
+            return Err(KernelError::Degenerate("there is nothing in this sketch").into());
+        }
+        let mut node = Node::new(name, GROUP_BODY);
+        node.drawing = Some(Box::new(drawing));
+        Ok(self.insert("Draw", node))
+    }
+
+    pub fn set_drawing(&mut self, id: NodeId, drawing: Drawing) -> Result<()> {
+        let before = self.node(id)?.clone();
+        if before.drawing.is_none() || !drawing.is_sound() {
+            return Err(KernelError::Degenerate("this is no sketch").into());
+        }
+        let after = Node {
+            drawing: Some(Box::new(drawing)),
+            ..before.clone()
+        };
+        self.replace(id, "Edit Sketch", before, after);
+        Ok(())
+    }
+
+    /// The part that has a flat side, facing the way `sketch` is pulled up, just
+    /// where it is.
+    pub fn part_under(&mut self, sketch: &Sketch) -> Option<NodeId> {
+        let near = self.tolerance.linear.max(self.quality.sag * 0.1);
+        let up = sketch.place.transform_vector(Vec3::Z).normalize(0.0)?;
+        let inside: Vec<Vec3> = (sketch.filled().iter())
+            .map(|q| {
+                // Not its middle, which is often just where two triangles meet.
+                let part = [0.31, 0.23, 0.27, 0.19];
+                let x = q.iter().zip(part).map(|(p, by)| p.0 * by).sum();
+                let y = q.iter().zip(part).map(|(p, by)| p.1 * by).sum();
+                sketch.at((x, y), 0.0)
+            })
+            .collect();
+        let from = *inside.first()?;
+        let solids: Vec<NodeId> = (self.nodes.iter())
+            .filter(|(_, n)| n.visible && !n.is_group())
+            .map(|(id, _)| id)
+            .collect();
+        solids.into_iter().find(|&id| {
+            self.mesh(id).is_ok_and(|mesh| {
+                mesh.indices.as_chunks::<3>().0.iter().any(|t| {
+                    let [a, b, c] = t.map(|i| {
+                        let [x, y, z] = mesh.positions[i as usize];
+                        Vec3::new(x.into(), y.into(), z.into())
+                    });
+                    let level = |p: Vec3| (p - from).dot(up).abs() <= near;
+                    // Its corners go round it as it is seen from above.
+                    let left = |a: Vec3, b: Vec3, p: Vec3| (b - a).cross(p - a).dot(up) > 0.0;
+                    level(a)
+                        && level(b)
+                        && level(c)
+                        && (inside.iter()).any(|&p| left(a, b, p) && left(b, c, p) && left(c, a, p))
+                })
+            })
+        })
     }
 
     /// A solid pulled from an outline, which remembers it.
@@ -879,25 +991,36 @@ impl<K: GeometryKernel> Document<K> {
         let mut built = Err(KernelError::Failed(String::from("it could not be joined")));
         for &aside in attempts(meets.sides, UNWINDS) {
             let aside = aside * skew;
-            let Some((profile, height, place)) =
-                sketch.recipe_aside(if out { aside } else { -aside })
-            else {
+            let Some(outline) = sketch.outline.aside(if out { aside } else { -aside }) else {
                 break;
             };
             // Cut as far as the other side is cut through it.
             let past = if !out && meets.end { through } else { 0.0 };
             let (from, height) = if out {
-                (-through, height + through - aside)
+                (-through, sketch.height + through - aside)
             } else {
-                (-past - aside, height + through + past + aside)
+                let end = sketch.height - past - aside;
+                (end, through - end)
             };
-            let place = place.mul(&Mat4::from_translation(Vec3::new(0.0, 0.0, from)));
-            built = self.swept_boolean(before.body, &profile, height, &place, op);
+            built = self.with_tool(op, before.body, &outline, &sketch.place, from, height);
             if built.is_ok() {
                 break;
             }
         }
-        let body = built?;
+        let mut body = built?;
+        // What is inside it is put back as it was, one at a time: a kernel that
+        // does either does not always do a ring at once.
+        for hole in &sketch.holes {
+            let (op, from, height) = if out {
+                (BooleanOp::Difference, 0.0, sketch.height + through)
+            } else {
+                let from = sketch.height - through;
+                (BooleanOp::Union, from, -from)
+            };
+            let next = self.with_tool(op, body, hole, &sketch.place, from, height);
+            let _ = self.kernel.delete(body);
+            body = next?;
+        }
         let body = self.track(body);
         let after = Node {
             body,
@@ -928,6 +1051,7 @@ impl<K: GeometryKernel> Document<K> {
             joint: from.joint.map(|j| j.carried(m)),
             shape: from.shape.map(|s| Box::new(s.moved(m))),
             sketch: from.sketch.map(|s| Box::new(s.moved(m))),
+            drawing: from.drawing.map(|d| Box::new(d.moved(m))),
             ..before.clone()
         };
         self.replace(twin, "Reflect", before, after);
@@ -1277,7 +1401,7 @@ impl<K: GeometryKernel> Document<K> {
         Ok(())
     }
 
-    /// Carries the joints at and under `ids` along with solids `m` has moved.
+    /// Carries the joints and the drawings at and under `ids` along with solids `m` has moved.
     ///
     /// Not part of [`Document::transform`], which is about one solid: a hand
     /// that is moved on its own does not take the elbow with it.
@@ -1285,6 +1409,9 @@ impl<K: GeometryKernel> Document<K> {
         for id in self.nodes_under(ids) {
             if let Some(joint) = self.node(id)?.joint {
                 self.set_joint(id, Some(joint.carried(m)))?;
+            }
+            if let Some(drawing) = self.node(id)?.drawing.clone() {
+                self.set_drawing(id, drawing.moved(m))?;
             }
         }
         Ok(())
@@ -1354,6 +1481,7 @@ impl<K: GeometryKernel> Document<K> {
             copy.joint = from.joint.map(|j| j.carried(m));
             copy.shape = from.shape.map(|s| Box::new(s.moved(m)));
             copy.sketch = from.sketch.map(|s| Box::new(s.moved(m)));
+            copy.drawing = from.drawing.map(|d| Box::new(d.moved(m)));
             plan.push((id, copy));
         }
 
@@ -1706,8 +1834,12 @@ impl<K: GeometryKernel> Document<K> {
     pub fn visible_bounds(&self) -> Aabb {
         self.nodes
             .iter()
-            .filter(|(_, n)| n.visible && !n.is_group())
-            .filter_map(|(_, n)| self.kernel.bounds(n.body).ok())
+            .filter(|(_, n)| n.visible)
+            .filter_map(|(_, n)| match &n.drawing {
+                Some(drawing) => Some(drawing.bounds()),
+                None if n.is_group() => None,
+                None => self.kernel.bounds(n.body).ok(),
+            })
             .fold(Aabb::EMPTY, |acc, b| acc.union(&b))
     }
 
@@ -1758,10 +1890,30 @@ impl<K: GeometryKernel> Document<K> {
     /// # Errors
     /// The same as [`Document::mesh`].
     pub fn snap_points(&mut self, id: NodeId) -> Result<Vec<crate::SnapPoint>> {
-        let near = self.tolerance.linear.max(self.quality.sag * 0.1);
+        let near = self.near();
         let shape = self.node(id)?.shape.clone();
         let mesh = self.mesh(id)?;
         Ok(crate::snap::snap_points(mesh, shape.as_deref(), near))
+    }
+
+    /// The sides of a solid that are in the plane of `place`, in its own axes,
+    /// and how far the whole of it reaches there, seen from in front.
+    ///
+    /// # Errors
+    /// The same as [`Document::mesh`].
+    pub fn seen_from(&mut self, id: NodeId, back: &Mat4) -> Result<(Vec<crate::Edge>, Aabb)> {
+        let near = self.near();
+        let mesh = self.mesh(id)?;
+        let mut all = Aabb::EMPTY;
+        for &[x, y, z] in &mesh.positions {
+            all.expand(back.transform_point(Vec3::new(x.into(), y.into(), z.into())));
+        }
+        Ok((crate::edge::sides_in(mesh, back, near), all))
+    }
+
+    /// How far apart two places of what is drawn are still the same one.
+    pub fn near(&self) -> f64 {
+        self.tolerance.linear.max(self.quality.sag * 0.1)
     }
 
     /// What this solid looks like, when something else has worked it out at this
@@ -1846,6 +1998,8 @@ pub struct LoadedNode {
     /// See [`Node::shape`].
     pub shape: Option<Box<Shape>>,
     pub sketch: Option<Box<Sketch>>,
+    /// See [`Node::drawing`].
+    pub drawing: Option<Box<Drawing>>,
     /// The node this one sits inside, by identity, and always one that appears
     /// **earlier in the list** — see [`Loaded::validate`].
     pub parent: Option<Uid>,

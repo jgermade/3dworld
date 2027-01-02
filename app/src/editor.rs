@@ -35,7 +35,7 @@ pub use lining::Lining;
 pub use referring::{FIRST_PIECE, Measured, Referred, Referring};
 use sculpt::Shaping;
 pub use sculpt::{Brush, Kind};
-pub use sketching::{Grip, Ground, Sketching, Tool};
+pub use sketching::{Grid, Grip, Ground, Sketching, Tool};
 use snapping::Snapping;
 pub use snapping::{Alignment, Marked};
 
@@ -125,10 +125,10 @@ pub enum Command {
     CloseSketch,
     /// How far it is pulled; less than nothing, the other way.
     PullSketch(f64),
-    /// Draw the outline anew, on the same plane.
-    SketchAgain,
     /// Whether what is drawn on a part is a part of its own.
     SketchApart,
+    /// Takes hold of the largest outline of the sketch that is selected.
+    PullOutline,
     FinishSketch,
     CancelSketch,
     Fillet,
@@ -347,6 +347,8 @@ pub struct OutlineRow {
     /// A group carries no geometry, so the panel marks it differently and a
     /// click on it selects structure rather than a solid.
     pub group: bool,
+    /// A sketch, and no solid.
+    pub drawing: bool,
     pub children: usize,
 }
 
@@ -384,6 +386,13 @@ pub struct Editor<K: GeometryKernel> {
     selected_edge: Option<(NodeId, u32, [f32; 3], [f32; 3])>,
     hovered_edge: EdgeHover,
     sketching: Option<Sketching>,
+    /// The sketch under the pointer, and which of its outlines goes round it.
+    over_drawing: Option<(NodeId, Option<usize>)>,
+    pointer: (f64, f64),
+    /// Shift is held: what is dragged goes straight.
+    straight: bool,
+    /// Ctrl is held: it is put on things if it is not otherwise, and not if it is.
+    otherwise: bool,
     sections: Option<Sections>,
     shaping: Shaping,
     brush: Brush,
@@ -433,6 +442,10 @@ impl<K: GeometryKernel> Editor<K> {
             selected_edge: None,
             hovered_edge: EdgeHover::None,
             sketching: None,
+            over_drawing: None,
+            pointer: (0.0, 0.0),
+            straight: false,
+            otherwise: false,
             sections: None,
             shaping: Shaping::new(),
             brush: Brush {
@@ -704,7 +717,8 @@ impl<K: GeometryKernel> Editor<K> {
                     id,
                     depth,
                     name: node.name.clone(),
-                    group: node.is_group(),
+                    group: node.holds_parts(),
+                    drawing: node.drawing.is_some(),
                     children: node.children.len(),
                 })
             })
@@ -723,6 +737,8 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
+                self.pointer = (x, y);
+                (self.straight, self.otherwise) = (additive, ctrl);
                 let drag = Drag {
                     button,
                     start: (x, y),
@@ -750,8 +766,10 @@ impl<K: GeometryKernel> Editor<K> {
                 Reaction::Nothing
             }
             Input::Move { x, y } => {
+                self.pointer = (x, y);
                 let height = f64::from(self.viewport.1);
                 let Some(drag) = &mut self.drag else {
+                    self.over_drawing = None;
                     // A sketch is drawn over whatever is there, and none of it
                     // is what the pointer is about.
                     if self.sections.is_some() {
@@ -797,6 +815,13 @@ impl<K: GeometryKernel> Editor<K> {
                         return Reaction::Redraw;
                     }
 
+                    if self.hover_drawing(x, y) {
+                        self.hovered_edge = EdgeHover::None;
+                        self.hovered_body = None;
+                        self.hovered_face = None;
+                        return Reaction::Redraw;
+                    }
+
                     // 2. Face Mask (Priority 2) & Object Mask (Priority 3)
                     let closest_face = self.find_closest_face(x, y);
                     if let Some((face_node_id, face_id)) = closest_face {
@@ -831,8 +856,8 @@ impl<K: GeometryKernel> Editor<K> {
                     self.stroke_to(x, y, smooth, inwards);
                     return Reaction::Redraw;
                 }
-                let (start, moved, now, fine) = (drag.start, drag.moved, (x, y), drag.ctrl);
-                if self.drag_sketch(x, y, fine)
+                let (start, moved, now) = (drag.start, drag.moved, (x, y));
+                if self.drag_sketch(x, y)
                     || self.drag_fit(x, y)
                     || self.drag_ball(start, now)
                     || self.draw_line(x, y)
@@ -900,7 +925,11 @@ impl<K: GeometryKernel> Editor<K> {
                 // While sketching, a click is about the sketch and not a question
                 // about which solid is under the cursor.
                 if self.sketching.is_some() {
-                    self.click_sketch(drag.start.0, drag.start.1, drag.ctrl);
+                    self.click_sketch(drag.start.0, drag.start.1);
+                    return Reaction::Redraw;
+                }
+                let on_edge = self.hovered_edge.is_on();
+                if !on_edge && self.press_drawing(drag.start.0, drag.start.1, drag.additive) {
                     return Reaction::Redraw;
                 }
                 Reaction::Pick {
@@ -916,6 +945,9 @@ impl<K: GeometryKernel> Editor<K> {
             } => {
                 let stroking = self.shaping.stroke_is_on();
                 let carrying = self.carrying();
+                let drawing = self.holds_sketch();
+                let other = (self.straight, self.otherwise) != (additive, ctrl);
+                (self.straight, self.otherwise) = (additive, ctrl);
                 if let Some(drag) = &mut self.drag {
                     drag.additive = additive;
                     drag.ctrl = ctrl;
@@ -923,6 +955,10 @@ impl<K: GeometryKernel> Editor<K> {
                     let last = drag.last;
                     if carrying {
                         self.carry_to(last.0, last.1);
+                    } else if drawing {
+                        if other {
+                            self.drag_sketch(last.0, last.1);
+                        }
                     } else if drag.moved && !stroking {
                         if drag.additive {
                             self.status = String::from("Camera: Pan (Shift)");
@@ -934,6 +970,9 @@ impl<K: GeometryKernel> Editor<K> {
                             self.status = String::from("Camera: Orbit");
                         }
                     }
+                    Reaction::Redraw
+                } else if other && self.sketching.is_some() {
+                    self.hover_sketch(self.pointer.0, self.pointer.1);
                     Reaction::Redraw
                 } else {
                     Reaction::Nothing
@@ -1427,13 +1466,10 @@ impl<K: GeometryKernel> Editor<K> {
             Command::AddSketchPoint(x, y) => self.add_sketch_corner(x, y),
             Command::CloseSketch => self.close_sketch(),
             Command::PullSketch(height) => self.pull_sketch(height),
-            Command::SketchAgain => self.sketch_again(),
             Command::SketchApart => self.sketch_apart(),
+            Command::PullOutline => self.pull_largest(),
             Command::FinishSketch => self.finish_sketch(),
-            Command::CancelSketch => {
-                self.sketching = None;
-                Ok(String::from("sketch given up"))
-            }
+            Command::CancelSketch => Ok(self.give_up_sketch()),
             Command::Fillet => self.fillet(1.0),
             Command::FilletRadius(r) => self.fillet(r),
             Command::Chamfer => self.chamfer(1.0),
@@ -1444,6 +1480,7 @@ impl<K: GeometryKernel> Editor<K> {
             Command::Shell(t) => self.shell(t),
             Command::MeasureDistance => self.measure_distance(),
             Command::Boolean(op) => self.boolean(op),
+            Command::DeleteSelected if self.sketching.is_some() => self.drop_outline(),
             Command::DeleteSelected => self.delete_selected(),
             Command::Undo if self.sketching.is_some() => {
                 Ok(String::from(self.unsketch().unwrap_or_default()))
@@ -1479,8 +1516,8 @@ impl<K: GeometryKernel> Editor<K> {
                     Ok(String::from("done drawing"))
                 } else if self.sections.take().is_some() {
                     Ok(String::from("sections given up"))
-                } else if self.sketching.take().is_some() {
-                    Ok(String::from("sketch given up"))
+                } else if self.sketching.is_some() {
+                    self.leave_sketch()
                 } else if self.selected_edge.is_some() {
                     self.selected_edge = None;
                     let name = self
@@ -1795,7 +1832,7 @@ impl<K: GeometryKernel> Editor<K> {
     /// The one group selected, if that is what is selected.
     fn selected_group(&self) -> Option<NodeId> {
         match self.selection()[..] {
-            [id] => self.doc.node(id).ok()?.is_group().then_some(id),
+            [id] => self.doc.node(id).ok()?.holds_parts().then_some(id),
             _ => None,
         }
     }
@@ -1879,7 +1916,7 @@ impl<K: GeometryKernel> Editor<K> {
     /// Whether what is selected is groups and nothing else.
     pub fn only_groups_selected(&self) -> bool {
         let ids = self.selection();
-        let group = |id: &NodeId| self.doc.node(*id).is_ok_and(|n| n.is_group());
+        let group = |id: &NodeId| self.doc.node(*id).is_ok_and(Node::holds_parts);
         !ids.is_empty() && ids.iter().all(group)
     }
 
@@ -1915,9 +1952,16 @@ impl<K: GeometryKernel> Editor<K> {
         self.bounds_under(&self.selection())
     }
 
+    /// The box round the sketches among them.
+    pub fn drawings_under(&self, ids: &[NodeId]) -> Aabb {
+        let all = self.doc.nodes_under(ids).into_iter();
+        all.filter_map(|id| Some(self.doc.node(id).ok()?.drawing.as_ref()?.bounds()))
+            .fold(Aabb::EMPTY, |all, b| all.union(&b))
+    }
+
     fn bounds_under(&self, ids: &[NodeId]) -> Result<Aabb, String> {
+        let mut all = self.drawings_under(ids);
         let ids = self.doc.bodies_under(ids);
-        let mut all = Aabb::EMPTY;
         for id in ids {
             let body = self.doc.node(id).map_err(|e| e.to_string())?.body;
             let known = self.measured.borrow().get(&body).copied();
@@ -1965,7 +2009,7 @@ impl<K: GeometryKernel> Editor<K> {
     ) -> Result<usize, String> {
         let selected = self.selection();
         let ids = self.doc.bodies_under(&selected);
-        if ids.is_empty() {
+        if ids.is_empty() && self.drawings_under(&selected).is_empty() {
             return Err(String::from("nothing solid is selected"));
         }
         self.doc.begin_transaction(label);
@@ -3513,11 +3557,22 @@ mod tests {
         // Seen from above, right is +X and up is +Y.
         assert!(points[0].0 < 0.0 && points[1].0 > 0.0, "{points:?}");
         assert!(points[0].1 < 0.0 && points[2].1 > 0.0, "{points:?}");
-        // The first one again closes it, and it has volume at once.
+        // The first one again closes it, and that is all it does.
+        let was = e.camera;
         click(&mut e, 302.0, 699.0);
-        assert!(e.sketching().unwrap().has_outline(), "{}", e.status());
-        e.run(Command::FinishSketch);
+        let s = e.sketching().unwrap();
+        assert!(!s.is_pulled() && s.outlines().len() == 1, "{}", e.status());
+        assert!(e.camera == was, "the view stays");
+        // Another, which does not close: Esc ends it, and then the sketch.
+        for x in [200.0, 250.0] {
+            click(&mut e, x, 150.0);
+        }
+        e.run(Command::Escape);
+        assert_eq!(e.sketching().unwrap().outlines().len(), 2);
+        e.run(Command::Escape);
+        assert!(e.sketching().is_none());
         assert_eq!(e.document().len(), 2);
+        assert_eq!(e.all_solids().len(), 1);
 
         // From the side the plane is a line, and there is nothing to click.
         e.run(Command::SketchOn(Ground::Floor));
@@ -3550,6 +3605,15 @@ mod tests {
                 y: from.1 + (to.1 - from.1) * t,
             });
         }
+        // Some windows say what is held whenever they like, and it is not the view
+        // that is being moved.
+        let says = e.status().to_owned();
+        e.input(Input::ModifiersChanged {
+            additive: false,
+            ctrl: false,
+            alt: false,
+        });
+        assert_eq!(e.status(), says);
         e.input(Input::Up {
             button: Button::Left,
         });
@@ -3560,44 +3624,96 @@ mod tests {
     }
 
     #[test]
-    fn a_rectangle_is_dragged_out_pulled_up_and_drawn_again() {
+    fn a_sketch_is_finished_by_hand_and_stays_and_is_pulled_from() {
         let mut e = editor();
         e.set_viewport(1200, 900);
         e.run(Command::EnterSketchMode);
-        // A click on one of the three planes takes it.
-        let floor = e.grounds()[0].1;
-        let middle = (floor[0] + floor[2]) * 0.5;
-        let (x, y) = seen(&e, middle);
+        // The whole of a plane is lit, from wherever on it the pointer is, and it
+        // is the one that is then drawn on.
+        let floor = e.grids()[0];
+        for q in floor.corners() {
+            let (x, y) = seen(&e, q * 0.9);
+            e.input(Input::Move { x, y });
+            let over: Vec<_> = e.grids().into_iter().filter(|g| g.over).collect();
+            assert_eq!(over.len(), 1, "{q:?}");
+        }
+        let (x, y) = seen(&e, floor.corners()[1] * 0.9);
         click(&mut e, x, y);
         assert!(!e.sketching().unwrap().is_choosing(), "{}", e.status());
+        let drawn_on = e.grids();
+        assert_eq!(drawn_on.len(), 1);
+        assert_eq!(
+            (drawn_on[0].place, drawn_on[0].half),
+            (floor.place, floor.half)
+        );
 
+        let was = e.camera;
         let (a, b) = (Vec3::new(-10.0, -5.0, 0.0), Vec3::new(10.0, 5.0, 0.0));
         let (a, b) = (seen(&e, a), seen(&e, b));
         pull(&mut e, a, b);
-        let sketch = e.sketching().unwrap().sketch().expect("an outline");
+        e.run(Command::SetSketchTool(Tool::Circle));
+        // From its middle, which it is put on from beside it.
+        let (from, to) = (seen(&e, Vec3::splat(0.0)), seen(&e, Vec3::X * 3.0));
+        pull(&mut e, (from.0 + 5.0, from.1 - 4.0), to);
+        let s = e.sketching().unwrap();
         assert_eq!(
-            sketch.outline,
-            w3d_core::Outline::Rectangle {
-                min: (-10.0, -5.0),
-                max: (10.0, 5.0)
-            }
+            s.outlines(),
+            [
+                w3d_core::Outline::Rectangle {
+                    min: (-10.0, -5.0),
+                    max: (10.0, 5.0)
+                },
+                w3d_core::Outline::Circle {
+                    centre: (0.0, 0.0),
+                    radius: 3.0
+                }
+            ]
         );
-        assert_eq!(sketch.height, 5.0, "half of its shorter side");
+        assert!(!s.is_pulled() && e.sketch_arrow().is_none());
+        assert!(e.camera == was, "the view stays");
+
+        e.run(Command::FinishSketch);
+        assert!(e.sketching().is_none());
+        assert!(e.camera != was, "back in the view");
+        let id = e.document().nodes().next().unwrap().0;
+        assert!(e.document().node(id).unwrap().drawing.is_some());
+        // Inside the circle it is the circle, and beside it the rest.
+        let (x, y) = seen(&e, Vec3::X * 1.0);
+        e.input(Input::Move { x, y });
+        assert_eq!(e.over_drawing, Some((id, Some(1))));
+        let (x, y) = seen(&e, Vec3::X * 7.0);
+        e.input(Input::Move { x, y });
+        assert_eq!(e.over_drawing, Some((id, Some(0))));
+        click(&mut e, x, y);
+        assert_eq!(e.sketching().unwrap().sketch().unwrap().holes.len(), 1);
 
         // By its arrow, up by as much as the pointer goes.
         let [_, tip] = e.sketch_arrow().unwrap();
         let (from, to) = (seen(&e, tip), seen(&e, tip + Vec3::Z * 7.0));
         pull(&mut e, from, to);
         let height = e.sketching().unwrap().sketch().unwrap().height;
-        assert!((height - 12.0).abs() < 1.0e-9, "{height}");
+        assert!((height - 7.0).abs() < 1.0e-9, "{height}");
         e.run(Command::Undo);
-        assert_eq!(e.sketching().unwrap().sketch().unwrap().height, 5.0);
-        e.run(Command::FinishSketch);
-        let id = e.selection()[0];
-        let top = e.document().bounds(id).unwrap().max;
+        assert_eq!(e.sketching().unwrap().sketch().unwrap().height, 0.0);
+        e.run(Command::PullSketch(5.0));
+        // A click beside it is that it is done.
+        click(&mut e, 30.0, 30.0);
+        assert!(e.sketching().is_none(), "{}", e.status());
+        let solid = e.selection()[0];
+        let top = e.document().bounds(solid).unwrap().max;
         assert_eq!((top.x, top.y, top.z), (10.0, 5.0, 5.0));
+        assert!(e.document().node(id).is_ok(), "the sketch is still there");
+        e.run(Command::Undo);
+        e.run(Command::Undo);
+        assert!(e.document().is_empty());
+    }
 
-        // Moved, it is still a sketch, and is changed where it is.
+    #[test]
+    fn a_solid_is_changed_by_what_it_was_pulled_from() {
+        let mut e = editor();
+        e.set_viewport(1200, 900);
+        e.run(Command::AddBox);
+        let id = e.selection()[0];
         e.run(Command::TranslateSelection(Vec3::new(0.0, 0.0, 3.0)));
         assert!(e.can_edit_sketch());
         e.run(Command::EditSketch);
@@ -3605,19 +3721,15 @@ mod tests {
         let (_, side) = e
             .sketch_marks()
             .into_iter()
-            .find(|(g, _)| *g == Grip::Side(1))
+            .find(|(g, _)| g.1 == Grip::Side(1))
             .unwrap();
-        assert!((side - Vec3::new(10.0, 0.0, 8.0)).length() < 1.0e-9);
+        assert!((side - Vec3::new(10.0, 0.0, 13.0)).length() < 1.0e-9);
         let (from, to) = (seen(&e, side), seen(&e, side + Vec3::X * 4.0));
         pull(&mut e, from, to);
         e.run(Command::FinishSketch);
         let now = e.document().bounds(id).unwrap();
         assert!(
-            (now.max - Vec3::new(14.0, 5.0, 8.0)).length() < 1.0e-9,
-            "{now:?}"
-        );
-        assert!(
-            (now.min - Vec3::new(-10.0, -5.0, 3.0)).length() < 1.0e-9,
+            (now.max - Vec3::new(14.0, 10.0, 13.0)).length() < 1.0e-9,
             "{now:?}"
         );
         e.run(Command::Undo);
@@ -3625,24 +3737,81 @@ mod tests {
     }
 
     #[test]
+    fn a_sketch_is_moved_and_changed_and_things_are_put_on_its_points() {
+        let mut e = editor();
+        e.set_viewport(1200, 900);
+        e.run(Command::SketchOn(Ground::Floor));
+        for (x, y) in [(20.0, 0.0), (30.0, 0.0), (30.0, 8.0)] {
+            e.run(Command::AddSketchPoint(x, y));
+        }
+        e.run(Command::FinishSketch);
+        let sketch = e.document().nodes().next().unwrap().0;
+        e.select_row(sketch, false);
+        e.run(Command::TranslateSelection(Vec3::new(0.0, 0.0, 2.0)));
+        let top = e.selection_bounds().unwrap().max;
+        assert!((top - Vec3::new(30.0, 8.0, 2.0)).length() < 1.0e-9);
+
+        // A part is held by a point of it and put on one of the sketch.
+        e.run(Command::AddBox);
+        e.run(Command::ZoomToFit);
+        let part = e.selection()[0];
+        let corner = Vec3::new(10.0, 10.0, 10.0);
+        let end = Vec3::new(30.0, 8.0, 2.0);
+        if !e
+            .snap_dots()
+            .iter()
+            .any(|p| (*p - corner).length() < 1.0e-6)
+        {
+            // This kernel has no corners: it is held by its middle.
+            return;
+        }
+        let (from, to) = (seen(&e, corner), seen(&e, end));
+        pull(&mut e, from, (to.0 + 6.0, to.1));
+        let now = e.document().bounds(part).unwrap().max;
+        assert!((now - end).length() < 1.0e-9, "{now:?}: {}", e.status());
+
+        // Drawn again, it is looked at from in front, and a mark moves a corner.
+        e.select_row(sketch, false);
+        e.run(Command::EditSketch);
+        let (from, to) = (seen(&e, end), seen(&e, Vec3::new(25.0, 12.0, 2.0)));
+        pull(&mut e, from, to);
+        e.run(Command::FinishSketch);
+        let d = e.document().node(sketch).unwrap().drawing.clone().unwrap();
+        assert_eq!(d.outlines[0].points()[2], (25.0, 12.0));
+    }
+
+    #[test]
     fn what_is_drawn_on_a_part_is_cut_from_it_and_its_sketch_goes() {
         let mut e = editor();
+        e.set_viewport(1200, 900);
         e.run(Command::AddBox);
         let id = e.selection()[0];
-        e.selected_face = Some((id, 1));
+        let top = e
+            .doc
+            .mesh(id)
+            .unwrap()
+            .face_of_triangle
+            .clone()
+            .into_iter()
+            .find(|&f| e.face_metrics(id, f).is_some_and(|m| m.normal.z > 0.9))
+            .unwrap();
+        e.selected_face = Some((id, top));
         e.run(Command::EnterSketchMode);
-        let s = e.sketching().expect("on the face");
-        assert!(s.is_on_a_part() && !s.is_choosing());
+        assert!(!e.sketching().expect("on the face").is_choosing());
         for (x, y) in [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)] {
             e.run(Command::AddSketchPoint(x, y));
         }
         e.run(Command::CloseSketch);
+        e.run(Command::FinishSketch);
+        let (x, y) = seen(&e, Vec3::new(3.0, 1.0, 10.0));
+        click(&mut e, x, y);
+        assert!(e.sketching().unwrap().is_on_a_part(), "{}", e.status());
         e.run(Command::PullSketch(-3.0));
         assert!(e.sketching().unwrap().is_cutting());
         e.run(Command::FinishSketch);
         assert!(e.sketching().is_none(), "{}", e.status());
-        assert_eq!(e.document().len(), 1);
-        assert!(!e.can_edit_sketch());
+        assert_eq!(e.document().len(), 2, "the part and the sketch");
+        assert!(e.document().node(id).unwrap().sketch.is_none());
         e.run(Command::Undo);
         assert!(e.document().node(id).unwrap().sketch.is_some());
     }
@@ -4349,11 +4518,14 @@ mod tests {
             e.run(Command::AddSketchPoint(x, y));
         }
         e.run(Command::CloseSketch);
+        e.run(Command::FinishSketch);
+        let sketch = e.document().nodes().next().expect("the sketch").0;
+        e.pull_outline(sketch, 0).unwrap();
         e.run(Command::PullSketch(20.0));
         e.run(Command::FinishSketch);
 
-        assert_eq!(e.document().len(), 1, "{}", e.status());
-        let id = e.document().nodes().next().expect("the sketched solid").0;
+        assert_eq!(e.document().len(), 2, "{}", e.status());
+        let id = e.selection()[0];
         let bounds = e.document().bounds(id).expect("bounds");
         // 6 by 3, drawn away from the origin, standing on the plane it was
         // sketched on and 20 deep — not a 20 x 20 slab centred on it.

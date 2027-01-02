@@ -1,14 +1,21 @@
-//! Drawing an outline on a plane and pulling it into a solid, and going back to
-//! the outline of one that was made that way.
+//! Drawing outlines on a plane, and pulling a solid from one of them.
 //!
-//! First a plane is chosen, one of three or a flat face of a part; then an
-//! outline is dragged out on it; then it has volume, and the arrow and the marks
-//! on it change it until it is done. The document hears of it once, at the end.
+//! They are two things, and the first does not go on to the second by itself. A
+//! plane is chosen, one of three or a flat face of a part, and drawn on for as
+//! long as whoever draws likes: it is looked at from in front, nothing moves and
+//! nothing has volume. Finished, it is a sketch in the document, and stays there:
+//! other things are put on its points. Then, in the view, the inside of an
+//! outline is pressed, and there is an arrow to pull it by.
+//!
+//! The document hears of either once, when it is done.
 
-use super::{Drag, Editor};
+mod guiding;
+
+use super::{Camera, Drag, Editor};
+use guiding::{Around, Putting};
 use w3d_core::kernel::{Aabb, GeometryKernel, Mat4, Mesh, Vec3};
 use w3d_core::sections::inverse;
-use w3d_core::{NodeId, Outline, Sketch};
+use w3d_core::{Drawing, NodeId, Outline, Sketch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -16,6 +23,8 @@ pub enum Tool {
     Rectangle,
     Circle,
     Line,
+    /// Takes hold of what there is.
+    Adjust,
 }
 
 /// A plane through the middle of the document.
@@ -58,10 +67,16 @@ pub enum Grip {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Held {
-    /// A new outline, from where it was begun.
-    Drawing { from: (f64, f64) },
-    /// Something of the one there is, and how far off its place it was taken.
-    Grip { grip: Grip, off: (f64, f64) },
+    /// A new outline, from where it was begun, and whether there is any yet.
+    Drawing { from: (f64, f64), begun: bool },
+    /// Something of one there is, and how far off its place it was taken.
+    Grip {
+        which: usize,
+        grip: Grip,
+        off: (f64, f64),
+        /// Where it was.
+        from: (f64, f64),
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,45 +85,112 @@ enum Place {
     Face(NodeId, u32),
 }
 
-type State = (Option<Outline>, f64, Vec<(f64, f64)>);
+type State = (Vec<Outline>, f64, Vec<(f64, f64)>);
+
+/// A plane, as far as it is shown: as many lines to each side of its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    /// One of the three, while they are to choose from.
+    pub ground: Option<Ground>,
+    pub place: Mat4,
+    /// From its middle to its edge.
+    pub half: f64,
+    /// The pointer is on it.
+    pub over: bool,
+}
+
+impl Grid {
+    /// How many lines there are to each side, and every how many one is stronger.
+    const LINES: i32 = 20;
+    const STRONG: i32 = 5;
+
+    fn at(&self, x: f64, y: f64) -> Vec3 {
+        self.place.transform_point(Vec3::new(x, y, 0.0))
+    }
+
+    pub fn corners(&self) -> [Vec3; 4] {
+        let h = self.half;
+        [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, y)| self.at(x, y))
+    }
+
+    /// Its lines, and whether each is one of the stronger.
+    pub fn lines(&self) -> Vec<([Vec3; 2], bool)> {
+        let h = self.half;
+        (-Self::LINES..=Self::LINES)
+            .flat_map(|i| {
+                let v = h * f64::from(i) / f64::from(Self::LINES);
+                let strong = i % Self::STRONG == 0;
+                [
+                    ([self.at(v, -h), self.at(v, h)], strong),
+                    ([self.at(-h, v), self.at(h, v)], strong),
+                ]
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sketching {
     pub tool: Tool,
     /// From the plane to the document; none while it is still to be chosen.
     place: Option<Mat4>,
-    /// The part whose face it is drawn on.
+    /// How much of the plane is shown.
+    half: f64,
+    /// Whether one outline is being pulled, and not any number drawn.
+    pulled: bool,
+    /// The part it is pulled out of or into.
     on: Option<NodeId>,
     /// Whether it is a part of its own all the same.
     pub apart: bool,
     /// The solid it was, when it is being changed.
     of: Option<NodeId>,
-    outline: Option<Outline>,
+    /// The sketch in the document that is being changed, or pulled from.
+    drawing: Option<NodeId>,
+    /// Those of a sketch; or the one that is pulled, and then its holes.
+    outlines: Vec<Outline>,
     height: f64,
+    /// Of the line that is being drawn.
     corners: Vec<(f64, f64)>,
+    /// What else there is to draw to.
+    around: Around,
     held: Option<Held>,
-    over: Option<Grip>,
+    over: Option<(usize, Grip)>,
+    chosen: Option<usize>,
     choosing: Option<Place>,
     pointer: Option<(f64, f64)>,
+    /// The point it is put on, which is then not only where the pointer is.
+    caught: Option<(f64, f64)>,
+    /// The lines it is put on.
+    lines: Vec<[(f64, f64); 2]>,
     before: Vec<State>,
+    /// What was looked at before, to go back to.
+    back: Camera,
 }
 
 impl Sketching {
-    fn to_choose() -> Self {
+    fn to_choose(back: Camera) -> Self {
         Self {
             tool: Tool::default(),
             place: None,
+            half: 0.0,
+            pulled: false,
             on: None,
             apart: false,
             of: None,
-            outline: None,
+            drawing: None,
+            outlines: Vec::new(),
             height: 0.0,
             corners: Vec::new(),
+            around: Around::default(),
             held: None,
             over: None,
+            chosen: None,
             choosing: None,
             pointer: None,
+            caught: None,
+            lines: Vec::new(),
             before: Vec::new(),
+            back,
         }
     }
 
@@ -116,15 +198,32 @@ impl Sketching {
         self.place.is_none()
     }
 
-    pub fn has_outline(&self) -> bool {
-        self.outline.is_some()
+    /// Whether an outline is being pulled, and not drawn.
+    pub fn is_pulled(&self) -> bool {
+        self.pulled
+    }
+
+    pub fn is_flat(&self) -> bool {
+        self.height == 0.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.outlines.is_empty() && self.corners.is_empty()
     }
 
     pub fn corners(&self) -> &[(f64, f64)] {
         &self.corners
     }
 
-    /// Whether it is drawn on a part, and so can be added to it or cut from it.
+    pub fn outlines(&self) -> &[Outline] {
+        &self.outlines
+    }
+
+    pub fn has_chosen(&self) -> bool {
+        self.chosen.is_some()
+    }
+
+    /// Whether it is on a part, and so can be added to it or cut from it.
     pub fn is_on_a_part(&self) -> bool {
         self.on.is_some()
     }
@@ -133,23 +232,26 @@ impl Sketching {
         self.on.is_some() && !self.apart && self.height < 0.0
     }
 
-    pub fn over(&self) -> Option<Grip> {
+    pub fn over(&self) -> Option<(usize, Grip)> {
         match &self.held {
-            Some(Held::Grip { grip, .. }) => Some(*grip),
+            Some(Held::Grip { which, grip, .. }) => Some((*which, *grip)),
             _ => self.over,
         }
     }
 
+    /// What is pulled.
     pub fn sketch(&self) -> Option<Sketch> {
+        let (outline, holes) = self.outlines.split_first().filter(|_| self.pulled)?;
         Some(Sketch {
-            outline: self.outline.clone()?,
+            outline: outline.clone(),
+            holes: holes.to_vec(),
             height: self.height,
             place: self.place?,
         })
     }
 
     fn state(&self) -> State {
-        (self.outline.clone(), self.height, self.corners.clone())
+        (self.outlines.clone(), self.height, self.corners.clone())
     }
 
     /// How high the marks of the outline are: on the end that is looked at.
@@ -157,41 +259,49 @@ impl Sketching {
         self.height.max(0.0)
     }
 
-    /// The marks of the outline, on the plane's axes.
-    fn marks(&self) -> Vec<(Grip, (f64, f64))> {
-        let Some(outline) = &self.outline else {
+    /// What can be taken hold of, on the plane's axes.
+    fn marks(&self) -> Vec<(usize, Grip, (f64, f64))> {
+        // What is pulled from a sketch is as it is drawn there.
+        if self.pulled && self.of.is_none() {
             return Vec::new();
-        };
-        let mut out = vec![(Grip::Middle, outline.middle())];
-        match outline {
-            Outline::Circle { centre, radius } => {
-                for (x, y) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
-                    out.push((Grip::Rim, (centre.0 + x * radius, centre.1 + y * radius)));
-                }
-            }
-            Outline::Rectangle { min, max } => {
-                let c = [*min, (max.0, min.1), *max, (min.0, max.1)];
-                for i in 0..4 {
-                    let (a, b) = (c[i], c[(i + 1) % 4]);
-                    out.push((Grip::Side(i), ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)));
-                    out.push((Grip::Corner(i), a));
-                }
-            }
-            Outline::Lines { corners } => {
-                out.extend(
-                    corners
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &c)| (Grip::Corner(i), c)),
-                );
+        }
+        let all = self.outlines.iter().enumerate();
+        all.flat_map(|(i, o)| marks_of(o).into_iter().map(move |(g, p)| (i, g, p)))
+            .collect()
+    }
+}
+
+fn marks_of(outline: &Outline) -> Vec<(Grip, (f64, f64))> {
+    let mut out = vec![(Grip::Middle, outline.middle())];
+    match outline {
+        Outline::Circle { centre, radius } => {
+            for (x, y) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+                out.push((Grip::Rim, (centre.0 + x * radius, centre.1 + y * radius)));
             }
         }
-        out
+        Outline::Rectangle { min, max } => {
+            let c = [*min, (max.0, min.1), *max, (min.0, max.1)];
+            for i in 0..4 {
+                let (a, b) = (c[i], c[(i + 1) % 4]);
+                out.push((Grip::Side(i), ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)));
+                out.push((Grip::Corner(i), a));
+            }
+        }
+        Outline::Lines { corners } | Outline::Open { corners } => {
+            let all = corners.iter().enumerate();
+            out.extend(all.map(|(i, &c)| (Grip::Corner(i), c)));
+        }
     }
+    out
 }
 
 /// How near a mark the pointer takes it, in pixels.
 const REACH: f64 = 13.0;
+/// How much of a plane fills the view, as a part of half of it: a little more
+/// than reaches from its top to its bottom.
+const SHOWN: f64 = 1.3;
+/// How near a line of a sketch it is taken for the line, and not what is in it.
+const LINE: f64 = 6.0;
 /// How many pixels of the view one step of a drag is at least.
 const STEP: f64 = 6.0;
 /// How long the arrow is, and how far from the middle it begins, as parts of how
@@ -263,69 +373,102 @@ impl<K: GeometryKernel> Editor<K> {
         let [id] = self.selection()[..] else {
             return false;
         };
-        self.doc.node(id).is_ok_and(|n| n.sketch.is_some())
+        let node = self.doc.node(id);
+        node.is_ok_and(|n| n.sketch.is_some() || n.drawing.is_some())
     }
 
     pub(super) fn start_sketch(&mut self) -> Result<String, String> {
         if let Some((id, face)) = self.selected_face {
             return self.sketch_on_face(id, face);
         }
-        self.begin_sketch(Sketching::to_choose());
+        self.begin_sketch(Sketching {
+            half: self.ground_size(),
+            ..Sketching::to_choose(self.camera)
+        });
         self.align_camera(super::ViewDirection::Iso);
         if let Some(all) = self.sketch_bounds() {
             self.camera.fit(&all, self.aspect());
+            self.camera.dolly(0.87);
         }
         Ok(String::from("choose a plane to draw on"))
     }
 
-    fn begin_sketch(&mut self, with: Sketching) {
+    fn begin_sketch(&mut self, mut with: Sketching) {
         self.doc.clear_selection();
         self.selected_face = None;
         self.selected_edge = None;
         self.hovered_edge = super::EdgeHover::None;
         self.hovered_body = None;
         self.hovered_face = None;
+        self.over_drawing = None;
+        if let Some(place) = with.place.filter(|_| !with.pulled)
+            && let Some(back) = inverse(&place)
+        {
+            with.around = self.around(&back, &place, with.drawing);
+        }
         self.sketching = Some(with);
+    }
+
+    /// Where it was looked at from before the sketch that there is, or is.
+    fn view_before(&self) -> Camera {
+        self.sketching.as_ref().map_or(self.camera, |s| s.back)
     }
 
     pub(super) fn edit_sketch(&mut self) -> Result<String, String> {
         let selected = self.selection();
-        let drawn = match selected[..] {
-            [id] => self.doc.node(id).ok().and_then(|n| n.sketch.clone()),
+        let node = match selected[..] {
+            [id] => self.doc.node(id).ok().map(|n| (id, n.clone())),
             _ => None,
         };
-        let (Some(sketch), Some(&id)) = (drawn, selected.first()) else {
+        let Some((id, node)) = node.filter(|(_, n)| n.sketch.is_some() || n.drawing.is_some())
+        else {
             return Err(String::from(
-                "only a part that is still what was drawn has a sketch to edit",
+                "only a sketch, or a part that is still what was drawn, can be drawn again",
             ));
         };
-        let sketch = sketch.to_size(self.doc.tolerance().linear);
-        self.begin_sketch(Sketching {
-            place: Some(sketch.place),
-            of: Some(id),
-            tool: match sketch.outline {
-                Outline::Rectangle { .. } => Tool::Rectangle,
-                Outline::Circle { .. } => Tool::Circle,
-                Outline::Lines { .. } => Tool::Line,
-            },
-            outline: Some(sketch.outline),
-            height: sketch.height,
-            ..Sketching::to_choose()
-        });
+        let new = Sketching::to_choose(self.camera);
+        if let Some(drawing) = node.drawing {
+            let all = drawing.outlines.iter().flat_map(Outline::points);
+            let far = all.fold(0.0, |far: f64, p| far.max(p.0.abs()).max(p.1.abs()));
+            let half = round_up(far * 1.2);
+            let place = drawing.place;
+            self.begin_sketch(Sketching {
+                tool: Tool::Adjust,
+                place: Some(place),
+                half,
+                drawing: Some(id),
+                outlines: drawing.outlines,
+                ..new
+            });
+            let normal = place.transform_vector(Vec3::Z);
+            self.face_plane(place.transform_point(Vec3::ZERO), normal, half * SHOWN);
+        } else if let Some(sketch) = node.sketch {
+            let sketch = sketch.to_size(self.doc.tolerance().linear);
+            let outline = [sketch.outline].into_iter();
+            self.begin_sketch(Sketching {
+                place: Some(sketch.place),
+                pulled: true,
+                of: Some(id),
+                outlines: outline.chain(sketch.holes).collect(),
+                height: sketch.height,
+                ..new
+            });
+        }
         Ok(format!("editing the sketch of {}", self.name_of(id)))
     }
 
     pub(super) fn sketch_on(&mut self, ground: Ground) -> Result<String, String> {
-        let (tool, size) = (self.tool(), self.ground_size());
+        let (tool, half) = (self.tool(), self.ground_size());
         let Some(place) = plane(Vec3::ZERO, ground.normal()) else {
             return Err(String::from("there is no such plane"));
         };
         self.begin_sketch(Sketching {
             tool,
             place: Some(place),
-            ..Sketching::to_choose()
+            half,
+            ..Sketching::to_choose(self.view_before())
         });
-        self.face_plane(Vec3::ZERO, ground.normal(), size);
+        self.face_plane(Vec3::ZERO, ground.normal(), half * SHOWN);
         Ok(self.what_to_draw())
     }
 
@@ -340,14 +483,14 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(place) = place else {
             return Err(String::from("that face is curved: choose a flat one"));
         };
-        let tool = self.tool();
+        let (tool, size) = (self.tool(), metrics.area.sqrt());
         self.begin_sketch(Sketching {
             tool,
             place: Some(place),
-            on: Some(id),
-            ..Sketching::to_choose()
+            half: round_up(size),
+            ..Sketching::to_choose(self.view_before())
         });
-        self.face_plane(metrics.centroid, metrics.normal, metrics.area.sqrt());
+        self.face_plane(metrics.centroid, metrics.normal, size);
         Ok(self.what_to_draw())
     }
 
@@ -380,58 +523,71 @@ impl<K: GeometryKernel> Editor<K> {
             Tool::Rectangle => "drag a rectangle from corner to corner",
             Tool::Circle => "drag a circle from its middle",
             Tool::Line => "click the corners, and the first one again to close it",
+            Tool::Adjust => "drag a mark to change it",
         })
     }
 
     pub(super) fn set_sketch_tool(&mut self, tool: Tool) -> Result<String, String> {
-        let Some(s) = &mut self.sketching else {
+        let drawing = self.sketching.as_ref().is_some_and(|s| !s.pulled);
+        if !drawing {
             return Err(String::from("nothing is being drawn"));
-        };
-        s.tool = tool;
-        s.corners.clear();
-        s.held = None;
+        }
+        self.end_chain();
+        if let Some(s) = &mut self.sketching {
+            s.tool = tool;
+            s.held = None;
+            s.chosen = None;
+        }
         Ok(self.what_to_draw())
     }
 
-    /// How large the planes that are offered are.
+    /// How far the planes that are offered go to each side: as the ground does, or
+    /// further when there is something further out.
     fn ground_size(&self) -> f64 {
         let all = self.doc.visible_bounds();
         if all.is_empty() {
-            return 30.0;
+            return 20.0;
         }
         let far = [all.min, all.max]
             .iter()
             .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
             .fold(0.0, f64::max);
-        round_up(far * 1.2)
+        round_up(far * 1.2).max(20.0)
     }
 
-    /// The planes that are offered, each as its corners, and whether the pointer
-    /// is on it. They stand like an open corner that is looked into, so that
-    /// none is before another.
-    pub fn grounds(&self) -> Vec<(Ground, [Vec3; 4], bool)> {
-        let Some(s) = self.sketching.as_ref().filter(|s| s.is_choosing()) else {
+    /// The planes to show: the three to choose from, or the one drawn on, which
+    /// is the same and as large.
+    pub fn grids(&self) -> Vec<Grid> {
+        let Some(s) = self.sketching.as_ref().filter(|s| !s.pulled) else {
             return Vec::new();
         };
-        let eye = self.camera.eye();
-        let to = |v: f64| self.ground_size().copysign(v);
-        let (x, y, z) = (
-            Vec3::X * to(eye.x),
-            Vec3::Y * to(eye.y),
-            Vec3::Z * to(eye.z),
-        );
+        if let Some(place) = s.place {
+            return vec![Grid {
+                ground: None,
+                place,
+                half: s.half,
+                over: false,
+            }];
+        }
         Ground::ALL
             .iter()
-            .map(|&(ground, _)| {
-                let (a, b) = match ground {
-                    Ground::Floor => (x, y),
-                    Ground::Front => (x, z),
-                    Ground::Side => (y, z),
-                };
-                let on = s.choosing == Some(Place::Ground(ground));
-                (ground, [Vec3::ZERO, a, a + b, b], on)
+            .filter_map(|&(ground, _)| {
+                Some(Grid {
+                    ground: Some(ground),
+                    place: plane(Vec3::ZERO, ground.normal())?,
+                    half: s.half,
+                    over: s.choosing == Some(Place::Ground(ground)),
+                })
             })
             .collect()
+    }
+
+    /// The pointer is on the button of one of them.
+    pub fn point_at_ground(&mut self, ground: Ground) {
+        if let Some(s) = self.sketching.as_mut().filter(|s| s.is_choosing()) {
+            s.choosing = Some(Place::Ground(ground));
+            self.hovered_face = None;
+        }
     }
 
     /// Looks straight at a plane, with what is round `at` in sight.
@@ -456,43 +612,35 @@ impl<K: GeometryKernel> Editor<K> {
         };
     }
 
-    /// From beside it, where how far it is pulled can be seen.
-    fn look_aslant(&mut self) {
-        let Some(sketch) = self.sketching.as_ref().and_then(Sketching::sketch) else {
+    /// Back to what was looked at before it was drawn, if it can be seen and
+    /// pulled from there.
+    fn look_back(&mut self, back: Camera, drawn: &Drawing) {
+        self.camera = back;
+        let ahead = (back.target - back.eye()).normalize(0.0);
+        let normal = drawn.place.transform_vector(Vec3::Z).normalize(0.0);
+        let lean = ahead.zip(normal).map_or(1.0, |(a, n)| a.dot(n).abs());
+        let (w, h) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
+        let sight = drawn.lines().iter().flatten().all(|&p| {
+            self.seen_at(p)
+                .is_some_and(|((x, y), _)| (0.0..=w).contains(&x) && (0.0..=h).contains(&y))
+        });
+        // From in front it is as flat as it was, and from beside it is a line.
+        if !(0.2..0.95).contains(&lean) {
+            self.align_camera(super::ViewDirection::Iso);
+        } else if sight {
             return;
-        };
-        let way = |v: Vec3| sketch.place.transform_vector(v).normalize(0.0);
-        let (Some(x), Some(y), Some(n)) = (way(Vec3::X), way(Vec3::Y), way(Vec3::Z)) else {
-            return;
-        };
-        // Above a wall and before a floor.
-        let other = if n.z.abs() > 0.7 { y * -1.0 } else { y };
-        self.look_from(n + x * 0.8 + other * 0.8);
-        let mut round = Aabb::EMPTY;
-        for p in sketch.outline.points() {
-            round.expand(sketch.at(p, 0.0));
-            round.expand(sketch.at(p, sketch.height));
         }
-        let was = self.camera.distance;
-        self.camera.fit(&round, self.aspect());
-        // No nearer than it was, for what it is drawn on, nor filling the view,
-        // for the arrow.
-        let wants = (self.camera.distance * 1.5).max(was);
-        self.camera.dolly(wants / self.camera.distance);
+        let all = self.doc.visible_bounds().union(&drawn.bounds());
+        self.camera.fit(&all, self.aspect());
     }
 
     /// How much of the document a pixel is where the sketch is.
-    fn pixel(&self, at: Vec3) -> f64 {
+    pub(super) fn pixel(&self, at: Vec3) -> f64 {
         let ahead = self.camera.target - self.camera.eye();
         let depth = ahead
             .normalize(0.0)
             .map_or(1.0, |f| (at - self.camera.eye()).dot(f));
         2.0 * depth.abs() * (self.camera.fov_y * 0.5).tan() / f64::from(self.viewport.1.max(1))
-    }
-
-    fn step(&self, at: Vec3, fine: bool) -> f64 {
-        let step = round_up(self.pixel(at) * STEP);
-        if fine { step / 10.0 } else { step }
     }
 
     /// Where the pointer is on the plane, at `level` over it.
@@ -507,14 +655,6 @@ impl<K: GeometryKernel> Editor<K> {
         }
         let t = (level - from.z) / along.z;
         (t > 0.0).then_some((from.x + along.x * t, from.y + along.y * t))
-    }
-
-    fn stepped(&self, (x, y): (f64, f64), level: f64, fine: bool) -> (f64, f64) {
-        let Some(place) = self.sketching.as_ref().and_then(|s| s.place) else {
-            return (x, y);
-        };
-        let step = self.step(place.transform_point(Vec3::new(x, y, level)), fine);
-        ((x / step).round() * step, (y / step).round() * step)
     }
 
     /// How far up the line the arrow is on the pointer is.
@@ -542,76 +682,78 @@ impl<K: GeometryKernel> Editor<K> {
         Some([from + up * (high * CLEAR), from + up * (high * ARROW)])
     }
 
-    /// The marks that change the outline, where they are in the document.
-    pub fn sketch_marks(&self) -> Vec<(Grip, Vec3)> {
+    /// The marks that change the outlines, where they are in the document.
+    pub fn sketch_marks(&self) -> Vec<((usize, Grip), Vec3)> {
         let Some((s, place)) = self.sketching.as_ref().and_then(|s| Some((s, s.place?))) else {
             return Vec::new();
         };
         let level = s.level();
         s.marks()
             .into_iter()
-            .map(|(grip, (x, y))| (grip, place.transform_point(Vec3::new(x, y, level))))
+            .map(|(i, grip, (x, y))| ((i, grip), place.transform_point(Vec3::new(x, y, level))))
             .collect()
     }
 
-    /// What is drawn of it over the view: its outline at both ends and the lines
-    /// between, or as much as there is of it.
+    /// What is drawn of it over the view: the outlines, at both ends and with the
+    /// lines between for one that is pulled.
     pub fn sketch_lines(&self) -> Vec<Vec<Vec3>> {
         let Some((s, place)) = self.sketching.as_ref().and_then(|s| Some((s, s.place?))) else {
             return Vec::new();
         };
         let at = |(x, y): (f64, f64), z: f64| place.transform_point(Vec3::new(x, y, z));
-        let Some(outline) = &s.outline else {
-            let mut line: Vec<Vec3> = s.corners.iter().map(|&c| at(c, 0.0)).collect();
-            if let Some(p) = s.pointer.filter(|_| !line.is_empty()) {
-                line.push(at(p, 0.0));
+        let mut line: Vec<Vec3> = s.corners.iter().map(|&c| at(c, 0.0)).collect();
+        if let Some(p) = s.pointer.filter(|_| !line.is_empty()) {
+            line.push(at(p, 0.0));
+        }
+        let mut out = vec![line];
+        for outline in &s.outlines {
+            let points = outline.points();
+            let back = points
+                .first()
+                .filter(|_| !matches!(outline, Outline::Open { .. }));
+            let ring =
+                |z: f64| -> Vec<Vec3> { points.iter().chain(back).map(|&p| at(p, z)).collect() };
+            out.push(ring(0.0));
+            if s.height != 0.0 {
+                out.push(ring(s.height));
+                let every = if matches!(outline, Outline::Circle { .. }) {
+                    points.len() / 4
+                } else {
+                    1
+                };
+                let posts = points.iter().step_by(every.max(1));
+                out.extend(posts.map(|&p| vec![at(p, 0.0), at(p, s.height)]));
             }
-            return vec![line];
-        };
-        let points = outline.points();
-        let ring = |z: f64| -> Vec<Vec3> {
-            let round = points.iter().chain(points.first());
-            round.map(|&p| at(p, z)).collect()
-        };
-        let mut out = vec![ring(0.0)];
-        if s.height != 0.0 {
-            out.push(ring(s.height));
-            let every = if matches!(outline, Outline::Circle { .. }) {
-                points.len() / 4
-            } else {
-                1
-            };
-            let posts = points.iter().step_by(every.max(1));
-            out.extend(posts.map(|&p| vec![at(p, 0.0), at(p, s.height)]));
         }
         out
     }
 
-    /// Its sizes, each where it is read.
+    /// The sizes of what is being drawn or changed, each where it is read.
     pub fn sketch_sizes(&self) -> Vec<(String, Vec3)> {
-        let Some(s) = &self.sketching else {
-            return Vec::new();
-        };
-        let Some(sketch) = s.sketch() else {
+        let Some((s, place)) = self.sketching.as_ref().and_then(|s| Some((s, s.place?))) else {
             return Vec::new();
         };
         let level = s.level();
-        let mut out = match &sketch.outline {
-            Outline::Rectangle { min, max } => vec![
-                (
-                    said(max.0 - min.0),
-                    sketch.at(((min.0 + max.0) * 0.5, min.1), level),
-                ),
-                (
-                    said(max.1 - min.1),
-                    sketch.at((max.0, (min.1 + max.1) * 0.5), level),
-                ),
+        let at = |(x, y): (f64, f64)| place.transform_point(Vec3::new(x, y, level));
+        if let (Some(a), Some(b)) = (s.corners.last(), s.pointer) {
+            let long = (b.0 - a.0).hypot(b.1 - a.1);
+            return if long > 0.0 {
+                vec![(said(long), at(((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)))]
+            } else {
+                Vec::new()
+            };
+        }
+        let which = if s.pulled { Some(0) } else { s.chosen };
+        let mut out = match which.and_then(|i| s.outlines.get(i)) {
+            Some(Outline::Rectangle { min, max }) => vec![
+                (said(max.0 - min.0), at(((min.0 + max.0) * 0.5, min.1))),
+                (said(max.1 - min.1), at((max.0, (min.1 + max.1) * 0.5))),
             ],
-            Outline::Circle { centre, radius } => vec![(
+            Some(Outline::Circle { centre, radius }) => vec![(
                 format!("Ø {}", said(radius * 2.0)),
-                sketch.at((centre.0 + radius, centre.1), level),
+                at((centre.0 + radius, centre.1)),
             )],
-            Outline::Lines { .. } => Vec::new(),
+            _ => Vec::new(),
         };
         if s.height != 0.0
             && let Some([_, tip]) = self.sketch_arrow()
@@ -621,20 +763,25 @@ impl<K: GeometryKernel> Editor<K> {
         out
     }
 
-    fn grip_at(&self, x: f64, y: f64) -> Option<Grip> {
+    fn grip_at(&self, x: f64, y: f64) -> Option<(usize, Grip)> {
         let near = |p: Vec3| self.seen_at(p).map(|(at, _)| (at.0 - x).hypot(at.1 - y));
+        let chosen = self.sketching.as_ref().and_then(|s| s.chosen);
         let marks = self.sketch_marks();
         let mark = marks
             .iter()
             .filter_map(|&(grip, p)| Some((near(p)?, grip)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+            // Of two in one place it is the one of the outline that is chosen.
+            .min_by(|a, b| {
+                let other = |grip: &(usize, Grip)| Some(grip.0) != chosen;
+                a.0.total_cmp(&b.0).then(other(&a.1).cmp(&other(&b.1)))
+            })
             .filter(|(far, _)| *far <= REACH);
         let arrow = self.sketch_arrow().and_then(|[a, b]| {
             let (a, b) = (self.seen_at(a)?.0, self.seen_at(b)?.0);
             let long = (a.0 - b.0).hypot(a.1 - b.1);
             let far = segment_off((x, y), a, b);
             // End on, it would be over the mark in the middle.
-            (long > REACH && far <= REACH).then_some((far, Grip::Pull))
+            (long > REACH && far <= REACH).then_some((far, (0, Grip::Pull)))
         });
         mark.into_iter()
             .chain(arrow)
@@ -642,18 +789,32 @@ impl<K: GeometryKernel> Editor<K> {
             .map(|(_, grip)| grip)
     }
 
+    /// Where a plane is under the pointer: how far along, and where on it.
+    fn meets_plane(&self, place: &Mat4, x: f64, y: f64) -> Option<(f64, (f64, f64))> {
+        let back = inverse(place)?;
+        let (eye, dir) = self.ray_at(x, y)?;
+        let (from, along) = (back.transform_point(eye), back.transform_vector(dir));
+        if along.z.abs() < 1.0e-3 * along.length() {
+            return None;
+        }
+        let t = -from.z / along.z;
+        (t > 0.0).then_some((t, (from.x + along.x * t, from.y + along.y * t)))
+    }
+
     fn place_at(&mut self, x: f64, y: f64) -> Option<Place> {
         // Whichever is nearest to the eye: a part may stand before a plane.
         let (eye, dir) = self.ray_at(x, y)?;
         let ground = self
-            .grounds()
+            .grids()
             .into_iter()
-            .filter_map(|(ground, [o, a, _, b], _)| {
-                let n = ground.normal();
-                let t = (o - eye).dot(n) / dir.dot(n);
-                let at = eye + dir * t;
-                let within = |v: Vec3| (0.0..=v.dot(v)).contains(&at.dot(v));
-                (t > 0.0 && within(a) && within(b)).then_some((t, ground))
+            .filter_map(|grid| {
+                let (t, p) = self.meets_plane(&grid.place, x, y)?;
+                let within = p.0.abs() <= grid.half && p.1.abs() <= grid.half;
+                if within {
+                    Some((t, grid.ground?))
+                } else {
+                    None
+                }
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
         let face = self.find_closest_face(x, y).and_then(|(id, face)| {
@@ -685,17 +846,35 @@ impl<K: GeometryKernel> Editor<K> {
             return;
         }
         if matches!(s.held, Some(Held::Drawing { .. })) {
-            self.drag_sketch(x, y, false);
+            self.drag_sketch(x, y);
             return;
         }
-        let over = self.grip_at(x, y);
-        let pointer = self.on_plane(x, y, 0.0).map(|p| {
-            self.at_first_corner(x, y)
-                .unwrap_or(self.stepped(p, 0.0, false))
-        });
+        let (pulled, tool) = (s.pulled, s.tool);
+        if let Some(s) = &mut self.sketching {
+            (s.caught, s.lines) = (None, Vec::new());
+        }
+        // A tool that draws takes hold of nothing.
+        let over = self
+            .grip_at(x, y)
+            .filter(|_| pulled || tool == Tool::Adjust);
+        let pointer = match self.on_plane(x, y, 0.0) {
+            Some(p) if !pulled && tool != Tool::Adjust => {
+                Some(self.put(p, 0.0, &self.next_corner()))
+            }
+            _ => None,
+        };
         if let Some(s) = &mut self.sketching {
             s.over = over;
             s.pointer = pointer;
+        }
+    }
+
+    /// The next corner of a line goes straight from the last.
+    fn next_corner(&self) -> Putting {
+        let last = self.sketching.as_ref().and_then(|s| s.corners.last());
+        Putting {
+            from: last.copied(),
+            ..Putting::default()
         }
     }
 
@@ -719,26 +898,33 @@ impl<K: GeometryKernel> Editor<K> {
             return true;
         }
         let state = s.state();
-        let held = if s.has_outline() {
-            let Some(grip) = self.grip_at(x, y) else {
+        let held = if s.pulled || s.tool == Tool::Adjust {
+            let Some((which, grip)) = self.grip_at(x, y) else {
                 return false;
             };
             let level = s.level();
-            let off = if grip == Grip::Pull {
-                (0.0, s.height - self.up_the_arrow(x, y).unwrap_or(s.height))
+            let (off, from) = if grip == Grip::Pull {
+                let up = self.up_the_arrow(x, y).unwrap_or(s.height);
+                ((0.0, s.height - up), (0.0, 0.0))
             } else {
-                let mark = s.marks().into_iter().filter(|(g, _)| *g == grip);
+                let mark = s.marks().into_iter();
                 let Some(p) = self.on_plane(x, y, level) else {
                     return false;
                 };
                 let off = mark
-                    .map(|(_, m)| (m.0 - p.0, m.1 - p.1))
-                    .min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
-                off.unwrap_or_default()
+                    .filter(|(i, g, _)| (*i, *g) == (which, grip))
+                    .map(|(.., m)| ((m.0 - p.0, m.1 - p.1), m))
+                    .min_by(|(a, _), (b, _)| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+                off.unwrap_or(((0.0, 0.0), p))
             };
-            Held::Grip { grip, off }
+            Held::Grip {
+                which,
+                grip,
+                off,
+                from,
+            }
         } else {
-            if s.tool == Tool::Line || drag.additive || drag.ctrl || drag.alt {
+            if s.tool == Tool::Line || drag.additive || drag.alt {
                 return false;
             }
             let Some(p) = self.on_plane(x, y, 0.0) else {
@@ -746,17 +932,36 @@ impl<K: GeometryKernel> Editor<K> {
                 return false;
             };
             Held::Drawing {
-                from: self.stepped(p, 0.0, false),
+                from: self.put(p, 0.0, &Putting::default()),
+                begun: false,
             }
         };
         if let Some(s) = &mut self.sketching {
+            s.chosen = match held {
+                Held::Grip { which, .. } if !s.pulled => Some(which),
+                _ => None,
+            };
             s.before.push(state);
             s.held = Some(held);
         }
         true
     }
 
-    pub(super) fn drag_sketch(&mut self, x: f64, y: f64, fine: bool) -> bool {
+    /// Whether something is on its way to where the pointer puts it.
+    pub fn is_putting(&self) -> bool {
+        let line = self
+            .sketching
+            .as_ref()
+            .is_some_and(|s| !s.corners.is_empty());
+        line || self.holds_sketch() || self.carrying()
+    }
+
+    /// Whether the pointer has hold of something in a sketch, and not the view.
+    pub(super) fn holds_sketch(&self) -> bool {
+        self.sketching.as_ref().is_some_and(|s| s.held.is_some())
+    }
+
+    pub(super) fn drag_sketch(&mut self, x: f64, y: f64) -> bool {
         let Some((s, held)) = self
             .sketching
             .as_ref()
@@ -766,51 +971,83 @@ impl<K: GeometryKernel> Editor<K> {
         };
         let level = s.level();
         match held {
-            Held::Drawing { from } => {
+            Held::Drawing { from, begun } => {
                 let Some(p) = self.on_plane(x, y, 0.0) else {
                     return true;
                 };
-                let to = self.stepped(p, 0.0, fine);
-                let outline = match s.tool {
+                let (tool, drawn) = (s.tool, s.outlines.len().checked_sub(1));
+                let not = drawn.filter(|_| begun);
+                let outline = match tool {
                     Tool::Circle => Outline::Circle {
                         centre: from,
-                        radius: self
-                            .stepped(((to.0 - from.0).hypot(to.1 - from.1), 0.0), 0.0, fine)
-                            .0,
+                        radius: self.put_round(from, p, 0.0, not),
                     },
-                    _ => Outline::Rectangle {
-                        min: (from.0.min(to.0), from.1.min(to.1)),
-                        max: (from.0.max(to.0), from.1.max(to.1)),
-                    },
+                    _ => {
+                        let what = Putting {
+                            not,
+                            from: Some(from),
+                            square: true,
+                            ..Putting::default()
+                        };
+                        let to = self.put(p, 0.0, &what);
+                        Outline::Rectangle {
+                            min: (from.0.min(to.0), from.1.min(to.1)),
+                            max: (from.0.max(to.0), from.1.max(to.1)),
+                        }
+                    }
                 };
-                let some = outline.profile().0.validate().is_ok();
+                let some = outline.is_closed();
                 if let Some(s) = &mut self.sketching {
-                    s.outline = some.then_some(outline);
+                    if begun {
+                        s.outlines.pop();
+                    }
+                    if some {
+                        s.outlines.push(outline);
+                    }
+                    s.chosen = s.outlines.len().checked_sub(1).filter(|_| some);
+                    s.held = Some(Held::Drawing { from, begun: some });
                 }
             }
             Held::Grip {
                 grip: Grip::Pull,
                 off,
+                ..
             } => {
                 let Some(up) = self.up_the_arrow(x, y) else {
                     self.status = String::from("turn the view to see how far it is pulled");
                     return true;
                 };
-                let (height, _) = self.stepped((up + off.1, 0.0), 0.0, fine);
+                let (height, _) = self.stepped((up + off.1, 0.0), 0.0, !self.catches());
                 if let Some(s) = &mut self.sketching {
                     s.height = height;
                 }
             }
-            Held::Grip { grip, off } => {
+            Held::Grip {
+                which,
+                grip,
+                off,
+                from,
+            } => {
                 let Some(p) = self.on_plane(x, y, level) else {
                     return true;
                 };
-                let to = self.stepped((p.0 + off.0, p.1 + off.1), level, fine);
+                let p = (p.0 + off.0, p.1 + off.1);
+                let to = match s.outlines.get(which) {
+                    Some(&Outline::Circle { centre, .. }) if grip == Grip::Rim => {
+                        let radius = self.put_round(centre, p, level, Some(which));
+                        (centre.0 + radius, centre.1)
+                    }
+                    Some(outline) => {
+                        let what = putting(outline, which, grip, from);
+                        self.put(p, level, &what)
+                    }
+                    None => p,
+                };
                 if let Some(s) = &mut self.sketching
-                    && let Some(outline) = &s.outline
+                    && let Some(outline) = s.outlines.get_mut(which)
                     && let Some(changed) = taken(outline, grip, to)
                 {
-                    s.outline = Some(changed);
+                    *outline = changed;
                 }
             }
         }
@@ -823,17 +1060,19 @@ impl<K: GeometryKernel> Editor<K> {
             return String::new();
         };
         let sizes: Vec<String> = self.sketch_sizes().into_iter().map(|(t, _)| t).collect();
-        let does = if s.is_cutting() {
-            "cuts"
-        } else if s.on.is_some() && !s.apart {
-            "adds"
-        } else {
-            "sketch"
-        };
-        if sizes.is_empty() && s.tool != Tool::Line {
+        if sizes.is_empty() {
             return self.what_to_draw();
         }
-        format!("{does} {}", sizes.join(" × "))
+        let sizes = sizes.join(" × ");
+        if !s.pulled {
+            sizes
+        } else if s.is_cutting() {
+            format!("cuts {sizes}")
+        } else if s.on.is_some() && !s.apart {
+            format!("adds {sizes}")
+        } else {
+            format!("solid {sizes}")
+        }
     }
 
     pub(super) fn drop_sketch(&mut self) -> bool {
@@ -843,43 +1082,17 @@ impl<K: GeometryKernel> Editor<K> {
         match &s.held {
             None => return false,
             // A click that has not gone anywhere yet: it goes on until another.
-            Some(Held::Drawing { .. }) if s.outline.is_none() => {}
-            Some(Held::Drawing { .. }) => {
+            Some(Held::Drawing { begun: false, .. }) => {}
+            Some(_) => {
                 s.held = None;
-                self.give_volume();
+                (s.caught, s.lines) = (None, Vec::new());
             }
-            Some(Held::Grip { .. }) => s.held = None,
         }
         true
     }
 
-    /// Pulls a new outline out by half of what it is across, so that there is
-    /// something to take hold of.
-    fn give_volume(&mut self) {
-        let Some(sketch) = self.sketching.as_ref().and_then(Sketching::sketch) else {
-            return;
-        };
-        let points = sketch.outline.points();
-        let across = |of: fn(&(f64, f64)) -> f64| {
-            let (low, high) = points
-                .iter()
-                .map(of)
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| {
-                    (l.min(v), h.max(v))
-                });
-            high - low
-        };
-        let least = across(|p| p.0).min(across(|p| p.1));
-        let step = self.step(sketch.at(sketch.outline.middle(), 0.0), false);
-        if let Some(s) = &mut self.sketching {
-            s.height = ((least * 0.5 / step).round() * step).max(step);
-        }
-        self.look_aslant();
-        self.status = self.sketch_said();
-    }
-
     /// A click, with no drag in it.
-    pub(super) fn click_sketch(&mut self, x: f64, y: f64, fine: bool) {
+    pub(super) fn click_sketch(&mut self, x: f64, y: f64) {
         let Some(s) = &self.sketching else {
             return;
         };
@@ -892,30 +1105,102 @@ impl<K: GeometryKernel> Editor<K> {
             self.status = said.unwrap_or_else(|why| why);
             return;
         }
-        if s.has_outline() || s.tool != Tool::Line {
+        if s.pulled {
+            // Beside it: it is as it should be.
+            let from = s.drawing;
+            self.status = if s.is_flat() && s.of.is_none() {
+                self.sketching = None;
+                String::from("left as it was")
+            } else {
+                self.on_both_sides(Self::finish_sketch)
+                    .unwrap_or_else(|why| why)
+            };
+            if self.sketching.is_none() && from.is_some() {
+                self.press_drawing(x, y, false);
+            }
+            return;
+        }
+        let at = self.on_plane(x, y, 0.0);
+        if self.tool() == Tool::Adjust {
+            if let Some(s) = &mut self.sketching {
+                let drawn = s.place.zip(at).and_then(|(place, p)| {
+                    let outlines = s.outlines.clone();
+                    Drawing { outlines, place }.round(p)
+                });
+                s.chosen = drawn;
+            }
+            return;
+        }
+        if self.tool() != Tool::Line {
             return;
         }
         if self.at_first_corner(x, y).is_some() {
             self.status = self.close_sketch().unwrap_or_else(|why| why);
             return;
         }
-        match self.on_plane(x, y, 0.0) {
-            Some(p) => {
-                let (u, v) = self.stepped(p, 0.0, fine);
-                self.status = self.add_sketch_corner(u, v).unwrap_or_else(|why| why);
-            }
-            None => {
-                self.status = String::from("the sketch plane is edge-on here; turn the view");
-            }
+        let Some(p) = at else {
+            self.status = String::from("the sketch plane is edge-on here; turn the view");
+            return;
+        };
+        let p = self.put(p, 0.0, &self.next_corner());
+        if let Some(s) = self.sketching.as_mut()
+            && s.corners.last() == Some(&p)
+        {
+            // Twice in one place is that it ends there.
+            self.end_chain();
+            self.status = self.what_to_draw();
+            return;
         }
+        if self.go_on_from(p) {
+            self.status = String::from("going on from the end of that line");
+            return;
+        }
+        self.status = self.add_sketch_corner(p.0, p.1).unwrap_or_else(|why| why);
+    }
+
+    /// Takes up a line that does not close, when `p` is an end of one.
+    fn go_on_from(&mut self, p: (f64, f64)) -> bool {
+        let Some(s) = self.sketching.as_mut().filter(|s| s.corners.is_empty()) else {
+            return false;
+        };
+        let end = s.outlines.iter().position(|o| {
+            matches!(o, Outline::Open { corners }
+                if corners.first() == Some(&p) || corners.last() == Some(&p))
+        });
+        let Some(i) = end else {
+            return false;
+        };
+        let state = s.state();
+        s.before.push(state);
+        let mut corners = s.outlines.remove(i).points();
+        if corners.last() != Some(&p) {
+            corners.reverse();
+        }
+        s.corners = corners;
+        true
+    }
+
+    /// Leaves the line that is being drawn as it is, without closing it. Whether
+    /// there was one.
+    fn end_chain(&mut self) -> bool {
+        let Some(s) = self.sketching.as_mut().filter(|s| !s.corners.is_empty()) else {
+            return false;
+        };
+        let state = s.state();
+        s.before.push(state);
+        let corners = std::mem::take(&mut s.corners);
+        if corners.len() > 1 {
+            s.outlines.push(Outline::Open { corners });
+        }
+        true
     }
 
     pub(super) fn add_sketch_corner(&mut self, u: f64, v: f64) -> Result<String, String> {
         let Some(s) = self.sketching.as_mut().filter(|s| !s.is_choosing()) else {
             return Err(String::from("choose a plane to draw on first"));
         };
-        if s.has_outline() {
-            return Err(String::from("there is an outline already"));
+        if s.pulled {
+            return Err(String::from("that is being pulled, and not drawn"));
         }
         let state = s.state();
         s.before.push(state);
@@ -930,44 +1215,44 @@ impl<K: GeometryKernel> Editor<K> {
         let outline = Outline::Lines {
             corners: s.corners.clone(),
         };
-        if outline.profile().0.validate().is_err() {
+        if !outline.is_closed() {
             return Err(String::from(
                 "a line that crosses itself, or has no three corners, has no inside",
             ));
         }
         let state = s.state();
         s.before.push(state);
-        s.outline = Some(outline);
+        s.outlines.push(outline);
         s.corners.clear();
-        self.give_volume();
-        Ok(self.sketch_said())
+        s.pointer = None;
+        Ok(String::from("closed: draw another, or finish the sketch"))
+    }
+
+    /// Takes the chosen outline out of the sketch.
+    pub(super) fn drop_outline(&mut self) -> Result<String, String> {
+        let Some(s) = self.sketching.as_mut().filter(|s| !s.pulled) else {
+            return Err(String::from("there is nothing chosen to delete"));
+        };
+        let Some(i) = s.chosen.filter(|i| *i < s.outlines.len()) else {
+            return Err(String::from("there is nothing chosen to delete"));
+        };
+        let state = s.state();
+        s.before.push(state);
+        s.outlines.remove(i);
+        s.chosen = None;
+        s.over = None;
+        Ok(String::from("deleted an outline"))
     }
 
     /// How far it is pulled, said and not dragged.
     pub(super) fn pull_sketch(&mut self, height: f64) -> Result<String, String> {
-        let Some(s) = self.sketching.as_mut().filter(|s| s.has_outline()) else {
+        let Some(s) = self.sketching.as_mut().filter(|s| s.pulled) else {
             return Err(String::from("there is no outline to pull"));
         };
         let state = s.state();
         s.before.push(state);
         s.height = height;
         Ok(self.sketch_said())
-    }
-
-    pub(super) fn sketch_again(&mut self) -> Result<String, String> {
-        let Some((s, place)) = self.sketching.as_mut().and_then(|s| {
-            let place = s.place?;
-            Some((s, place))
-        }) else {
-            return Err(String::from("nothing is being drawn"));
-        };
-        let state = s.state();
-        s.before.push(state);
-        s.outline = None;
-        s.corners.clear();
-        s.held = None;
-        self.look_from(place.transform_vector(Vec3::Z));
-        Ok(self.what_to_draw())
     }
 
     pub(super) fn sketch_apart(&mut self) -> Result<String, String> {
@@ -986,24 +1271,85 @@ impl<K: GeometryKernel> Editor<K> {
     pub(super) fn unsketch(&mut self) -> Option<&'static str> {
         let s = self.sketching.as_mut()?;
         s.held = None;
+        s.chosen = None;
+        s.over = None;
         Some(match s.before.pop() {
-            Some((outline, height, corners)) => {
-                let again = s.outline.is_some() && outline.is_none();
-                (s.outline, s.height, s.corners) = (outline, height, corners);
-                if let Some(place) = s.place.filter(|_| again) {
-                    self.look_from(place.transform_vector(Vec3::Z));
-                }
+            Some(state) => {
+                (s.outlines, s.height, s.corners) = state;
                 "took it back"
             }
-            None => "nothing drawn to take back: Esc gives the sketch up",
+            None => "nothing drawn to take back: Esc leaves the sketch",
+        })
+    }
+
+    /// Esc: the line that is being drawn ends, and then the sketch does, with all
+    /// there is in it.
+    pub(super) fn leave_sketch(&mut self) -> Result<String, String> {
+        let drawing = (self.sketching.as_ref()).is_some_and(|s| !s.pulled && !s.is_choosing());
+        if !drawing {
+            return Ok(self.give_up_sketch());
+        }
+        if self.end_chain() {
+            return Ok(self.what_to_draw());
+        }
+        self.finish_sketch()
+    }
+
+    pub(super) fn give_up_sketch(&mut self) -> String {
+        if let Some(s) = self.sketching.take()
+            && !s.pulled
+        {
+            self.camera = s.back;
+        }
+        String::from("sketch given up")
+    }
+
+    /// Puts what is drawn in the document, and goes back to the view.
+    fn finish_drawing(&mut self) -> Result<String, String> {
+        self.end_chain();
+        let Some((s, place)) = self.sketching.as_ref().and_then(|s| Some((s, s.place?))) else {
+            return Err(String::from("choose a plane to draw on first"));
+        };
+        let (id, back) = (s.drawing, s.back);
+        let drawing = Drawing {
+            outlines: s.outlines.clone(),
+            place,
+        };
+        if drawing.outlines.is_empty() {
+            self.sketching = None;
+            self.camera = back;
+            return Ok(match id {
+                Some(id) => {
+                    let _ = self.doc.remove(id);
+                    String::from("nothing is left of the sketch, and it is gone")
+                }
+                None => String::from("nothing was drawn"),
+            });
+        }
+        let refused = |e: w3d_core::DocumentError| format!("could not keep that: {e}");
+        let said = match id {
+            Some(id) => {
+                self.doc.set_drawing(id, drawing.clone()).map_err(refused)?;
+                format!("changed {}", self.name_of(id))
+            }
+            None => {
+                let name = format!("Sketch {}", self.doc.len() + 1);
+                (self.doc.add_drawing(name.clone(), drawing.clone())).map_err(refused)?;
+                format!("added {name}")
+            }
+        };
+        self.sketching = None;
+        self.look_back(back, &drawing);
+        Ok(if drawing.outlines.iter().any(Outline::is_closed) {
+            format!("{said} · click inside an outline to pull it")
+        } else {
+            said
         })
     }
 
     pub(super) fn finish_sketch(&mut self) -> Result<String, String> {
-        if let Some(s) = &self.sketching
-            && !s.has_outline()
-        {
-            self.close_sketch()?;
+        if self.sketching.as_ref().is_some_and(|s| !s.pulled) {
+            return self.finish_drawing();
         }
         let Some((s, sketch)) = self
             .sketching
@@ -1030,7 +1376,7 @@ impl<K: GeometryKernel> Editor<K> {
                 (id, format!("{does} {}", self.name_of(id)))
             }
             (None, None) => {
-                let name = format!("Sketch {}", self.doc.len() + 1);
+                let name = format!("Solid {}", self.doc.len() + 1);
                 let id = self
                     .doc
                     .add_sketch(name.clone(), sketch)
@@ -1051,21 +1397,199 @@ impl<K: GeometryKernel> Editor<K> {
         for p in self.sketch_lines().into_iter().flatten() {
             all.expand(p);
         }
-        for (_, corners, _) in self.grounds() {
-            corners.into_iter().for_each(|p| all.expand(p));
-        }
-        if all.is_empty()
-            && let Some(place) = s.place
-        {
-            let size = Vec3::splat(self.ground_size());
-            let at = place.transform_point(Vec3::ZERO);
-            all = Aabb {
-                min: at - size,
-                max: at + size,
-            };
+        if s.is_empty() {
+            for grid in self.grids() {
+                grid.corners().into_iter().for_each(|p| all.expand(p));
+            }
         }
         Some(all)
     }
+
+    // ---- the sketches there are ------------------------------------------
+
+    pub(super) fn seen_drawings(&self) -> Vec<NodeId> {
+        let seen = self.doc.nodes();
+        seen.filter(|(_, n)| n.visible && n.drawing.is_some())
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub fn has_drawings(&self) -> bool {
+        self.doc
+            .nodes()
+            .any(|(_, n)| n.visible && n.drawing.is_some())
+    }
+
+    fn drawing(&self, id: NodeId) -> Option<&Drawing> {
+        self.doc.node(id).ok()?.drawing.as_deref()
+    }
+
+    /// The lines of every sketch that is seen and not being drawn, and whether it
+    /// is selected or the pointer is on its line.
+    pub fn drawing_lines(&self) -> Vec<(Vec<Vec3>, bool)> {
+        let open = self.sketching.as_ref().filter(|s| !s.pulled);
+        let open = open.and_then(|s| s.drawing);
+        let mut out = Vec::new();
+        for id in self.seen_drawings() {
+            if Some(id) == open {
+                continue;
+            }
+            let strong = self.doc.is_selected(id) || self.over_drawing == Some((id, None));
+            if let Some(drawing) = self.drawing(id) {
+                out.extend(drawing.lines().into_iter().map(|line| (line, strong)));
+            }
+        }
+        out
+    }
+
+    /// What would be pulled by a press where the pointer is, in pieces.
+    pub fn region_over(&self) -> Vec<[Vec3; 4]> {
+        let Some((id, Some(i))) = self.over_drawing else {
+            return Vec::new();
+        };
+        let Some(region) = self.drawing(id).and_then(|d| d.region(i)) else {
+            return Vec::new();
+        };
+        let pieces = region.filled();
+        pieces
+            .iter()
+            .map(|q| q.map(|p| region.at(p, 0.0)))
+            .collect()
+    }
+
+    /// The sketch under the pointer: by its line, or by what one of its outlines
+    /// goes round. Not through a part.
+    fn drawing_at(&mut self, x: f64, y: f64) -> Option<(NodeId, Option<usize>)> {
+        let drawings = self.seen_drawings();
+        if drawings.is_empty() {
+            return None;
+        }
+        let (eye, dir) = self.ray_at(x, y)?;
+        let front = self
+            .surface_of(x, y, self.seen())
+            .map(|(_, (at, _))| (at - eye).dot(dir) / dir.dot(dir));
+        // On a face is before it, by less than can be seen.
+        let hidden = |e: &Self, t: f64| {
+            let slack = e.pixel(eye + dir * t) * 2.0 / dir.length();
+            front.is_some_and(|front| t > front + slack)
+        };
+        let mut best: Option<(f64, NodeId, Option<usize>)> = None;
+        for id in drawings {
+            let Some(drawing) = self.drawing(id) else {
+                continue;
+            };
+            let met = self.meets_plane(&drawing.place, x, y);
+            if met.is_some_and(|(t, _)| hidden(self, t)) {
+                continue;
+            }
+            let on_line = drawing.lines().iter().any(|line| {
+                let seen: Vec<_> = line.iter().map(|&p| self.seen_at(p).map(|s| s.0)).collect();
+                seen.windows(2).any(|w| match w {
+                    [Some(a), Some(b)] => segment_off((x, y), *a, *b) <= LINE,
+                    _ => false,
+                })
+            });
+            if on_line {
+                return Some((id, None));
+            }
+            if let Some((t, p)) = met
+                && let Some(i) = drawing.round(p)
+                && best.is_none_or(|(before, ..)| t < before)
+            {
+                best = Some((t, id, Some(i)));
+            }
+        }
+        best.map(|(_, id, i)| (id, i))
+    }
+
+    /// Whether the pointer is on a sketch.
+    pub(super) fn hover_drawing(&mut self, x: f64, y: f64) -> bool {
+        self.over_drawing = self.drawing_at(x, y);
+        self.over_drawing.is_some()
+    }
+
+    /// A click in the view: inside an outline there is then an arrow to pull it
+    /// by, and on a line the sketch is selected.
+    pub(super) fn press_drawing(&mut self, x: f64, y: f64, add: bool) -> bool {
+        let Some((id, which)) = self.drawing_at(x, y) else {
+            return false;
+        };
+        match which {
+            Some(i) if !add => {
+                self.status = self.pull_outline(id, i).unwrap_or_else(|why| why);
+            }
+            _ => self.select_row(id, add),
+        }
+        true
+    }
+
+    /// Whether one sketch is selected and there is something in it to pull.
+    pub fn can_pull_sketch(&self) -> bool {
+        self.largest_outline().is_some()
+    }
+
+    fn largest_outline(&self) -> Option<(NodeId, usize)> {
+        let [id] = self.selection()[..] else {
+            return None;
+        };
+        Some((id, self.drawing(id)?.largest()?))
+    }
+
+    pub(super) fn pull_largest(&mut self) -> Result<String, String> {
+        let Some((id, i)) = self.largest_outline() else {
+            return Err(String::from("select a sketch with an outline that closes"));
+        };
+        self.pull_outline(id, i)
+    }
+
+    pub(super) fn pull_outline(&mut self, id: NodeId, i: usize) -> Result<String, String> {
+        let region = self.drawing(id).and_then(|d| d.region(i));
+        let Some(sketch) = region else {
+            return Err(String::from("only an outline that closes can be pulled"));
+        };
+        let on = self.doc.part_under(&sketch);
+        let outline = [sketch.outline].into_iter();
+        self.begin_sketch(Sketching {
+            place: Some(sketch.place),
+            pulled: true,
+            on,
+            drawing: Some(id),
+            outlines: outline.chain(sketch.holes).collect(),
+            ..Sketching::to_choose(self.camera)
+        });
+        Ok(String::from(if on.is_some() {
+            "drag the arrow: out adds to the part, and in cuts it"
+        } else {
+            "drag the arrow to give it volume"
+        }))
+    }
+}
+
+/// What there is to know of a mark of an outline that is moved.
+fn putting(outline: &Outline, which: usize, grip: Grip, from: (f64, f64)) -> Putting {
+    let mut out = Putting {
+        not: Some(which),
+        from: Some(from),
+        ..Putting::default()
+    };
+    match (outline, grip) {
+        (_, Grip::Middle) => {
+            let m = outline.middle();
+            let ends = |by: fn(f64, f64) -> f64| {
+                let all = outline.points().into_iter();
+                all.reduce(|a, b| (by(a.0, b.0), by(a.1, b.1)))
+            };
+            let ends = ends(f64::min).into_iter().chain(ends(f64::max));
+            out.with = ends.map(|p| (p.0 - m.0, p.1 - m.1)).collect();
+        }
+        (Outline::Lines { corners } | Outline::Open { corners }, Grip::Corner(i)) => {
+            let all = corners.iter().enumerate();
+            out.others = all.filter(|(j, _)| *j != i).map(|(_, c)| *c).collect();
+        }
+        (_, Grip::Side(i)) => out.upright = Some(i % 2 == 0),
+        _ => {}
+    }
+    out
 }
 
 /// The outline after what is held of it went to `to`, or `None` where there
@@ -1088,7 +1612,15 @@ fn taken(outline: &Outline, grip: Grip, to: (f64, f64)) -> Option<Outline> {
                 Outline::Lines { corners } => Outline::Lines {
                     corners: corners.iter().map(at).collect(),
                 },
+                Outline::Open { corners } => Outline::Open {
+                    corners: corners.iter().map(at).collect(),
+                },
             }
+        }
+        (Outline::Open { corners }, Grip::Corner(i)) => {
+            let mut corners = corners.clone();
+            *corners.get_mut(i)? = to;
+            Outline::Open { corners }
         }
         (Outline::Circle { centre, .. }, Grip::Rim) => Outline::Circle {
             centre: *centre,
@@ -1124,5 +1656,6 @@ fn taken(outline: &Outline, grip: Grip, to: (f64, f64)) -> Option<Outline> {
         }
         _ => return None,
     };
-    changed.profile().0.validate().is_ok().then_some(changed)
+    let some = changed.is_closed() || matches!(changed, Outline::Open { .. });
+    some.then_some(changed)
 }
