@@ -264,6 +264,34 @@ try {
   await d.settle();
   check('Ctrl Z takes the part away', (await d.status()).startsWith('undid'), `${wide}`);
 
+  // What is held in the middle of a drag counts at once.
+  const k = await modeller();
+  await k.press('New sketch');
+  await k.press('Floor');
+  await k.drag([mx - 120, my - 40], [mx - 40, my + 40]);
+  await k.page.mouse.move(mx + 20, my - 120);
+  await k.settle();
+  await k.page.mouse.down();
+  for (const [x, y] of [[60, -60], [100, 20], [103, 43]]) {
+    await k.page.mouse.move(mx + x, my + y);
+    await k.settle();
+  }
+  const level = await k.status();
+  await k.page.keyboard.down('Shift');
+  await k.settle();
+  const [wide2, high2] = (await k.status()).split(' × ');
+  check('Shift in the middle of a drag makes it square', wide2 === high2 && !!high2,
+    await k.status());
+  await k.page.keyboard.up('Shift');
+  await k.page.keyboard.down('Control');
+  await k.settle();
+  const free = await k.status();
+  check('Ctrl lets go of what it was level with', free !== level, `${level}, then ${free}`);
+  await k.page.keyboard.up('Control');
+  await k.settle();
+  check('and it is level again after', (await k.status()) === level, await k.status());
+  await k.page.mouse.up();
+
   const h = await modeller();
   await h.press('Box');
   await h.page.mouse.click(mx - 80, my + 20);
@@ -303,7 +331,7 @@ try {
   check('and is added to the part', (await f.status()) === 'added to Box 1', await f.status());
 
   for (const [name, it] of [['first', m], ['second', other], ['sharp', sharp], ['drawn', d],
-    ['drilled', h], ['flush', f]]) {
+    ['held', k], ['drilled', h], ['flush', f]]) {
     check(`the ${name} page has nothing to complain of`, it.complaints.length === 0,
       it.complaints.join('\n').slice(0, 500));
   }

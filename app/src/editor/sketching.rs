@@ -9,7 +9,10 @@
 //!
 //! The document hears of either once, when it is done.
 
+mod guiding;
+
 use super::{Camera, Drag, Editor};
+use guiding::{Around, Putting};
 use w3d_core::kernel::{Aabb, GeometryKernel, Mat4, Mesh, Vec3};
 use w3d_core::sections::inverse;
 use w3d_core::{Drawing, NodeId, Outline, Sketch};
@@ -71,6 +74,8 @@ enum Held {
         which: usize,
         grip: Grip,
         off: (f64, f64),
+        /// Where it was.
+        from: (f64, f64),
     },
 }
 
@@ -146,8 +151,8 @@ pub struct Sketching {
     height: f64,
     /// Of the line that is being drawn.
     corners: Vec<(f64, f64)>,
-    /// What else there is in the plane to draw to.
-    others: Vec<(f64, f64)>,
+    /// What else there is to draw to.
+    around: Around,
     held: Option<Held>,
     over: Option<(usize, Grip)>,
     chosen: Option<usize>,
@@ -155,6 +160,8 @@ pub struct Sketching {
     pointer: Option<(f64, f64)>,
     /// The point it is put on, which is then not only where the pointer is.
     caught: Option<(f64, f64)>,
+    /// The lines it is put on.
+    lines: Vec<[(f64, f64); 2]>,
     before: Vec<State>,
     /// What was looked at before, to go back to.
     back: Camera,
@@ -174,13 +181,14 @@ impl Sketching {
             outlines: Vec::new(),
             height: 0.0,
             corners: Vec::new(),
-            others: Vec::new(),
+            around: Around::default(),
             held: None,
             over: None,
             chosen: None,
             choosing: None,
             pointer: None,
             caught: None,
+            lines: Vec::new(),
             before: Vec::new(),
             back,
         }
@@ -259,18 +267,6 @@ impl Sketching {
         }
         let all = self.outlines.iter().enumerate();
         all.flat_map(|(i, o)| marks_of(o).into_iter().map(move |(g, p)| (i, g, p)))
-            .collect()
-    }
-
-    /// What a new point is put on, but for those of the outline `not`.
-    fn points(&self, not: Option<usize>) -> Vec<(f64, f64)> {
-        let drawn = (self.outlines.iter().enumerate())
-            .filter(|(i, _)| Some(*i) != not)
-            .flat_map(|(_, o)| o.anchors())
-            .map(|(p, _)| p);
-        drawn
-            .chain(self.corners.iter().copied())
-            .chain(self.others.iter().copied())
             .collect()
     }
 }
@@ -405,32 +401,12 @@ impl<K: GeometryKernel> Editor<K> {
         self.hovered_body = None;
         self.hovered_face = None;
         self.over_drawing = None;
-        if let Some(place) = with.place.filter(|_| !with.pulled) {
-            with.others = self.in_the_plane(&place, with.drawing);
+        if let Some(place) = with.place.filter(|_| !with.pulled)
+            && let Some(back) = inverse(&place)
+        {
+            with.around = self.around(&back, &place, with.drawing);
         }
         self.sketching = Some(with);
-    }
-
-    /// The points of everything that can be seen, but the sketch `not`, that are
-    /// in a plane.
-    fn in_the_plane(&mut self, place: &Mat4, not: Option<NodeId>) -> Vec<(f64, f64)> {
-        let Some(back) = inverse(place) else {
-            return Vec::new();
-        };
-        let near = self
-            .doc
-            .tolerance()
-            .linear
-            .max(self.doc.quality().sag * 0.1);
-        let all = self.seen().into_iter().chain(self.seen_drawings());
-        let all: Vec<NodeId> = all.filter(|id| Some(*id) != not).collect();
-        let mut out = Vec::new();
-        for id in all {
-            let points = self.points_of(id);
-            let points = points.iter().map(|p| back.transform_point(p.at));
-            out.extend(points.filter(|p| p.z.abs() <= near).map(|p| (p.x, p.y)));
-        }
-        out
     }
 
     /// Where it was looked at from before the sketch that there is, or is.
@@ -659,17 +635,12 @@ impl<K: GeometryKernel> Editor<K> {
     }
 
     /// How much of the document a pixel is where the sketch is.
-    fn pixel(&self, at: Vec3) -> f64 {
+    pub(super) fn pixel(&self, at: Vec3) -> f64 {
         let ahead = self.camera.target - self.camera.eye();
         let depth = ahead
             .normalize(0.0)
             .map_or(1.0, |f| (at - self.camera.eye()).dot(f));
         2.0 * depth.abs() * (self.camera.fov_y * 0.5).tan() / f64::from(self.viewport.1.max(1))
-    }
-
-    fn step(&self, at: Vec3, fine: bool) -> f64 {
-        let step = round_up(self.pixel(at) * STEP);
-        if fine { step / 10.0 } else { step }
     }
 
     /// Where the pointer is on the plane, at `level` over it.
@@ -684,50 +655,6 @@ impl<K: GeometryKernel> Editor<K> {
         }
         let t = (level - from.z) / along.z;
         (t > 0.0).then_some((from.x + along.x * t, from.y + along.y * t))
-    }
-
-    fn stepped(&self, (x, y): (f64, f64), level: f64, fine: bool) -> (f64, f64) {
-        let Some(place) = self.sketching.as_ref().and_then(|s| s.place) else {
-            return (x, y);
-        };
-        let step = self.step(place.transform_point(Vec3::new(x, y, level)), fine);
-        ((x / step).round() * step, (y / step).round() * step)
-    }
-
-    /// Where a point of an outline goes: on a point there is near it, or a whole
-    /// step. `not` is the outline it is of.
-    fn put(&mut self, p: (f64, f64), level: f64, fine: bool, not: Option<usize>) -> (f64, f64) {
-        let stepped = self.stepped(p, level, fine);
-        let Some(s) = self.sketching.as_ref() else {
-            return stepped;
-        };
-        let caught = s
-            .place
-            .filter(|_| self.snapping.on && !fine)
-            .and_then(|place| {
-                let seen = |(x, y): (f64, f64)| {
-                    let at = place.transform_point(Vec3::new(x, y, level));
-                    Some(self.seen_at(at)?.0)
-                };
-                let here = seen(p)?;
-                s.points(not)
-                    .into_iter()
-                    .filter_map(|q| seen(q).map(|at| ((at.0 - here.0).hypot(at.1 - here.1), q)))
-                    .filter(|(far, _)| *far <= REACH)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, q)| q)
-            });
-        if let Some(s) = &mut self.sketching {
-            s.caught = caught;
-        }
-        caught.unwrap_or(stepped)
-    }
-
-    /// The point that what is drawn is put on.
-    pub fn sketch_caught(&self) -> Option<Vec3> {
-        let s = self.sketching.as_ref()?;
-        let (x, y) = s.caught?;
-        Some(s.place?.transform_point(Vec3::new(x, y, s.level())))
     }
 
     /// How far up the line the arrow is on the pointer is.
@@ -919,21 +846,35 @@ impl<K: GeometryKernel> Editor<K> {
             return;
         }
         if matches!(s.held, Some(Held::Drawing { .. })) {
-            self.drag_sketch(x, y, false);
+            self.drag_sketch(x, y);
             return;
         }
         let (pulled, tool) = (s.pulled, s.tool);
+        if let Some(s) = &mut self.sketching {
+            (s.caught, s.lines) = (None, Vec::new());
+        }
         // A tool that draws takes hold of nothing.
         let over = self
             .grip_at(x, y)
             .filter(|_| pulled || tool == Tool::Adjust);
         let pointer = match self.on_plane(x, y, 0.0) {
-            Some(p) if !pulled && tool != Tool::Adjust => Some(self.put(p, 0.0, false, None)),
+            Some(p) if !pulled && tool != Tool::Adjust => {
+                Some(self.put(p, 0.0, &self.next_corner()))
+            }
             _ => None,
         };
         if let Some(s) = &mut self.sketching {
             s.over = over;
             s.pointer = pointer;
+        }
+    }
+
+    /// The next corner of a line goes straight from the last.
+    fn next_corner(&self) -> Putting {
+        let last = self.sketching.as_ref().and_then(|s| s.corners.last());
+        Putting {
+            from: last.copied(),
+            ..Putting::default()
         }
     }
 
@@ -962,8 +903,9 @@ impl<K: GeometryKernel> Editor<K> {
                 return false;
             };
             let level = s.level();
-            let off = if grip == Grip::Pull {
-                (0.0, s.height - self.up_the_arrow(x, y).unwrap_or(s.height))
+            let (off, from) = if grip == Grip::Pull {
+                let up = self.up_the_arrow(x, y).unwrap_or(s.height);
+                ((0.0, s.height - up), (0.0, 0.0))
             } else {
                 let mark = s.marks().into_iter();
                 let Some(p) = self.on_plane(x, y, level) else {
@@ -971,13 +913,18 @@ impl<K: GeometryKernel> Editor<K> {
                 };
                 let off = mark
                     .filter(|(i, g, _)| (*i, *g) == (which, grip))
-                    .map(|(.., m)| (m.0 - p.0, m.1 - p.1))
-                    .min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
-                off.unwrap_or_default()
+                    .map(|(.., m)| ((m.0 - p.0, m.1 - p.1), m))
+                    .min_by(|(a, _), (b, _)| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+                off.unwrap_or(((0.0, 0.0), p))
             };
-            Held::Grip { which, grip, off }
+            Held::Grip {
+                which,
+                grip,
+                off,
+                from,
+            }
         } else {
-            if s.tool == Tool::Line || drag.additive || drag.ctrl || drag.alt {
+            if s.tool == Tool::Line || drag.additive || drag.alt {
                 return false;
             }
             let Some(p) = self.on_plane(x, y, 0.0) else {
@@ -985,7 +932,7 @@ impl<K: GeometryKernel> Editor<K> {
                 return false;
             };
             Held::Drawing {
-                from: self.put(p, 0.0, false, None),
+                from: self.put(p, 0.0, &Putting::default()),
                 begun: false,
             }
         };
@@ -1000,12 +947,21 @@ impl<K: GeometryKernel> Editor<K> {
         true
     }
 
+    /// Whether something is on its way to where the pointer puts it.
+    pub fn is_putting(&self) -> bool {
+        let line = self
+            .sketching
+            .as_ref()
+            .is_some_and(|s| !s.corners.is_empty());
+        line || self.holds_sketch() || self.carrying()
+    }
+
     /// Whether the pointer has hold of something in a sketch, and not the view.
     pub(super) fn holds_sketch(&self) -> bool {
         self.sketching.as_ref().is_some_and(|s| s.held.is_some())
     }
 
-    pub(super) fn drag_sketch(&mut self, x: f64, y: f64, fine: bool) -> bool {
+    pub(super) fn drag_sketch(&mut self, x: f64, y: f64) -> bool {
         let Some((s, held)) = self
             .sketching
             .as_ref()
@@ -1020,25 +976,25 @@ impl<K: GeometryKernel> Editor<K> {
                     return true;
                 };
                 let (tool, drawn) = (s.tool, s.outlines.len().checked_sub(1));
-                let to = self.put(p, 0.0, fine, drawn.filter(|_| begun));
-                let caught = self.sketching.as_ref().is_some_and(|s| s.caught.is_some());
+                let not = drawn.filter(|_| begun);
                 let outline = match tool {
-                    Tool::Circle => {
-                        let long = (to.0 - from.0).hypot(to.1 - from.1);
-                        Outline::Circle {
-                            centre: from,
-                            // Through the point it is put on, however long that is.
-                            radius: if caught {
-                                long
-                            } else {
-                                self.stepped((long, 0.0), 0.0, fine).0
-                            },
+                    Tool::Circle => Outline::Circle {
+                        centre: from,
+                        radius: self.put_round(from, p, 0.0, not),
+                    },
+                    _ => {
+                        let what = Putting {
+                            not,
+                            from: Some(from),
+                            square: true,
+                            ..Putting::default()
+                        };
+                        let to = self.put(p, 0.0, &what);
+                        Outline::Rectangle {
+                            min: (from.0.min(to.0), from.1.min(to.1)),
+                            max: (from.0.max(to.0), from.1.max(to.1)),
                         }
                     }
-                    _ => Outline::Rectangle {
-                        min: (from.0.min(to.0), from.1.min(to.1)),
-                        max: (from.0.max(to.0), from.1.max(to.1)),
-                    },
                 };
                 let some = outline.is_closed();
                 if let Some(s) = &mut self.sketching {
@@ -1061,16 +1017,32 @@ impl<K: GeometryKernel> Editor<K> {
                     self.status = String::from("turn the view to see how far it is pulled");
                     return true;
                 };
-                let (height, _) = self.stepped((up + off.1, 0.0), 0.0, fine);
+                let (height, _) = self.stepped((up + off.1, 0.0), 0.0, !self.catches());
                 if let Some(s) = &mut self.sketching {
                     s.height = height;
                 }
             }
-            Held::Grip { which, grip, off } => {
+            Held::Grip {
+                which,
+                grip,
+                off,
+                from,
+            } => {
                 let Some(p) = self.on_plane(x, y, level) else {
                     return true;
                 };
-                let to = self.put((p.0 + off.0, p.1 + off.1), level, fine, Some(which));
+                let p = (p.0 + off.0, p.1 + off.1);
+                let to = match s.outlines.get(which) {
+                    Some(&Outline::Circle { centre, .. }) if grip == Grip::Rim => {
+                        let radius = self.put_round(centre, p, level, Some(which));
+                        (centre.0 + radius, centre.1)
+                    }
+                    Some(outline) => {
+                        let what = putting(outline, which, grip, from);
+                        self.put(p, level, &what)
+                    }
+                    None => p,
+                };
                 if let Some(s) = &mut self.sketching
                     && let Some(outline) = s.outlines.get_mut(which)
                     && let Some(changed) = taken(outline, grip, to)
@@ -1113,14 +1085,14 @@ impl<K: GeometryKernel> Editor<K> {
             Some(Held::Drawing { begun: false, .. }) => {}
             Some(_) => {
                 s.held = None;
-                s.caught = None;
+                (s.caught, s.lines) = (None, Vec::new());
             }
         }
         true
     }
 
     /// A click, with no drag in it.
-    pub(super) fn click_sketch(&mut self, x: f64, y: f64, fine: bool) {
+    pub(super) fn click_sketch(&mut self, x: f64, y: f64) {
         let Some(s) = &self.sketching else {
             return;
         };
@@ -1170,7 +1142,7 @@ impl<K: GeometryKernel> Editor<K> {
             self.status = String::from("the sketch plane is edge-on here; turn the view");
             return;
         };
-        let p = self.put(p, 0.0, fine, None);
+        let p = self.put(p, 0.0, &self.next_corner());
         if let Some(s) = self.sketching.as_mut()
             && s.corners.last() == Some(&p)
         {
@@ -1591,6 +1563,33 @@ impl<K: GeometryKernel> Editor<K> {
             "drag the arrow to give it volume"
         }))
     }
+}
+
+/// What there is to know of a mark of an outline that is moved.
+fn putting(outline: &Outline, which: usize, grip: Grip, from: (f64, f64)) -> Putting {
+    let mut out = Putting {
+        not: Some(which),
+        from: Some(from),
+        ..Putting::default()
+    };
+    match (outline, grip) {
+        (_, Grip::Middle) => {
+            let m = outline.middle();
+            let ends = |by: fn(f64, f64) -> f64| {
+                let all = outline.points().into_iter();
+                all.reduce(|a, b| (by(a.0, b.0), by(a.1, b.1)))
+            };
+            let ends = ends(f64::min).into_iter().chain(ends(f64::max));
+            out.with = ends.map(|p| (p.0 - m.0, p.1 - m.1)).collect();
+        }
+        (Outline::Lines { corners } | Outline::Open { corners }, Grip::Corner(i)) => {
+            let all = corners.iter().enumerate();
+            out.others = all.filter(|(j, _)| *j != i).map(|(_, c)| *c).collect();
+        }
+        (_, Grip::Side(i)) => out.upright = Some(i % 2 == 0),
+        _ => {}
+    }
+    out
 }
 
 /// The outline after what is held of it went to `to`, or `None` where there

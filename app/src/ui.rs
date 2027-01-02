@@ -42,6 +42,9 @@ pub const MARK: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3c);
 pub const INK: Color32 = Color32::from_rgb(0x8f, 0xd3, 0xff);
 pub const PAPER: Color32 = Color32::from_rgb(0xa9, 0xb4, 0xc6);
 
+/// A line that is thrown from one thing for another to be put on.
+pub const GUIDE: Color32 = Color32::from_rgb(0xff, 0x6a, 0xd5);
+
 /// Between the cards, and between them and the window.
 const GAP: f32 = 10.0;
 const LEFT: f32 = 236.0;
@@ -816,74 +819,84 @@ pub fn locked(ctx: &egui::Context) -> Modifiers {
 }
 
 fn keys_card(ctx: &egui::Context, screen: Rect, above: f32) -> Rect {
-    let at = pos2(screen.right() - GAP, above - GAP);
-    floating(ctx, "w3d_keys", at, egui::Align2::RIGHT_BOTTOM, lock_keys)
+    let at = pos2(screen.left() + GAP, above - GAP);
+    // One over the other, beside what can be done and not in its way.
+    let keys = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.vertical(|ui| lock_keys(ui, vec2(54.0, KEY)));
+    };
+    floating(ctx, "w3d_keys", at, egui::Align2::LEFT_BOTTOM, keys)
         .response
         .rect
 }
 
-fn lock_keys(ui: &mut Ui) {
+/// How tall a key is for a finger, and for a pointer.
+const KEY: f32 = 40.0;
+const SMALL_KEY: f32 = 20.0;
+
+/// In their own order, in a row that is filled from the right.
+fn keys_row(ui: &mut Ui, key: egui::Vec2) {
+    let size = vec2(3.0 * key.x + 8.0, key.y);
+    let order = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, order, |ui| lock_keys(ui, key));
+}
+
+fn lock_keys(ui: &mut Ui, size: egui::Vec2) {
     let ctx = &ui.ctx().clone();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let held = ui.input(|i| i.modifiers);
-        let mut locks = locked(ctx);
-        for (name, key) in [
-            ("Shift", Modifiers::SHIFT),
-            ("Ctrl", Modifiers::CTRL | Modifiers::COMMAND),
-            ("Alt", Modifiers::ALT),
-        ] {
-            let on = locks.contains(key);
-            let (rect, response) = ui.allocate_exact_size(vec2(54.0, 40.0), Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Button,
-                    true,
-                    on,
-                    format!("Lock {name}"),
-                )
-            });
-            let (fill, ink) = if on {
-                (MARK, PANEL)
-            } else if response.hovered() || held.contains(key) {
-                (RAISED, TEXT)
-            } else {
-                (SURFACE, TEXT)
-            };
-            ui.painter().rect_filled(rect, 8.0, fill);
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect,
-                    8.0,
-                    Stroke::new(1.5, TEXT),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                name,
-                egui::FontId::proportional(13.0),
-                ink,
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let held = ui.input(|i| i.modifiers);
+    let mut locks = locked(ctx);
+    for (name, key) in [
+        ("Shift", Modifiers::SHIFT),
+        ("Ctrl", Modifiers::CTRL | Modifiers::COMMAND),
+        ("Alt", Modifiers::ALT),
+    ] {
+        let on = locks.contains(key);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, format!("Lock {name}"))
+        });
+        let (fill, ink) = if on {
+            (MARK, PANEL)
+        } else if response.hovered() || held.contains(key) {
+            (RAISED, TEXT)
+        } else {
+            (SURFACE, TEXT)
+        };
+        let corner = size.y * 0.2;
+        ui.painter().rect_filled(rect, corner, fill);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                corner,
+                Stroke::new(1.5, TEXT),
+                egui::StrokeKind::Inside,
             );
-            if response.clicked() {
-                locks = Modifiers {
-                    shift: locks.shift ^ key.shift,
-                    ctrl: locks.ctrl ^ key.ctrl,
-                    command: locks.command ^ key.command,
-                    alt: locks.alt ^ key.alt,
-                    ..locks
-                };
-                ctx.plugin_or_default::<Locks>().lock().locked = locks;
-                ctx.request_repaint();
-            }
-            response.on_hover_text(if on {
-                format!("{name} is locked: press to let it go")
-            } else {
-                format!("Keep {name} held")
-            });
         }
-    });
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            name,
+            egui::FontId::proportional(if size.y < KEY { 11.5 } else { 13.0 }),
+            ink,
+        );
+        if response.clicked() {
+            locks = Modifiers {
+                shift: locks.shift ^ key.shift,
+                ctrl: locks.ctrl ^ key.ctrl,
+                command: locks.command ^ key.command,
+                alt: locks.alt ^ key.alt,
+                ..locks
+            };
+            ctx.plugin_or_default::<Locks>().lock().locked = locks;
+            ctx.request_repaint();
+        }
+        response.on_hover_text(if on {
+            format!("{name} is locked: press to let it go")
+        } else {
+            format!("Keep {name} held")
+        });
+    }
 }
 
 // ---- the whole of it -------------------------------------------------------
@@ -904,6 +917,8 @@ const SINGLE: Vec2 = vec2(700.0, 560.0);
 #[derive(Clone, Copy)]
 struct Room {
     screen: Rect,
+    /// It has been touched, and the keys are where a thumb is.
+    touch: bool,
     /// The bar goes from side to side with the cards under it, which can be put
     /// away with a button each.
     narrow: bool,
@@ -916,9 +931,10 @@ struct Room {
 }
 
 impl Room {
-    fn new(screen: Rect) -> Self {
+    fn new(screen: Rect, touch: bool) -> Self {
         Self {
             screen,
+            touch,
             narrow: screen.width() < WIDE,
             single: screen.width() < SINGLE.x || screen.height() < SINGLE.y,
             top: screen.top() + GAP,
@@ -1039,7 +1055,10 @@ pub fn cards<K: GeometryKernel + Default>(
     show_lines: &mut bool,
     counts: Counts,
 ) -> Rect {
-    let mut room = Room::new(ctx.viewport_rect());
+    let mut room = Room::new(
+        ctx.viewport_rect(),
+        ctx.input(egui::InputState::has_touch_screen),
+    );
     let screen = room.screen;
     if !room.narrow {
         let bar = top_bar(ctx, room, editor, None, show_grid, show_lines);
@@ -1470,6 +1489,9 @@ fn parts_card<K: GeometryKernel + Default>(
 ) -> Rect {
     let end = if all.narrow {
         all.bottom - 52.0
+    } else if all.touch {
+        // Over the keys.
+        all.bottom - 112.0 - 3.0 * (KEY + 4.0) - 18.0 - GAP
     } else {
         all.bottom - 112.0
     };
@@ -2710,7 +2732,6 @@ fn bottom_bar<K: GeometryKernel + Default>(
     counts: Counts,
 ) -> Rect {
     let screen = room.screen;
-    let touch = ctx.input(egui::InputState::has_touch_screen);
     let hint = floating(
         ctx,
         "w3d_status",
@@ -2721,7 +2742,7 @@ fn bottom_bar<K: GeometryKernel + Default>(
             if room.single {
                 // What happened, and the keys beside it: it has no room for more.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    lock_keys(ui);
+                    keys_row(ui, vec2(54.0, KEY));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let said = egui::RichText::new(editor.status()).size(12.5);
                         ui.add(egui::Label::new(said).truncate());
@@ -2732,9 +2753,20 @@ fn bottom_bar<K: GeometryKernel + Default>(
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(editor.status()).size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !room.touch {
+                        keys_row(ui, vec2(42.0, SMALL_KEY));
+                        upright(ui);
+                    }
                     let held = ui.input(|i| i.modifiers);
-                    let doing = if editor.sketching().is_some() {
-                        "Shift, drag: pan · Alt, drag: orbit · Ctrl: fine · Ctrl Z: take it back"
+                    let doing = if editor.is_putting() {
+                        match (editor.snaps(), editor.sketching().map(|s| s.tool)) {
+                            (true, Some(Tool::Rectangle)) => "Shift: square · Ctrl: no snap",
+                            (false, Some(Tool::Rectangle)) => "Shift: square · Ctrl: snap",
+                            (true, _) => "Shift: straight · Ctrl: no snap",
+                            (false, _) => "Shift: straight · Ctrl: snap",
+                        }
+                    } else if editor.sketching().is_some() {
+                        "Shift, drag: pan · Alt, drag: orbit · Ctrl: no snap · Ctrl Z: take it back"
                     } else if held.alt {
                         "Alt · Move arrow: leave a copy · Eye: only this · Drag a face: pull"
                     } else if held.command {
@@ -2742,14 +2774,16 @@ fn bottom_bar<K: GeometryKernel + Default>(
                     } else if held.shift {
                         "Shift · Drag: pan · Click: add to the selection · Handle: snap · \
                          Add: place it there"
-                    } else if touch {
+                    } else if room.touch {
                         "Tap: select · Drag: turn · Two fingers: move and zoom"
                     } else {
                         "Click: select · Drag: orbit · Wheel: zoom · Shift, Ctrl, Alt: more"
                     };
-                    ui.label(muted(doing));
-                    upright(ui);
-                    ui.label(muted(format!("{} triangles", counts.triangles)));
+                    ui.add(egui::Label::new(muted(doing)).truncate());
+                    if !room.narrow {
+                        upright(ui);
+                        ui.label(muted(format!("{} triangles", counts.triangles)));
+                    }
                 });
             });
         },
@@ -2757,7 +2791,7 @@ fn bottom_bar<K: GeometryKernel + Default>(
     .response
     .rect;
     let mut above = hint.top();
-    if !room.single {
+    if room.touch && !room.single {
         let keys = keys_card(ctx, screen, above);
         if room.narrow {
             above = keys.top();
@@ -3260,9 +3294,32 @@ mod tests {
             vec2(844.0, 360.0),
             vec2(412.0, 800.0),
             vec2(360.0, 600.0),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|size| [(size, false), (size, true)])
+        {
+            let (size, touched) = size;
             let mut harness = bench_of(Editor::new(w3d_kernel_truck::TruckKernel::new()), size);
+            if touched {
+                harness.event(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: pos2(size.x * 0.6, size.y * 0.5),
+                    force: None,
+                });
+                harness.event(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End,
+                    pos: pos2(size.x * 0.6, size.y * 0.5),
+                    force: None,
+                });
+            }
             harness.run();
+            let phone = size.x < SINGLE.x || size.y < SINGLE.y;
+            let keys = cards_out(&harness).contains(&"w3d_keys");
+            assert_eq!(keys, touched && !phone, "{size:?}");
             assert!(cards_out(&harness).contains(&"w3d_add"), "{size:?}");
             click(&mut harness, "Box");
             cards_out(&harness);

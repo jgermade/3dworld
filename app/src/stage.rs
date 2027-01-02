@@ -822,6 +822,17 @@ fn chrome<K: GeometryKernel + Default>(
                 .circle(at, size, egui::Color32::WHITE, egui::Stroke::new(2.0, ink));
         }
     }
+    for at in editor.sketch_crossings().into_iter().filter_map(project_3d) {
+        root.painter().circle(
+            at,
+            3.5,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.5, egui::Color32::from_black_alpha(190)),
+        );
+    }
+    for line in editor.sketch_guides() {
+        guide(root.painter(), line.map(project_3d));
+    }
     if let Some(at) = editor.sketch_caught().and_then(project_3d) {
         root.painter()
             .circle_stroke(at, 8.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
@@ -968,9 +979,12 @@ fn chrome<K: GeometryKernel + Default>(
     if let Some(state) = session.as_mut().filter(|s| s.dragging) {
         if held {
             if let Some(at) = pointer {
-                state.track(at, mods);
+                let moving = matches!(state.handle, gizmo::Handle::Translate { .. });
+                // Where it is not put on things, Ctrl is that it is, and not fine.
+                let fine = mods.fine && !(moving && editor.catches());
+                state.track(at, gizmo::Mods { fine, ..mods });
                 if let gizmo::Handle::Translate { axis } = state.handle
-                    && !(mods.snap || mods.fine)
+                    && !mods.snap
                     && let Some(level) =
                         editor.level_with(axis, state.value, state.axis.points_per_unit)
                 {
@@ -1623,6 +1637,20 @@ fn tag(painter: &egui::Painter, at: egui::Pos2, name: &str) {
     painter.galley(place.min, text, egui::Color32::WHITE);
 }
 
+/// A line that is not there, and that something is put on.
+fn guide(painter: &egui::Painter, ends: [Option<egui::Pos2>; 2]) {
+    let [Some(a), Some(b)] = ends else {
+        return;
+    };
+    for (width, ink) in [
+        (3.5, egui::Color32::from_black_alpha(120)),
+        (1.5, ui::GUIDE),
+    ] {
+        let stroke = egui::Stroke::new(width, ink);
+        painter.extend(egui::Shape::dashed_line(&[a, b], stroke, 5.0, 4.0));
+    }
+}
+
 /// The points of what is selected, the one the pointer is by, and while it is
 /// carried by one, the box of it where it would be put.
 fn snap_marks<K: GeometryKernel + Default>(
@@ -1646,6 +1674,9 @@ fn snap_marks<K: GeometryKernel + Default>(
                 6.0,
                 5.0,
             ));
+        }
+        for line in editor.snap_lines() {
+            guide(&painter, line.map(project));
         }
         root.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
     }

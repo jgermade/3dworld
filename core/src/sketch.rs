@@ -7,7 +7,7 @@
 //! A [`Drawing`] is the other thing: outlines that are not a solid and are there
 //! for themselves, whatever becomes of what was pulled from them.
 
-use crate::{SnapPoint, Spot};
+use crate::{Edge, SnapPoint, Spot, edge};
 use w3d_kernel::{Aabb, Mat4, Mesh, Profile, Vec3};
 
 /// In the plane's own two axes.
@@ -212,6 +212,20 @@ impl Outline {
         to.is_closed().then_some(to)
     }
 
+    /// What it is made of.
+    pub fn edges(&self) -> Vec<Edge> {
+        if let Self::Circle { centre, radius } = *self {
+            return vec![Edge::Circle { centre, radius }];
+        }
+        let points = self.points();
+        let back = points
+            .first()
+            .filter(|_| !matches!(self, Self::Open { .. }));
+        let round: Vec<_> = points.iter().chain(back).collect();
+        let sides = round.windows(2);
+        sides.map(|w| Edge::Line { a: *w[0], b: *w[1] }).collect()
+    }
+
     /// The points of it that something is put on.
     pub fn anchors(&self) -> Vec<((f64, f64), Spot)> {
         let corners = match self {
@@ -276,13 +290,12 @@ impl Drawing {
         all
     }
 
-    pub fn anchors(&self) -> Vec<SnapPoint> {
-        let all = self.outlines.iter().flat_map(Outline::anchors);
-        all.map(|(p, spot)| SnapPoint {
-            at: self.at(p),
-            spot,
-        })
-        .collect()
+    /// What something else is put on: the points of its outlines, and where
+    /// they cross. `near` is how far apart two places are still the same one.
+    pub fn anchors(&self, near: f64) -> Vec<SnapPoint> {
+        let own = self.outlines.iter().flat_map(Outline::anchors).collect();
+        let edges: Vec<Edge> = self.outlines.iter().flat_map(Outline::edges).collect();
+        edge::placed(edge::with_crossings(own, &edges, near), &self.place)
     }
 
     /// The smallest outline round a point of the plane.
@@ -646,6 +659,6 @@ mod tests {
         assert_eq!(drawing.region(0).unwrap().holes, [circle(0.0, 6.0)]);
         assert_eq!(drawing.region(1).unwrap().holes, [circle(0.0, 2.0)]);
         assert!(drawing.region(4).is_none());
-        assert_eq!(drawing.anchors().len(), 9 + 3 * 5 + 3);
+        assert_eq!(drawing.anchors(1.0e-6).len(), 9 + 3 * 5 + 3);
     }
 }

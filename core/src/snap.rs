@@ -18,6 +18,8 @@ pub enum Spot {
     /// The middle of the round of an end.
     Knuckle,
     Joint,
+    /// Where two lines of a sketch cross.
+    Crossing,
 }
 
 impl Spot {
@@ -30,6 +32,7 @@ impl Spot {
             Self::End => "end",
             Self::Knuckle => "knuckle",
             Self::Joint => "joint",
+            Self::Crossing => "crossing",
         }
     }
 }
@@ -47,9 +50,9 @@ const TRUE: f64 = 1.0e-3;
 const MOST: usize = 160;
 
 /// A side of the solid, as the points along it.
-struct Side {
-    along: Vec<Vec3>,
-    ends: Option<(Vec3, Vec3)>,
+pub(crate) struct Side {
+    pub along: Vec<Vec3>,
+    pub ends: Option<(Vec3, Vec3)>,
 }
 
 /// `near` is how far apart two places are still the same one.
@@ -116,7 +119,7 @@ fn place([x, y, z]: [f32; 3]) -> Vec3 {
     Vec3::new(f64::from(x), f64::from(y), f64::from(z))
 }
 
-fn sides(mesh: &Mesh, near: f64) -> Vec<Side> {
+pub(crate) fn sides(mesh: &Mesh, near: f64) -> Vec<Side> {
     let mut found: BTreeMap<u32, Vec<[Vec3; 2]>> = BTreeMap::new();
     for line in 0..mesh.line_count() {
         // A backend that does not say which side a line is of has none.
@@ -149,14 +152,14 @@ fn sides(mesh: &Mesh, near: f64) -> Vec<Side> {
 }
 
 impl Side {
-    fn is_straight(&self) -> bool {
+    pub fn is_straight(&self) -> bool {
         let long: f64 = self.along.windows(2).map(|w| (w[1] - w[0]).length()).sum();
         self.ends
             .is_some_and(|(a, b)| long - (b - a).length() <= long * TRUE)
     }
 
     /// The centre of the circle it is, or is a part of.
-    fn centre(&self) -> Option<Vec3> {
+    pub fn centre(&self) -> Option<Vec3> {
         let n = self.along.len();
         if n < 5 {
             return None;

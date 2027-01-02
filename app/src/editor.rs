@@ -388,6 +388,11 @@ pub struct Editor<K: GeometryKernel> {
     sketching: Option<Sketching>,
     /// The sketch under the pointer, and which of its outlines goes round it.
     over_drawing: Option<(NodeId, Option<usize>)>,
+    pointer: (f64, f64),
+    /// Shift is held: what is dragged goes straight.
+    straight: bool,
+    /// Ctrl is held: it is put on things if it is not otherwise, and not if it is.
+    otherwise: bool,
     sections: Option<Sections>,
     shaping: Shaping,
     brush: Brush,
@@ -438,6 +443,9 @@ impl<K: GeometryKernel> Editor<K> {
             hovered_edge: EdgeHover::None,
             sketching: None,
             over_drawing: None,
+            pointer: (0.0, 0.0),
+            straight: false,
+            otherwise: false,
             sections: None,
             shaping: Shaping::new(),
             brush: Brush {
@@ -729,6 +737,8 @@ impl<K: GeometryKernel> Editor<K> {
                 ctrl,
                 alt,
             } => {
+                self.pointer = (x, y);
+                (self.straight, self.otherwise) = (additive, ctrl);
                 let drag = Drag {
                     button,
                     start: (x, y),
@@ -756,6 +766,7 @@ impl<K: GeometryKernel> Editor<K> {
                 Reaction::Nothing
             }
             Input::Move { x, y } => {
+                self.pointer = (x, y);
                 let height = f64::from(self.viewport.1);
                 let Some(drag) = &mut self.drag else {
                     self.over_drawing = None;
@@ -845,8 +856,8 @@ impl<K: GeometryKernel> Editor<K> {
                     self.stroke_to(x, y, smooth, inwards);
                     return Reaction::Redraw;
                 }
-                let (start, moved, now, fine) = (drag.start, drag.moved, (x, y), drag.ctrl);
-                if self.drag_sketch(x, y, fine)
+                let (start, moved, now) = (drag.start, drag.moved, (x, y));
+                if self.drag_sketch(x, y)
                     || self.drag_fit(x, y)
                     || self.drag_ball(start, now)
                     || self.draw_line(x, y)
@@ -914,7 +925,7 @@ impl<K: GeometryKernel> Editor<K> {
                 // While sketching, a click is about the sketch and not a question
                 // about which solid is under the cursor.
                 if self.sketching.is_some() {
-                    self.click_sketch(drag.start.0, drag.start.1, drag.ctrl);
+                    self.click_sketch(drag.start.0, drag.start.1);
                     return Reaction::Redraw;
                 }
                 let on_edge = self.hovered_edge.is_on();
@@ -935,6 +946,8 @@ impl<K: GeometryKernel> Editor<K> {
                 let stroking = self.shaping.stroke_is_on();
                 let carrying = self.carrying();
                 let drawing = self.holds_sketch();
+                let other = (self.straight, self.otherwise) != (additive, ctrl);
+                (self.straight, self.otherwise) = (additive, ctrl);
                 if let Some(drag) = &mut self.drag {
                     drag.additive = additive;
                     drag.ctrl = ctrl;
@@ -942,7 +955,11 @@ impl<K: GeometryKernel> Editor<K> {
                     let last = drag.last;
                     if carrying {
                         self.carry_to(last.0, last.1);
-                    } else if drag.moved && !stroking && !drawing {
+                    } else if drawing {
+                        if other {
+                            self.drag_sketch(last.0, last.1);
+                        }
+                    } else if drag.moved && !stroking {
                         if drag.additive {
                             self.status = String::from("Camera: Pan (Shift)");
                         } else if drag.ctrl {
@@ -953,6 +970,9 @@ impl<K: GeometryKernel> Editor<K> {
                             self.status = String::from("Camera: Orbit");
                         }
                     }
+                    Reaction::Redraw
+                } else if other && self.sketching.is_some() {
+                    self.hover_sketch(self.pointer.0, self.pointer.1);
                     Reaction::Redraw
                 } else {
                     Reaction::Nothing

@@ -1890,10 +1890,30 @@ impl<K: GeometryKernel> Document<K> {
     /// # Errors
     /// The same as [`Document::mesh`].
     pub fn snap_points(&mut self, id: NodeId) -> Result<Vec<crate::SnapPoint>> {
-        let near = self.tolerance.linear.max(self.quality.sag * 0.1);
+        let near = self.near();
         let shape = self.node(id)?.shape.clone();
         let mesh = self.mesh(id)?;
         Ok(crate::snap::snap_points(mesh, shape.as_deref(), near))
+    }
+
+    /// The sides of a solid that are in the plane of `place`, in its own axes,
+    /// and how far the whole of it reaches there, seen from in front.
+    ///
+    /// # Errors
+    /// The same as [`Document::mesh`].
+    pub fn seen_from(&mut self, id: NodeId, back: &Mat4) -> Result<(Vec<crate::Edge>, Aabb)> {
+        let near = self.near();
+        let mesh = self.mesh(id)?;
+        let mut all = Aabb::EMPTY;
+        for &[x, y, z] in &mesh.positions {
+            all.expand(back.transform_point(Vec3::new(x.into(), y.into(), z.into())));
+        }
+        Ok((crate::edge::sides_in(mesh, back, near), all))
+    }
+
+    /// How far apart two places of what is drawn are still the same one.
+    pub fn near(&self) -> f64 {
+        self.tolerance.linear.max(self.quality.sag * 0.1)
     }
 
     /// What this solid looks like, when something else has worked it out at this

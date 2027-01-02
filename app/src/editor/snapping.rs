@@ -5,6 +5,10 @@
 //! on an end, a corner on a corner. Dragged by an arrow, it catches where its
 //! sides or its centre are level with those of the parts nearest to it.
 //!
+//! Away from any point it is level with the parts nearest to it, and a line says
+//! with what. Shift keeps it to one axis, and Ctrl turns all of this off while it
+//! is held, or on where it is off.
+//!
 //! Nothing is moved until the pointer is let go, and it is one step to undo.
 
 use super::{Drag, Editor};
@@ -24,6 +28,7 @@ const NEIGHBOURS: usize = 3;
 /// Of more points than these only the ones round the pointer are shown.
 const SHOWN: usize = 40;
 const ROUND_ABOUT: f64 = 60.0;
+const LINE: &str = "line of another part";
 
 pub(super) struct Snapping {
     pub on: bool,
@@ -52,6 +57,8 @@ struct Carry {
     start: (f64, f64),
     to: Vec3,
     caught: Option<&'static str>,
+    /// What it is level with, each from there to where it is.
+    lines: Vec<[Vec3; 2]>,
     /// The points of the part under the pointer, to be seen before one catches.
     offered: Vec<Vec3>,
 }
@@ -82,6 +89,16 @@ impl<K: GeometryKernel> Editor<K> {
         self.snapping.on
     }
 
+    /// Whether what is dragged now is put on what is there.
+    pub fn catches(&self) -> bool {
+        self.snapping.on != self.otherwise
+    }
+
+    /// Whether what is dragged now only goes straight.
+    pub fn goes_straight(&self) -> bool {
+        self.straight
+    }
+
     /// Where in the view a place is, in pixels, and how far ahead of the eye.
     pub fn seen_at(&self, p: Vec3) -> Option<((f64, f64), f64)> {
         let (width, height) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
@@ -104,7 +121,7 @@ impl<K: GeometryKernel> Editor<K> {
             return Rc::new([]);
         };
         if let Some(drawing) = &node.drawing {
-            return drawing.anchors().into();
+            return drawing.anchors(self.doc.near()).into();
         }
         let body = node.body;
         if let Some(points) = self.snapping.known.get(&body) {
@@ -187,6 +204,7 @@ impl<K: GeometryKernel> Editor<K> {
             start: drag.start,
             to: p.at,
             caught: None,
+            lines: Vec::new(),
             offered: Vec::new(),
         });
         true
@@ -213,12 +231,10 @@ impl<K: GeometryKernel> Editor<K> {
         let Some(mut carry) = self.snapping.carry.take() else {
             return false;
         };
-        let (steps, free) = self.drag.as_ref().map_or((false, false), |d| {
-            (d.additive, d.ctrl || !self.snapping.on)
-        });
         if off((x, y), carry.start) <= super::DRAG_SLOP {
             carry.to = carry.from;
             carry.caught = None;
+            carry.lines.clear();
             self.snapping.carry = Some(carry);
             return true;
         }
@@ -229,14 +245,11 @@ impl<K: GeometryKernel> Editor<K> {
         let mut to = went.map_or(carry.from, |(now, then)| carry.from + (now - then));
         carry.caught = None;
         carry.offered.clear();
-        if steps {
-            let whole = |v: f64| {
-                let step = crate::gizmo::SNAP_DISTANCE;
-                (v / step).round() * step
-            };
-            let by = to - carry.from;
-            to = carry.from + Vec3::new(whole(by.x), whole(by.y), whole(by.z));
-        } else if !free {
+        carry.lines.clear();
+        if self.goes_straight() {
+            self.carry_straight(&mut carry, (x, y));
+            to = carry.to;
+        } else if self.catches() {
             let others = self.others();
             let under = self.surface_of(x, y, others.clone());
             let front = under
@@ -276,6 +289,13 @@ impl<K: GeometryKernel> Editor<K> {
                     to = middle;
                     carry.caught = Some("middle");
                 }
+                if carry.caught != Some("surface") {
+                    let free = [carry.caught.is_none(), true, true];
+                    carry.lines = self.level_at(&mut to, carry.from, free);
+                    if !carry.lines.is_empty() {
+                        carry.caught = carry.caught.or(Some(LINE));
+                    }
+                }
             }
         }
         let by = to - carry.from;
@@ -286,6 +306,104 @@ impl<K: GeometryKernel> Editor<K> {
         carry.to = to;
         self.snapping.carry = Some(carry);
         true
+    }
+
+    /// With Shift it goes along one axis: the one that the pointer went along most.
+    fn carry_straight(&mut self, carry: &mut Carry, (x, y): (f64, f64)) {
+        let from = carry.from;
+        carry.to = from;
+        let went = (x - carry.start.0, y - carry.start.1);
+        let long = self.pixel(from) * 100.0;
+        let Some((at, _)) = self.seen_at(from) else {
+            return;
+        };
+        let along = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate();
+        let most = along
+            .filter_map(|(i, axis)| {
+                let (end, _) = self.seen_at(from + axis * long)?;
+                let (dx, dy) = (end.0 - at.0, end.1 - at.1);
+                let seen = dx.hypot(dy);
+                // One that is looked along goes nowhere.
+                let far = (went.0 * dx + went.1 * dy) / seen;
+                (seen > 20.0).then_some((i, axis, far, seen))
+            })
+            .max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()));
+        let Some((i, axis, far, seen)) = most else {
+            return;
+        };
+        let mut to = from + axis * (far / seen * long);
+        if self.catches() {
+            // A point that is pointed at is what it goes level with.
+            let mut near: Option<(f64, Vec3)> = None;
+            for id in self.others() {
+                for p in self.points_of(id).iter() {
+                    let far = self.seen_at(p.at).map(|(at, _)| off(at, (x, y)));
+                    if let Some(far) = far.filter(|far| *far <= CATCH)
+                        && near.is_none_or(|(best, _)| far < best)
+                    {
+                        near = Some((far, p.at));
+                    }
+                }
+            }
+            if let Some((_, p)) = near {
+                to = from + axis * (p - from).dot(axis);
+                carry.lines = vec![[p, to]];
+            } else {
+                let mut free = [false; 3];
+                free[i] = true;
+                carry.lines = self.level_at(&mut to, from, free);
+            }
+            if !carry.lines.is_empty() {
+                carry.caught = Some(LINE);
+            }
+        }
+        carry.lines.push([from, to]);
+        carry.to = to;
+    }
+
+    /// Moves `to`, along the axes that are `free`, to where it is level with a
+    /// side or the middle of a part near what is carried, which `was` elsewhere.
+    fn level_at(&self, to: &mut Vec3, was: Vec3, free: [bool; 3]) -> Vec<[Vec3; 2]> {
+        let by = *to - was;
+        let Ok(mine) = self.selection_bounds() else {
+            return Vec::new();
+        };
+        let beside = self.beside(&Aabb {
+            min: mine.min + by,
+            max: mine.max + by,
+        });
+        let ahead = (self.camera.target - self.camera.eye()).normalize(0.0);
+        let reach = LEVEL * self.pixel(*to);
+        let mut from = Vec::new();
+        for (axis, _) in [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .zip(free)
+            .filter(|a| a.1)
+        {
+            // Nobody sees how far away it goes.
+            if ahead.is_none_or(|a| a.dot(axis).abs() > 0.95) {
+                continue;
+            }
+            let now = to.dot(axis);
+            let ways = beside.iter().flat_map(|b| {
+                let (c, half) = (b.center(), b.size().dot(axis) * 0.5);
+                [-half, 0.0, half].map(|v| c + axis * v)
+            });
+            let best = ways
+                .map(|p| (p.dot(axis) - now, p))
+                .filter(|(far, _)| far.abs() <= reach)
+                .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+            if let Some((far, p)) = best {
+                *to = *to + axis * far;
+                from.push(p);
+            }
+        }
+        from.into_iter().map(|p| [p, *to]).collect()
+    }
+
+    /// The lines that what is held is put on.
+    pub fn snap_lines(&self) -> &[[Vec3; 2]] {
+        self.snapping.carry.as_ref().map_or(&[], |c| &c.lines)
     }
 
     /// Lets go of it where it is. `false` when it was only pressed, which is a
@@ -365,7 +483,7 @@ impl<K: GeometryKernel> Editor<K> {
     /// of the two parts. It goes between them, and the points of a part are where
     /// a ball would be in the middle of it.
     pub(super) fn joint_caught(&self, at: Vec3) -> Vec3 {
-        if !self.snapping.on || self.drag.as_ref().is_some_and(|d| d.ctrl) {
+        if !self.catches() {
             return at;
         }
         let middle = Vec3::new(0.0, at.y, at.z);
@@ -377,18 +495,8 @@ impl<K: GeometryKernel> Editor<K> {
         }
     }
 
-    /// Where along `axis`, near `value`, what is selected is level with a part
-    /// beside it. `scale` is how many pixels a unit of it is.
-    pub fn level_with(&self, axis: Vec3, value: f64, scale: f64) -> Option<Alignment> {
-        if !self.snapping.on || scale <= 0.0 {
-            return None;
-        }
-        let mine = self.selection_bounds().ok()?;
-        let by = axis * value;
-        let moved = Aabb {
-            min: mine.min + by,
-            max: mine.max + by,
-        };
+    /// The parts nearest to where what is selected would be.
+    fn beside(&self, moved: &Aabb) -> Vec<Aabb> {
         let gap = |b: &Aabb| {
             let apart = |a: f64, b: f64| a.max(b).max(0.0);
             Vec3::new(
@@ -405,11 +513,27 @@ impl<K: GeometryKernel> Editor<K> {
             .map(|b| (gap(&b), (b.center() - moved.center()).length(), b))
             .collect();
         beside.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let nearest = beside.into_iter().take(NEIGHBOURS);
+        nearest.map(|(.., b)| b).collect()
+    }
 
+    /// Where along `axis`, near `value`, what is selected is level with a part
+    /// beside it. `scale` is how many pixels a unit of it is.
+    pub fn level_with(&self, axis: Vec3, value: f64, scale: f64) -> Option<Alignment> {
+        if !self.catches() || scale <= 0.0 {
+            return None;
+        }
+        let mine = self.selection_bounds().ok()?;
+        let by = axis * value;
+        let moved = Aabb {
+            min: mine.min + by,
+            max: mine.max + by,
+        };
+        let beside = self.beside(&moved);
         let along = |p: Vec3| p.dot(axis);
         let (low, centre, high) = (along(mine.min), along(mine.center()), along(mine.max));
         let mut ways: Vec<(f64, Vec3, &'static str)> = Vec::new();
-        for (.., b) in beside.iter().take(NEIGHBOURS) {
+        for b in &beside {
             let there = b.center();
             let (l, c, h) = (along(b.min), along(there), along(b.max));
             let at = |v: f64| there + axis * (v - c);
@@ -580,6 +704,39 @@ mod tests {
         assert!(near(level(Vec3::X, 10.3), 10.0, "touching"));
         assert!(near(level(Vec3::X, -20.2), -20.0, "in the middle"));
         assert_eq!(level(Vec3::X, 5.0), None);
+    }
+
+    #[test]
+    fn held_by_a_point_it_is_level_with_the_other_and_with_shift_goes_straight() {
+        let (mut e, near, far) = two();
+        let mine = corner(&e, near, Vec3::new(1.0, 0.0, 1.0));
+        let top = e.document().bounds(far).unwrap().max.z;
+        let keys = |e: &mut Editor<TruckKernel>, shift, ctrl| {
+            e.input(Input::ModifiersChanged {
+                additive: shift,
+                ctrl,
+                alt: false,
+            });
+        };
+        let to = e.seen_at(Vec3::new(35.3, mine.y, top - 0.3)).unwrap().0;
+        drag(&mut e, mine, to, false);
+        let now = |e: &Editor<TruckKernel>| mine + e.carried().unwrap().1;
+        assert!((now(&e).z - top).abs() < 1.0e-5, "{:?}", now(&e));
+        assert_eq!(e.snap_mark().unwrap().name, LINE);
+        assert!(!e.snap_lines().is_empty());
+        keys(&mut e, false, true);
+        assert!((now(&e).z - (top - 0.3)).abs() < 1.0e-6, "{:?}", now(&e));
+        // It went further across than up.
+        keys(&mut e, true, true);
+        assert_eq!((now(&e).z, now(&e).y), (mine.z, mine.y));
+        assert!((now(&e).x - 35.3).abs() < 0.1, "{:?}", now(&e));
+        // By a point of the other, as far across as that is.
+        keys(&mut e, true, false);
+        let its = corner(&e, far, Vec3::new(0.0, 0.0, 1.0));
+        let (x, y) = e.seen_at(its).unwrap().0;
+        e.input(Input::Move { x: x - 4.0, y });
+        assert!((now(&e).x - its.x).abs() < 1.0e-5, "{:?}", now(&e));
+        assert_eq!(now(&e).z, mine.z);
     }
 
     #[test]
