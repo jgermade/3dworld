@@ -237,20 +237,32 @@ try {
   await d.press('New sketch');
   await d.press('Floor');
   await d.drag([mx - 100, my - 60], [mx + 100, my + 60]);
-  check('a rectangle has volume once it is let go', (await d.status()).split('×').length === 3,
+  const one = await d.picture();
+  check('a rectangle let go is a rectangle', (await d.status()).split('×').length === 2,
     await d.status());
+  await d.press('Circle');
+  await d.drag([mx, my], [mx + 30, my]);
+  check('and there is room for another in it', (await d.status()).startsWith('Ø'),
+    await d.status());
+  check('which is drawn where the first was', (await d.picture()) !== one);
   await d.page.keyboard.press('Enter');
   await d.settle();
-  check('and is a part', (await d.status()) === 'added Sketch 1', await d.status());
+  check('it is a sketch when it is finished', (await d.status()).startsWith('added Sketch 1'),
+    await d.status());
+  await d.page.mouse.click(mx + 60, my);
+  await d.settle();
+  check('a press inside an outline takes hold of it', (await d.status()).includes('the arrow'),
+    await d.status());
+  await d.drag([mx, my - 60], [mx, my - 160]);
+  check('and its arrow gives it volume', (await d.status()).startsWith('solid'), await d.status());
+  await d.page.keyboard.press('Enter');
+  await d.settle();
+  check('which is a part', (await d.status()) === 'added Solid 2', await d.status());
   const wide = await d.value('Size X');
-  await d.press('Edit sketch');
-  await d.press('Draw again');
-  await d.drag([mx - 160, my - 60], [mx + 160, my + 60]);
-  await d.press('Done');
-  check('its sketch can be drawn again', (await d.value('Size X')) > wide, await d.status());
+  check('and the sketch is still there', (await d.map()).some((w) => w.name === 'Sketch 1'));
   await d.page.keyboard.press('Control+z');
   await d.settle();
-  check('and Ctrl Z has the first one back', (await d.value('Size X')) === wide);
+  check('Ctrl Z takes the part away', (await d.status()).startsWith('undid'), `${wide}`);
 
   const h = await modeller();
   await h.press('Box');
@@ -261,13 +273,16 @@ try {
   await h.press('Draw here');
   await h.press('Circle');
   await h.drag([mx, my], [mx + 60, my]);
+  await h.press('Finish sketch');
   // By its arrow, through the face and into the part.
-  await h.drag([550, 449], [700, 354]);
+  await h.page.mouse.click(504, 457);
+  await h.settle();
+  check('on a part there is the part to add to or to cut', (await h.status()).includes('cuts it'),
+    await h.status());
+  await h.drag([416, 501], [556, 431]);
   check('pushed in, it cuts', (await h.status()).startsWith('cuts'), await h.status());
   await h.press('Done');
   check('and there is a hole', (await h.status()) === 'cut Box 1', await h.status());
-  check('what was cut has no sketch to edit',
-    !(await h.map()).some((w) => w.name === 'Edit sketch'));
 
   // Its sides are in the planes of the part's own, which is what its kernel gives
   // up on, and in the page that would be the end of it.
@@ -277,8 +292,13 @@ try {
   await f.settle();
   await f.press('Draw here');
   await f.drag([mx - 158, my - 45], [mx + 158, my + 45]);
-  check('what goes from side to side does', (await f.status()).startsWith('adds 20 ×'),
+  check('what goes from side to side does', (await f.status()).startsWith('20 ×'),
     await f.status());
+  await f.press('Finish sketch');
+  await f.page.mouse.click(504, 457);
+  await f.settle();
+  await f.drag([416, 501], [360, 529]);
+  check('pulled out, it adds', (await f.status()).startsWith('adds'), await f.status());
   await f.press('Done');
   check('and is added to the part', (await f.status()) === 'added to Box 1', await f.status());
 

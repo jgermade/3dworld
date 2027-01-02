@@ -3,20 +3,48 @@
 //! It is kept beside the solid for as long as the solid is still that, so that
 //! either can be changed afterwards. Moving, turning and painting keep it; a cut
 //! or a rounded edge leaves a solid that no outline says, and it goes.
+//!
+//! A [`Drawing`] is the other thing: outlines that are not a solid and are there
+//! for themselves, whatever becomes of what was pulled from them.
 
-use w3d_kernel::{Mat4, Mesh, Profile, Vec3};
+use crate::{SnapPoint, Spot};
+use w3d_kernel::{Aabb, Mat4, Mesh, Profile, Vec3};
 
 /// In the plane's own two axes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outline {
-    Rectangle { min: (f64, f64), max: (f64, f64) },
-    Circle { centre: (f64, f64), radius: f64 },
-    Lines { corners: Vec<(f64, f64)> },
+    Rectangle {
+        min: (f64, f64),
+        max: (f64, f64),
+    },
+    Circle {
+        centre: (f64, f64),
+        radius: f64,
+    },
+    Lines {
+        corners: Vec<(f64, f64)>,
+    },
+    /// Lines that do not close: to measure and to draw from, and nothing can be
+    /// pulled from them.
+    Open {
+        corners: Vec<(f64, f64)>,
+    },
+}
+
+/// Outlines on one plane, which stay where they are drawn: solids are pulled
+/// from them, and other things are put on their points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawing {
+    pub outlines: Vec<Outline>,
+    /// As in [`Sketch::place`].
+    pub place: Mat4,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sketch {
     pub outline: Outline,
+    /// Outlines inside it that are left empty.
+    pub holes: Vec<Outline>,
     /// How far it is pulled from its plane; less than nothing, to the other side.
     pub height: f64,
     /// From the plane, which is `z = 0` in its own axes, to the document.
@@ -48,7 +76,64 @@ impl Outline {
                 },
                 (0.0, 0.0),
             ),
+            // None, which no kernel makes anything of.
+            Self::Open { .. } => (
+                Profile::Polygon {
+                    vertices: Vec::new(),
+                },
+                (0.0, 0.0),
+            ),
         }
+    }
+
+    /// Whether it goes round something.
+    pub fn is_closed(&self) -> bool {
+        self.profile().0.validate().is_ok()
+    }
+
+    fn is_sound(&self) -> bool {
+        let points = self.points();
+        let numbers = points.iter().all(|p| p.0.is_finite() && p.1.is_finite());
+        numbers && (self.is_closed() || matches!(self, Self::Open { .. }) && points.len() > 1)
+    }
+
+    /// How much is in it, for which of two is the smaller.
+    fn area(&self) -> f64 {
+        area(&self.points())
+    }
+
+    pub fn contains(&self, p: (f64, f64)) -> bool {
+        if !self.is_closed() {
+            return false;
+        }
+        let points = self.points();
+        let n = points.len();
+        (0..n)
+            .filter(|&i| {
+                let (a, b) = (points[i], points[(i + 1) % n]);
+                (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0)
+            })
+            .count()
+            % 2
+            == 1
+    }
+
+    /// Whether all of it is in `other`, and neither goes over the other's edge.
+    fn is_inside(&self, other: &Self) -> bool {
+        let (mine, its) = (self.points(), other.points());
+        let side = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
+            (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) > 0.0
+        };
+        let round = |v: &[(f64, f64)]| -> Vec<[(f64, f64); 2]> {
+            (0..v.len()).map(|i| [v[i], v[(i + 1) % v.len()]]).collect()
+        };
+        let (edges, others) = (round(&mine), round(&its));
+        mine.iter().all(|&p| other.contains(p))
+            && !edges.iter().any(|&[a, b]| {
+                others
+                    .iter()
+                    .any(|&[c, d]| side(a, b, c) != side(a, b, d) && side(c, d, a) != side(c, d, b))
+            })
     }
 
     /// Its corners, or enough of a circle to draw it, counter-clockwise.
@@ -61,6 +146,7 @@ impl Outline {
                     (centre.0 + radius * cos, centre.1 + radius * sin)
                 })
                 .collect(),
+            Self::Open { corners } => corners.clone(),
             Self::Lines { corners } => {
                 let mut corners = corners.clone();
                 if area(&corners) < 0.0 {
@@ -76,7 +162,7 @@ impl Outline {
         match self {
             Self::Rectangle { min, max } => ((min.0 + max.0) * 0.5, (min.1 + max.1) * 0.5),
             Self::Circle { centre, .. } => *centre,
-            Self::Lines { corners } => {
+            Self::Lines { corners } | Self::Open { corners } => {
                 let n = corners.len().max(1) as f64;
                 let sum = corners
                     .iter()
@@ -101,7 +187,134 @@ impl Outline {
             Self::Lines { corners } => Self::Lines {
                 corners: corners.iter().map(|&c| at(c)).collect(),
             },
+            Self::Open { corners } => Self::Open {
+                corners: corners.iter().map(|&c| at(c)).collect(),
+            },
         }
+    }
+
+    /// With its edge moved in by `aside`, or out for less than nothing.
+    pub(crate) fn aside(&self, aside: f64) -> Option<Self> {
+        let to = match self {
+            Self::Rectangle { min, max } => Self::Rectangle {
+                min: (min.0 + aside, min.1 + aside),
+                max: (max.0 - aside, max.1 - aside),
+            },
+            Self::Circle { centre, radius } => Self::Circle {
+                centre: *centre,
+                radius: radius - aside,
+            },
+            Self::Lines { .. } => Self::Lines {
+                corners: crate::face::offset_polygon(&self.points(), aside),
+            },
+            Self::Open { .. } => return None,
+        };
+        to.is_closed().then_some(to)
+    }
+
+    /// The points of it that something is put on.
+    pub fn anchors(&self) -> Vec<((f64, f64), Spot)> {
+        let corners = match self {
+            Self::Circle { centre, radius } => {
+                let rim = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+                    .map(|(x, y)| ((centre.0 + x * radius, centre.1 + y * radius), Spot::End));
+                return [(*centre, Spot::Centre)].into_iter().chain(rim).collect();
+            }
+            _ => self.points(),
+        };
+        let n = corners.len();
+        let sides = if matches!(self, Self::Open { .. }) {
+            n.saturating_sub(1)
+        } else {
+            n
+        };
+        let middles = (0..sides).map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            (((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5), Spot::Middle)
+        });
+        let centre = matches!(self, Self::Rectangle { .. }).then(|| (self.middle(), Spot::Centre));
+        let own = corners.iter().map(|&c| (c, Spot::Corner));
+        own.chain(middles).chain(centre).collect()
+    }
+}
+
+impl Drawing {
+    pub fn is_sound(&self) -> bool {
+        let placed = self.place.0.iter().flatten().all(|v| v.is_finite());
+        placed && !self.outlines.is_empty() && self.outlines.iter().all(Outline::is_sound)
+    }
+
+    #[must_use]
+    pub fn moved(self, m: &Mat4) -> Self {
+        Self {
+            place: m.mul(&self.place),
+            ..self
+        }
+    }
+
+    pub fn at(&self, (x, y): (f64, f64)) -> Vec3 {
+        self.place.transform_point(Vec3::new(x, y, 0.0))
+    }
+
+    /// Each outline as the line to draw, in the document.
+    pub fn lines(&self) -> Vec<Vec<Vec3>> {
+        let line = |o: &Outline| {
+            let points = o.points();
+            let back = points
+                .first()
+                .filter(|_| !matches!(o, Outline::Open { .. }));
+            points.iter().chain(back).map(|&p| self.at(p)).collect()
+        };
+        self.outlines.iter().map(line).collect()
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        let mut all = Aabb::EMPTY;
+        for p in self.lines().into_iter().flatten() {
+            all.expand(p);
+        }
+        all
+    }
+
+    pub fn anchors(&self) -> Vec<SnapPoint> {
+        let all = self.outlines.iter().flat_map(Outline::anchors);
+        all.map(|(p, spot)| SnapPoint {
+            at: self.at(p),
+            spot,
+        })
+        .collect()
+    }
+
+    /// The smallest outline round a point of the plane.
+    pub fn round(&self, p: (f64, f64)) -> Option<usize> {
+        (0..self.outlines.len())
+            .filter(|&i| self.outlines[i].contains(p))
+            .min_by(|&a, &b| self.outlines[a].area().total_cmp(&self.outlines[b].area()))
+    }
+
+    pub fn largest(&self) -> Option<usize> {
+        (0..self.outlines.len())
+            .filter(|&i| self.outlines[i].is_closed())
+            .max_by(|&a, &b| self.outlines[a].area().total_cmp(&self.outlines[b].area()))
+    }
+
+    /// What is pulled from one of its outlines: less what is drawn inside it.
+    pub fn region(&self, i: usize) -> Option<Sketch> {
+        let outline = self.outlines.get(i).filter(|o| o.is_closed())?;
+        let inside: Vec<&Outline> = (self.outlines.iter().enumerate())
+            .filter(|(j, o)| *j != i && o.is_closed() && o.is_inside(outline))
+            .map(|(_, o)| o)
+            .collect();
+        // Not what is inside one of those.
+        let holes = inside
+            .iter()
+            .filter(|o| !inside.iter().any(|by| o.is_inside(by)));
+        Some(Sketch {
+            outline: outline.clone(),
+            holes: holes.map(|&o| o.clone()).collect(),
+            height: 0.0,
+            place: self.place,
+        })
     }
 }
 
@@ -114,6 +327,10 @@ impl Sketch {
         let (profile, at) = self.outline.profile();
         if !at.0.is_finite() || !at.1.is_finite() || profile.validate().is_err() {
             return Some("its outline does not close around anything");
+        }
+        let inside = |h: &Outline| h.is_closed() && h.is_inside(&self.outline);
+        if !self.holes.iter().all(inside) {
+            return Some("what is cut out of it is not all inside it");
         }
         None
     }
@@ -142,14 +359,18 @@ impl Sketch {
         let square = [x.dot(y), y.dot(z), z.dot(x)]
             .iter()
             .all(|d| d.abs() <= near);
-        let round =
-            !matches!(self.outline, Outline::Circle { .. }) || (long[0] - long[1]).abs() <= near;
+        let round = (long[0] - long[1]).abs() <= near
+            || !(self.holes.iter().chain([&self.outline]))
+                .any(|o| matches!(o, Outline::Circle { .. }));
         if !square || !round || long.iter().any(|&l| l <= near) {
             return self;
         }
         let back = Mat4::from_scale(Vec3::new(1.0 / long[0], 1.0 / long[1], 1.0 / long[2]));
         Self {
             outline: self.outline.scaled((long[0], long[1])),
+            holes: (self.holes.iter())
+                .map(|h| h.scaled((long[0], long[1])))
+                .collect(),
             height: self.height * long[2],
             place: m.mul(&back),
         }
@@ -186,34 +407,7 @@ impl Sketch {
                 return None;
             }
         }
-        (to.height * up > 0.0).then_some(to)
-    }
-
-    /// What a kernel is asked for: an outline about its own origin, how far up
-    /// it goes, and where that is taken.
-    pub(crate) fn recipe(&self) -> (Profile, f64, Mat4) {
-        let (profile, (x, y)) = self.outline.profile();
-        let from = Vec3::new(x, y, self.height.min(0.0));
-        let place = self.place.mul(&Mat4::from_translation(from));
-        (profile, self.height.abs(), place)
-    }
-
-    /// [`Sketch::recipe`] with its outline moved in by `aside`, or out for less
-    /// than nothing.
-    pub(crate) fn recipe_aside(&self, aside: f64) -> Option<(Profile, f64, Mat4)> {
-        let mut to = self.clone();
-        match &mut to.outline {
-            Outline::Rectangle { min, max } => {
-                *min = (min.0 + aside, min.1 + aside);
-                *max = (max.0 - aside, max.1 - aside);
-            }
-            Outline::Circle { radius, .. } => *radius -= aside,
-            lines @ Outline::Lines { .. } => {
-                let corners = crate::face::offset_polygon(&lines.points(), aside);
-                *lines = Outline::Lines { corners };
-            }
-        }
-        to.trouble().is_none().then(|| to.recipe())
+        (to.height * up > 0.0 && to.trouble().is_none()).then_some(to)
     }
 
     /// Where a side of it, or the end it is pulled to, is in the plane of a side
@@ -255,15 +449,11 @@ impl Sketch {
     /// The solid as triangles, without a kernel, for while it is being pulled.
     /// Flat, it is only its outline filled in.
     pub fn mesh(&self) -> Mesh {
-        let points = self.outline.points();
-        let n = points.len();
         let mut mesh = Mesh::default();
         let (low, high) = (self.height.min(0.0), self.height.max(0.0));
         let axis = |v: Vec3| self.place.transform_vector(v);
         let turned = axis(Vec3::X).dot(axis(Vec3::Y).cross(axis(Vec3::Z))) < 0.0;
-        let flat = filled(&points);
-        let mut face = 0;
-        let mut add = |corners: &[Vec3], triangles: &[[usize; 3]], facing: Vec3| {
+        let mut add = |face: u32, corners: [Vec3; 4], facing: Vec3| {
             let first = mesh.positions.len() as u32;
             let Some(out) = facing.normalize(0.0) else {
                 return;
@@ -273,33 +463,73 @@ impl Sketch {
                 mesh.normals
                     .push([out.x as f32, out.y as f32, out.z as f32]);
             }
-            for &[a, b, c] in triangles {
+            for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
                 let (b, c) = if turned { (c, b) } else { (b, c) };
-                mesh.indices
-                    .extend([a, b, c].map(|i| first + u32::try_from(i).unwrap_or(0)));
+                mesh.indices.extend([a, b, c].map(|i| first + i));
                 mesh.face_of_triangle.push(face);
             }
-            face += 1;
         };
         let up = axis(Vec3::Z);
-        let level = |z: f64| -> Vec<Vec3> { points.iter().map(|&p| self.at(p, z)).collect() };
-        let (bottom, top) = (level(low), level(high));
-        let under: Vec<[usize; 3]> = flat.iter().map(|&[a, b, c]| [a, c, b]).collect();
-        add(&top, &flat, up);
-        add(&bottom, &under, up * -1.0);
+        for [a, b, c, d] in self.filled() {
+            add(0, [a, b, c, d].map(|p| self.at(p, high)), up);
+            add(1, [a, d, c, b].map(|p| self.at(p, low)), up * -1.0);
+        }
         if low < high {
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let corners = [bottom[i], bottom[j], top[j], top[i]];
-                let (dx, dy) = (points[j].0 - points[i].0, points[j].1 - points[i].1);
-                add(
-                    &corners,
-                    &[[0, 1, 2], [0, 2, 3]],
-                    axis(Vec3::new(dy, -dx, 0.0)),
-                );
+            let mut face = 2;
+            for (i, outline) in [&self.outline].into_iter().chain(&self.holes).enumerate() {
+                let mut points = outline.points();
+                if i > 0 {
+                    // Round a hole what is solid is on the other side.
+                    points.reverse();
+                }
+                let n = points.len();
+                for i in 0..n {
+                    let (p, q) = (points[i], points[(i + 1) % n]);
+                    let corners = [(p, low), (q, low), (q, high), (p, high)];
+                    let out = axis(Vec3::new(q.1 - p.1, p.0 - q.0, 0.0));
+                    add(face, corners.map(|(p, z)| self.at(p, z)), out);
+                    face += 1;
+                }
             }
         }
         mesh
+    }
+
+    /// What is inside it and not in its holes, as four-sided pieces that go
+    /// counter-clockwise: one between each two heights that have a corner.
+    pub fn filled(&self) -> Vec<[(f64, f64); 4]> {
+        let mut edges = Vec::new();
+        for outline in [&self.outline].into_iter().chain(&self.holes) {
+            let points = outline.points();
+            let n = points.len();
+            edges.extend((0..n).map(|i| (points[i], points[(i + 1) % n])));
+        }
+        let mut heights: Vec<f64> = edges.iter().map(|(a, _)| a.1).collect();
+        heights.sort_by(f64::total_cmp);
+        heights.dedup();
+        let mut out = Vec::new();
+        for pair in heights.windows(2) {
+            let (low, high) = (pair[0], pair[1]);
+            let mut across: Vec<(f64, f64)> = edges
+                .iter()
+                .filter(|(a, b)| a.1.min(b.1) <= low && a.1.max(b.1) >= high)
+                .map(|(a, b)| {
+                    let x = |y: f64| a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0);
+                    (x(low), x(high))
+                })
+                .collect();
+            across.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+            for side in across.as_chunks::<2>().0 {
+                let (left, right) = (side[0], side[1]);
+                out.push([
+                    (left.0, low),
+                    (right.0, low),
+                    (right.1, high),
+                    (left.1, high),
+                ]);
+            }
+        }
+        out
     }
 }
 
@@ -311,43 +541,6 @@ fn area(points: &[(f64, f64)]) -> f64 {
             (a.0 * b.1 - b.0 * a.1) * 0.5
         })
         .sum()
-}
-
-/// Triangles over an outline that goes counter-clockwise, an ear at a time.
-fn filled(points: &[(f64, f64)]) -> Vec<[usize; 3]> {
-    let turn = |a: usize, b: usize, c: usize| area(&[points[a], points[b], points[c]]);
-    let mut left: Vec<usize> = (0..points.len()).collect();
-    let mut out = Vec::new();
-    while left.len() > 2 {
-        let n = left.len();
-        let ear = (0..n).find(|&i| {
-            let (a, b, c) = (left[(i + n - 1) % n], left[i], left[(i + 1) % n]);
-            turn(a, b, c) > 0.0
-                && !left.iter().any(|&p| {
-                    ![a, b, c].contains(&p)
-                        && turn(a, b, p) >= 0.0
-                        && turn(b, c, p) >= 0.0
-                        && turn(c, a, p) >= 0.0
-                })
-        });
-        // One that crosses itself has none at some point, and is shown no
-        // further than that.
-        let Some(i) = ear else {
-            // A corner that is none, on a straight side, is passed over.
-            let straight =
-                (0..n).find(|&i| turn(left[(i + n - 1) % n], left[i], left[(i + 1) % n]) == 0.0);
-            match straight {
-                Some(i) => {
-                    left.remove(i);
-                    continue;
-                }
-                None => break,
-            }
-        };
-        out.push([left[(i + n - 1) % n], left[i], left[(i + 1) % n]]);
-        left.remove(i);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -382,10 +575,19 @@ mod tests {
             for place in [Mat4::IDENTITY, Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))] {
                 let sketch = Sketch {
                     outline: l.clone(),
+                    holes: Vec::new(),
                     height,
                     place,
                 };
                 assert!((volume(&sketch.mesh()) - 60.0).abs() < 1.0e-4);
+                let holed = Sketch {
+                    holes: vec![Outline::Rectangle {
+                        min: (0.5, 0.5),
+                        max: (1.5, 3.5),
+                    }],
+                    ..sketch
+                };
+                assert!((volume(&holed.mesh()) - 45.0).abs() < 1.0e-4);
             }
         }
     }
@@ -397,6 +599,7 @@ mod tests {
                 min: (-1.0, -1.0),
                 max: (1.0, 1.0),
             },
+            holes: Vec::new(),
             height: 1.0,
             place: Mat4::from_translation(Vec3::new(7.0, 0.0, 0.0))
                 .mul(&Mat4::from_scale(Vec3::new(10.0, 5.0, 3.0))),
@@ -411,5 +614,38 @@ mod tests {
         );
         assert!((sized.height - 3.0).abs() < 1.0e-12);
         assert!((sized.at((10.0, 5.0), 3.0) - Vec3::new(17.0, 5.0, 3.0)).length() < 1.0e-12);
+    }
+
+    #[test]
+    fn what_is_pressed_is_the_smallest_round_it_without_what_is_inside_it() {
+        let circle = |x: f64, radius: f64| Outline::Circle {
+            centre: (x, 0.0),
+            radius,
+        };
+        let drawing = Drawing {
+            outlines: vec![
+                Outline::Rectangle {
+                    min: (-20.0, -10.0),
+                    max: (20.0, 10.0),
+                },
+                circle(0.0, 6.0),
+                circle(0.0, 2.0),
+                // Over the edge of it, and so nothing of its.
+                circle(20.0, 3.0),
+                Outline::Open {
+                    corners: vec![(-15.0, 0.0), (-12.0, 0.0)],
+                },
+            ],
+            place: Mat4::IDENTITY,
+        };
+        assert!(drawing.is_sound());
+        assert_eq!(drawing.round((-15.0, 0.0)), Some(0));
+        assert_eq!(drawing.round((4.0, 0.0)), Some(1));
+        assert_eq!(drawing.round((0.0, 0.0)), Some(2));
+        assert_eq!(drawing.round((50.0, 0.0)), None);
+        assert_eq!(drawing.region(0).unwrap().holes, [circle(0.0, 6.0)]);
+        assert_eq!(drawing.region(1).unwrap().holes, [circle(0.0, 2.0)]);
+        assert!(drawing.region(4).is_none());
+        assert_eq!(drawing.anchors().len(), 9 + 3 * 5 + 3);
     }
 }

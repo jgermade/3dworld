@@ -192,6 +192,11 @@ struct NodeEntry {
     shape: Option<ShapeEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sketch: Option<SketchEntry>,
+    /// Optional in version 2, and where there is no geometry only: outlines that
+    /// stand for themselves. To a program that does not know them it is a group
+    /// with nothing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drawing: Option<DrawingEntry>,
     /// Version 2. The `uid` of the node this one sits inside, and always one
     /// that appears **earlier** in `nodes` — which is what makes a cycle
     /// unrepresentable rather than something a reader has to detect.
@@ -287,6 +292,14 @@ struct SketchEntry {
     place: [[f64; 4]; 3],
     height: f64,
     outline: OutlineEntry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holes: Vec<OutlineEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DrawingEntry {
+    place: [[f64; 4]; 3],
+    outlines: Vec<OutlineEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -295,6 +308,53 @@ enum OutlineEntry {
     Rectangle { min: (f64, f64), max: (f64, f64) },
     Circle { centre: (f64, f64), radius: f64 },
     Lines(Vec<(f64, f64)>),
+    Open(Vec<(f64, f64)>),
+}
+
+impl OutlineEntry {
+    fn new(outline: &Outline) -> Self {
+        match outline.clone() {
+            Outline::Rectangle { min, max } => Self::Rectangle { min, max },
+            Outline::Circle { centre, radius } => Self::Circle { centre, radius },
+            Outline::Lines { corners } => Self::Lines(corners),
+            Outline::Open { corners } => Self::Open(corners),
+        }
+    }
+
+    fn read(&self) -> Outline {
+        match self {
+            &Self::Rectangle { min, max } => Outline::Rectangle { min, max },
+            &Self::Circle { centre, radius } => Outline::Circle { centre, radius },
+            Self::Lines(corners) => Outline::Lines {
+                corners: corners.clone(),
+            },
+            Self::Open(corners) => Outline::Open {
+                corners: corners.clone(),
+            },
+        }
+    }
+}
+
+fn placed([a, b, c]: [[f64; 4]; 3]) -> w3d_core::kernel::Mat4 {
+    w3d_core::kernel::Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]])
+}
+
+impl DrawingEntry {
+    fn new(drawing: &w3d_core::Drawing) -> Self {
+        let [a, b, c, _] = drawing.place.0;
+        Self {
+            place: [a, b, c],
+            outlines: drawing.outlines.iter().map(OutlineEntry::new).collect(),
+        }
+    }
+
+    fn read(&self) -> Option<w3d_core::Drawing> {
+        let drawing = w3d_core::Drawing {
+            place: placed(self.place),
+            outlines: self.outlines.iter().map(OutlineEntry::read).collect(),
+        };
+        drawing.is_sound().then_some(drawing)
+    }
 }
 
 impl SketchEntry {
@@ -303,27 +363,18 @@ impl SketchEntry {
         Self {
             place: [a, b, c],
             height: sketch.height,
-            outline: match sketch.outline.clone() {
-                Outline::Rectangle { min, max } => OutlineEntry::Rectangle { min, max },
-                Outline::Circle { centre, radius } => OutlineEntry::Circle { centre, radius },
-                Outline::Lines { corners } => OutlineEntry::Lines(corners),
-            },
+            outline: OutlineEntry::new(&sketch.outline),
+            holes: sketch.holes.iter().map(OutlineEntry::new).collect(),
         }
     }
 
     /// `None` for one no solid could be pulled from.
     fn read(&self) -> Option<w3d_core::Sketch> {
-        let [a, b, c] = self.place;
         let sketch = w3d_core::Sketch {
-            place: w3d_core::kernel::Mat4([a, b, c, [0.0, 0.0, 0.0, 1.0]]),
+            place: placed(self.place),
             height: self.height,
-            outline: match &self.outline {
-                &OutlineEntry::Rectangle { min, max } => Outline::Rectangle { min, max },
-                &OutlineEntry::Circle { centre, radius } => Outline::Circle { centre, radius },
-                OutlineEntry::Lines(corners) => Outline::Lines {
-                    corners: corners.clone(),
-                },
-            },
+            outline: self.outline.read(),
+            holes: self.holes.iter().map(OutlineEntry::read).collect(),
         };
         let placed = self.place.iter().flatten().all(|v| v.is_finite());
         (placed && sketch.trouble().is_none()).then_some(sketch)
@@ -449,6 +500,7 @@ pub fn save_with_options<K: GeometryKernel>(
             }),
             shape: node.shape.as_deref().map(ShapeEntry::new),
             sketch: node.sketch.as_deref().map(SketchEntry::new),
+            drawing: node.drawing.as_deref().map(DrawingEntry::new),
             parent,
             geometry,
         });
@@ -659,6 +711,15 @@ pub fn load_with_metadata<K: GeometryKernel>(
                         FormatError::Malformed(format!(
                             "node {i} has a sketch that no solid could have been pulled from"
                         ))
+                    })?))
+                }
+                None => None,
+            },
+            drawing: match &entry.drawing {
+                Some(d) => {
+                    let drawing = d.read().filter(|_| entry.geometry.is_none());
+                    Some(Box::new(drawing.ok_or_else(|| {
+                        FormatError::Malformed(format!("node {i} has a drawing that is not one"))
                     })?))
                 }
                 None => None,

@@ -37,7 +37,7 @@ pub use fold::{Fold, Girth};
 pub use history::History;
 pub use joint::Joint;
 pub use sections::{Section, Sections, Shape};
-pub use sketch::{Outline, Sketch};
+pub use sketch::{Drawing, Outline, Sketch};
 pub use snap::{SnapPoint, Spot};
 
 /// Re-exported so callers need one dependency, not two, and so that the

@@ -628,3 +628,53 @@ fn what_a_solid_was_shaped_from_survives_and_is_dropped_when_it_is_cut() {
     doc.fillet(id, 0.5).unwrap();
     assert!(doc.node(id).unwrap().shape.is_none());
 }
+
+#[test]
+fn a_sketch_survives_with_what_is_open_in_it_and_an_empty_one_is_refused() {
+    use w3d_core::{Drawing, Outline, Sketch};
+    let drawing = Drawing {
+        outlines: vec![
+            Outline::Rectangle {
+                min: (0.0, 0.0),
+                max: (8.0, 4.0),
+            },
+            Outline::Circle {
+                centre: (4.0, 2.0),
+                radius: 1.0,
+            },
+            Outline::Open {
+                corners: vec![(9.0, 0.0), (12.0, 0.0), (12.0, 3.0)],
+            },
+        ],
+        place: Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)),
+    };
+    let mut doc = Document::new(FakeKernel::default());
+    let drawn = doc.add_drawing("drawn", drawing.clone()).unwrap();
+    let solid = Sketch {
+        height: 2.0,
+        ..drawing.region(0).unwrap()
+    };
+    let pulled = doc.add_sketch("pulled", solid.clone()).unwrap();
+
+    let bytes = save(&doc).unwrap();
+    let back = load(FakeKernel::default(), &bytes).unwrap();
+    let of = |id| {
+        let uid = doc.node(id).unwrap().uid;
+        back.node(back.by_uid(uid).unwrap()).unwrap()
+    };
+    assert_eq!(of(drawn).drawing.as_deref(), Some(&drawing));
+    assert!(of(drawn).is_group() && !of(drawn).holds_parts());
+    assert_eq!(of(pulled).sketch.as_deref(), Some(&solid));
+
+    let mut text: serde_json::Value = {
+        let entries = w3d_format::zip::read(&bytes).unwrap();
+        serde_json::from_slice(&entries["manifest.json"]).unwrap()
+    };
+    text["nodes"][0]["drawing"]["outlines"] = serde_json::json!([]);
+    let empty = with_manifest(&bytes, |_| text.to_string());
+    let why = load(FakeKernel::default(), &empty)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("drawing"), "{why}");
+}

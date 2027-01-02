@@ -99,10 +99,14 @@ impl<K: GeometryKernel> Editor<K> {
         })
     }
 
-    fn points_of(&mut self, id: NodeId) -> Rc<[SnapPoint]> {
-        let Ok(body) = self.doc.node(id).map(|n| n.body) else {
+    pub(super) fn points_of(&mut self, id: NodeId) -> Rc<[SnapPoint]> {
+        let Ok(node) = self.doc.node(id) else {
             return Rc::new([]);
         };
+        if let Some(drawing) = &node.drawing {
+            return drawing.anchors().into();
+        }
+        let body = node.body;
         if let Some(points) = self.snapping.known.get(&body) {
             return points.clone();
         }
@@ -137,7 +141,10 @@ impl<K: GeometryKernel> Editor<K> {
                 spot: Spot::Joint,
             })
             .collect();
-        for id in self.doc.bodies_under(&selected) {
+        for id in self.doc.nodes_under(&selected) {
+            if self.doc.node(id).is_ok_and(|n| n.holds_parts()) {
+                continue;
+            }
             if self.doc.node(id).is_ok_and(|n| n.visible) {
                 out.extend(self.points_of(id).iter().copied());
             }
@@ -194,6 +201,10 @@ impl<K: GeometryKernel> Editor<K> {
         }
         let mut seen = self.seen();
         seen.retain(|id| !moving.contains(id));
+        let mut drawings = self.seen_drawings();
+        let moving = self.doc.nodes_under(&self.selection());
+        drawings.retain(|id| !moving.contains(id));
+        seen.extend(drawings);
         seen
     }
 

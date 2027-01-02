@@ -210,14 +210,16 @@ class Ui:
 
     def find_row(self, name):
         """Rolls the tree until the row is well inside its card."""
+        was = None
         for _ in range(30):
             _, (_, y0, _, y1) = self.find("Button", name)
-            if y0 < 340:
-                self.wheel(-3, 100, 500)
-            elif y1 > HEIGHT - 130:
-                self.wheel(3, 100, 500)
-            else:
+            if y0 == was or 340 <= y0 and y1 <= HEIGHT - 130:
+                # It is there, or that is as far as the card goes.
                 break
+            was = y0
+            # Over the first row, which is in the card however short it is: under
+            # a short one the wheel is for the view.
+            self.wheel(-3 if y0 < 340 else 3, 100, 335)
 
     def rename(self, name):
         self.click(self.find_name_field(), "TextInput")
@@ -313,8 +315,24 @@ class Ui:
         self.click("Close")
         # The bar is as wide as what is in it, and what is in it has changed.
         self.frames(6)
-        self.click("Done")
+        self.click("Finish sketch")
         self.expect("added Sketch ")
+        sketch = self.status().split(" · ")[0].removeprefix("added ")
+        self.select(sketch)
+        self.click("Pull")
+        self.expect("the arrow")
+        self.frames(6)
+        _, (x0, y0, x1, y1) = self.find("Image", "Arrow")
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        self.stroke((x, y), (x, y - 60))
+        self.expect("solid")
+        self.frames(6)
+        self.click("Done")
+        self.expect("added Solid ")
+        # What is left is the part, as with any other.
+        solid = self.status().removeprefix("added ")
+        self.delete(sketch)
+        self.select(solid)
         for step in [turn] if isinstance(turn[0], (int, float)) else turn:
             self.turn(step)
         self.finish(name, size, at, colour, **soft)

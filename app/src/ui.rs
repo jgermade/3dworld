@@ -38,6 +38,9 @@ const MUTED: Color32 = Color32::from_rgb(0xa9, 0xa9, 0xae);
 /// What is being drawn when it will be cut away.
 pub const CUT: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
 pub const MARK: Color32 = Color32::from_rgb(0xff, 0x9a, 0x3c);
+/// A sketch that nothing is being done with, and the plane one is drawn on.
+pub const INK: Color32 = Color32::from_rgb(0x8f, 0xd3, 0xff);
+pub const PAPER: Color32 = Color32::from_rgb(0xa9, 0xb4, 0xc6);
 
 /// Between the cards, and between them and the window.
 const GAP: f32 = 10.0;
@@ -74,6 +77,11 @@ icon!(
     []
 );
 icon!(CIRCLE, [], [(8.0, 8.0, 5.8)]);
+icon!(
+    MOVE,
+    [[(3.5, 2.5), (12.8, 7.6), (8.6, 8.8), (6.6, 13.0), (3.5, 2.5)]],
+    []
+);
 icon!(
     BOX,
     [
@@ -1793,6 +1801,8 @@ fn part_row<K: GeometryKernel + Default>(
     );
     if row.group {
         GROUP.paint(ui, icon_rect, MUTED);
+    } else if row.drawing {
+        PEN.paint(ui, icon_rect, MUTED);
     } else {
         // The part's own colour is how an eye finds it in a long list.
         let fill = color.map_or(Color32::from_rgb(184, 189, 199), |[r, g, b]| {
@@ -2061,33 +2071,36 @@ fn inspector<K: GeometryKernel + Default>(
             ));
             return;
         };
-        ui.add_space(2.0);
-        swatches(ui, editor);
-        if ui
-            .button("Select this colour")
-            .on_hover_text("Every part painted like this one (K)")
-            .clicked()
-        {
-            execute_command(editor, Command::SelectSameColor);
-        }
-        ui.separator();
-
-        let now = bounds.size();
-        let whole_id = egui::Id::new("w3d_keep_proportions");
-        let mut whole = ui.data(|d| d.get_temp::<bool>(whole_id)).unwrap_or(false);
-        if let Some(mut size) = numbers(ui, "Size", now, 0.01..=1.0e6) {
-            if whole {
-                // Only the field that changed says how much.
-                let factor = [(size.x, now.x), (size.y, now.y), (size.z, now.z)]
-                    .into_iter()
-                    .find(|(new, old)| new != old)
-                    .map_or(1.0, |(new, old)| new / old);
-                size = now * factor;
+        // A sketch has neither a colour nor a third size.
+        if editor.selected_solids() > 0 {
+            ui.add_space(2.0);
+            swatches(ui, editor);
+            if ui
+                .button("Select this colour")
+                .on_hover_text("Every part painted like this one (K)")
+                .clicked()
+            {
+                execute_command(editor, Command::SelectSameColor);
             }
-            execute_command(editor, Command::Resize(size));
-        }
-        if ui.checkbox(&mut whole, "Keep proportions").changed() {
-            ui.data_mut(|d| d.insert_temp(whole_id, whole));
+            ui.separator();
+
+            let now = bounds.size();
+            let whole_id = egui::Id::new("w3d_keep_proportions");
+            let mut whole = ui.data(|d| d.get_temp::<bool>(whole_id)).unwrap_or(false);
+            if let Some(mut size) = numbers(ui, "Size", now, 0.01..=1.0e6) {
+                if whole {
+                    // Only the field that changed says how much.
+                    let factor = [(size.x, now.x), (size.y, now.y), (size.z, now.z)]
+                        .into_iter()
+                        .find(|(new, old)| new != old)
+                        .map_or(1.0, |(new, old)| new / old);
+                    size = now * factor;
+                }
+                execute_command(editor, Command::Resize(size));
+            }
+            if ui.checkbox(&mut whole, "Keep proportions").changed() {
+                ui.data_mut(|d| d.insert_temp(whole_id, whole));
+            }
         }
         ui.add_space(4.0);
         if let Some(to) = numbers(ui, "Position", bounds.center(), -1.0e6..=1.0e6) {
@@ -2771,15 +2784,28 @@ fn sketch_actions<K: GeometryKernel + Default>(
         ui.label(muted("Choose a plane to draw on, or a flat face of a part"));
         upright(ui);
         for (ground, name) in Ground::ALL {
-            if text_button(ui, name, name, false).clicked() {
+            let button = text_button(ui, name, name, false);
+            if button.hovered() {
+                editor.point_at_ground(ground);
+            }
+            if button.clicked() {
                 execute_command(editor, Command::SketchOn(ground));
             }
         }
         upright(ui);
-    } else if sketch.has_outline() {
-        ui.label(muted(
-            "Drag the arrow or a mark · Beside them: turn the view",
-        ));
+        if action(ui, CLOSE, "Cancel sketch", "Esc").clicked() {
+            execute_command(editor, Command::CancelSketch);
+        }
+        return;
+    }
+    let enter = !ui.egui_wants_keyboard_input()
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter));
+    if sketch.is_pulled() {
+        ui.label(muted(if sketch.is_flat() {
+            "Drag the arrow to pull it out or push it in"
+        } else {
+            "Drag the arrow · Click beside it when it is done"
+        }));
         upright(ui);
         if sketch.is_on_a_part()
             && text_button(ui, "Separate", "Separate", sketch.apart)
@@ -2788,40 +2814,46 @@ fn sketch_actions<K: GeometryKernel + Default>(
         {
             execute_command(editor, Command::SketchApart);
         }
-        if action(ui, PEN, "Draw again", "").clicked() {
-            execute_command(editor, Command::SketchAgain);
+        if !sketch.is_flat() && (action(ui, CHECK, "Done", "Enter").clicked() || enter) {
+            execute_command(editor, Command::FinishSketch);
         }
-    } else {
-        for (icon, name, tool) in [
-            (SQUARE, "Rectangle", Tool::Rectangle),
-            (CIRCLE, "Circle", Tool::Circle),
-            (PEN, "Lines", Tool::Line),
-        ] {
-            if choice(ui, icon, name, sketch.tool == tool).clicked() {
-                execute_command(editor, Command::SetSketchTool(tool));
-            }
+        if action(ui, CLOSE, "Cancel", "Esc").clicked() {
+            execute_command(editor, Command::CancelSketch);
         }
-        upright(ui);
-        let corners = sketch.corners().len();
-        ui.label(muted(match (sketch.tool, corners) {
-            (Tool::Rectangle, _) => "Drag from corner to corner".to_owned(),
-            (Tool::Circle, _) => "Drag from its middle".to_owned(),
-            (Tool::Line, 0) => "Click in the view to place the corners".to_owned(),
-            (Tool::Line, 1 | 2) => format!("{corners} of at least 3 corners"),
-            (Tool::Line, _) => format!("{corners} corners"),
-        }));
-        if corners >= 3 && action(ui, CHECK, "Close", "").clicked() {
-            execute_command(editor, Command::CloseSketch);
+        return;
+    }
+    for (icon, name, tool) in [
+        (SQUARE, "Rectangle", Tool::Rectangle),
+        (CIRCLE, "Circle", Tool::Circle),
+        (PEN, "Lines", Tool::Line),
+        (MOVE, "Adjust", Tool::Adjust),
+    ] {
+        if choice(ui, icon, name, sketch.tool == tool).clicked() {
+            execute_command(editor, Command::SetSketchTool(tool));
         }
     }
-    let enter = sketch.has_outline()
-        && !ui.egui_wants_keyboard_input()
-        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Enter));
-    if sketch.has_outline() && (action(ui, CHECK, "Done", "Enter").clicked() || enter) {
+    upright(ui);
+    let corners = sketch.corners().len();
+    ui.label(muted(match (sketch.tool, corners) {
+        (Tool::Rectangle, _) => "Drag from corner to corner",
+        (Tool::Circle, _) => "Drag from its middle",
+        (Tool::Line, 0) => "Click to place the corners",
+        (Tool::Line, 1 | 2) => "Click the next corner · Esc: end the line",
+        (Tool::Line, _) => "Click the first corner to close · Esc: end the line",
+        (Tool::Adjust, _) => "Drag a mark, or click an outline",
+    }));
+    if corners >= 3 && action(ui, CHECK, "Close", "").clicked() {
+        execute_command(editor, Command::CloseSketch);
+    }
+    if sketch.has_chosen()
+        && sketch.tool == Tool::Adjust
+        && icon_button(ui, TRASH, "Delete", "Del", false).clicked()
+    {
+        execute_command(editor, Command::DeleteSelected);
+    }
+    upright(ui);
+    if action(ui, CHECK, "Finish sketch", "Enter").clicked() || enter {
         execute_command(editor, Command::FinishSketch);
-    }
-    if action(ui, CLOSE, "Cancel sketch", "Esc").clicked() {
-        execute_command(editor, Command::CancelSketch);
     }
 }
 
@@ -2911,7 +2943,11 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
         return;
     }
     if selected == 0 {
-        ui.label(muted("Click a part to work on it, or draw one"));
+        ui.label(muted(if editor.has_drawings() {
+            "Click a part to work on it, or inside an outline to pull it"
+        } else {
+            "Click a part to work on it, or draw one"
+        }));
         upright(ui);
         if action(ui, PEN, "New sketch", "").clicked() {
             execute_command(editor, Command::EnterSketchMode);
@@ -2948,6 +2984,9 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if part && editor.can_edit_sketch() {
         if action(ui, PEN, "Edit sketch", "").clicked() {
             execute_command(editor, Command::EditSketch);
+        }
+        if editor.can_pull_sketch() && action(ui, PULL, "Pull", "").clicked() {
+            execute_command(editor, Command::PullOutline);
         }
         upright(ui);
     }
@@ -2996,7 +3035,7 @@ fn actions<K: GeometryKernel + Default>(ui: &mut Ui, editor: &mut Editor<K>) {
     if editor.can_armour() && action(ui, SHELL, "Armour", "A").clicked() {
         execute_command(editor, Command::StartArmour);
     }
-    if editor.selected_edge().is_none() && editor.selected_face().is_none() {
+    if whole && solids > 0 {
         line_action(ui, editor);
     }
     let only = editor

@@ -649,6 +649,9 @@ fn chrome<K: GeometryKernel + Default>(
         },
     );
 
+    // The one that is drawn on is shown in its place.
+    renderer.ground_hidden = !editor.grids().is_empty();
+
     // The scene is drawn over the *whole* window, with the panels on top of it,
     // so a 3D point's place on screen is measured against the window. Named
     // outright rather than taken from the root `Ui`, whose rect happens to be
@@ -735,18 +738,59 @@ fn chrome<K: GeometryKernel + Default>(
         );
     };
 
-    // 4.5. What is being drawn: the planes to choose from, then the outline.
-    for (ground, corners, on) in editor.grounds() {
-        let corners: Vec<_> = corners.iter().filter_map(|&p| project_3d(p)).collect();
-        if corners.len() == 4 {
-            let colour = ui::ground_colour(ground);
+    // 4.5. What is being drawn: the planes to choose from, then the outlines.
+    for grid in editor.grids() {
+        let colour = grid.ground.map_or(ui::PAPER, ui::ground_colour);
+        let choosing = grid.ground.is_some();
+        let corners: Vec<_> = (grid.corners().iter())
+            .filter_map(|&p| project_3d(p))
+            .collect();
+        if choosing && corners.len() == 4 {
             root.painter().add(egui::Shape::convex_polygon(
                 corners,
-                colour.gamma_multiply(if on { 0.45 } else { 0.16 }),
-                egui::Stroke::new(if on { 2.5 } else { 1.0 }, colour),
+                colour.gamma_multiply(if grid.over { 0.34 } else { 0.06 }),
+                egui::Stroke::new(if grid.over { 2.5 } else { 1.0 }, colour),
             ));
         }
+        for (ends, strong) in grid.lines() {
+            let strength = match (choosing && !grid.over, strong) {
+                (true, true) => 0.5,
+                (true, false) => 0.2,
+                (false, true) => 0.7,
+                (false, false) => 0.35,
+            };
+            if let [Some(a), Some(b)] = ends.map(&project_3d) {
+                let stroke = egui::Stroke::new(1.0, colour.gamma_multiply(strength));
+                root.painter().line_segment([a, b], stroke);
+            }
+        }
     }
+    for (line, strong) in editor.drawing_lines() {
+        let on_screen: Vec<_> = line.iter().filter_map(|&p| project_3d(p)).collect();
+        let (width, colour) = if strong {
+            (2.5, ui::MARK)
+        } else {
+            (1.5, ui::INK)
+        };
+        // Dark under it, to be seen on a light part too.
+        let under = egui::Stroke::new(width + 2.0, egui::Color32::from_black_alpha(110));
+        root.painter().line(on_screen.clone(), under);
+        root.painter()
+            .line(on_screen, egui::Stroke::new(width, colour));
+    }
+    // One shape and not one for each piece, whose edges would show.
+    let mut fill = egui::Mesh::default();
+    for piece in editor.region_over() {
+        if let [Some(a), Some(b), Some(c), Some(d)] = piece.map(&project_3d) {
+            let first = fill.vertices.len() as u32;
+            for p in [a, b, c, d] {
+                fill.colored_vertex(p, ui::MARK.gamma_multiply(0.38));
+            }
+            fill.add_triangle(first, first + 1, first + 2);
+            fill.add_triangle(first, first + 2, first + 3);
+        }
+    }
+    root.painter().add(fill);
     let over = editor.sketching().and_then(crate::editor::Sketching::over);
     let cutting = editor.sketching().is_some_and(|s| s.is_cutting());
     let ink = if cutting { ui::CUT } else { ui::MARK };
@@ -764,8 +808,12 @@ fn chrome<K: GeometryKernel + Default>(
             to,
             ink,
             4.0,
-            over == Some(crate::editor::Grip::Pull),
+            over == Some((0, crate::editor::Grip::Pull)),
         );
+        // For who does not see it, and finds things by their names.
+        let there = egui::Rect::from_center_size(to, egui::Vec2::splat(20.0));
+        root.interact(there, egui::Id::new("w3d_arrow"), egui::Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "Arrow"));
     }
     for (grip, at) in editor.sketch_marks() {
         if let Some(at) = project_3d(at) {
@@ -773,6 +821,10 @@ fn chrome<K: GeometryKernel + Default>(
             root.painter()
                 .circle(at, size, egui::Color32::WHITE, egui::Stroke::new(2.0, ink));
         }
+    }
+    if let Some(at) = editor.sketch_caught().and_then(project_3d) {
+        root.painter()
+            .circle_stroke(at, 8.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
     }
     for (text, at) in editor.sketch_sizes() {
         if let Some(at) = project_3d(at) {
@@ -1544,6 +1596,7 @@ fn selection_bounds<K: GeometryKernel + Default>(
 ) -> Option<w3d_core::kernel::Aabb> {
     let mut bounds = w3d_core::kernel::Aabb::EMPTY;
     let solids = editor.document().bodies_under(&editor.selection());
+    bounds = bounds.union(&editor.drawings_under(&editor.selection()));
     for id in solids {
         // `mesh_bounds` and not `bounds`: this is asked every frame, and on
         // `truck` the kernel's answer is a tessellation — 2.4 seconds of one,
